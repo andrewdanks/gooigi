@@ -1,0 +1,132 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "temporal-luigi"
+version = "0.1.0"
+description = "A clean, minimal re-implementation of Spotify's Luigi data orchestration engine backed by Temporal."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [
+    { name = "Andrew Danks", email = "a.danks@gmail.com" },
+]
+keywords = [
+    "temporal",
+    "luigi",
+    "dag",
+    "workflow",
+    "orchestration",
+    "data-pipeline",
+    "durable-execution",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
+dependencies = [
+    "temporalio>=1.37.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/andrewdanks/temporal-luigi"
+Documentation = "https://andrewdanks.github.io/temporal-luigi/"
+Repository = "https://github.com/andrewdanks/temporal-luigi"
+Issues = "https://github.com/andrewdanks/temporal-luigi/issues"
+Changelog = "https://github.com/andrewdanks/temporal-luigi/blob/main/CHANGELOG.md"
+
+[project.scripts]
+temporal-luigi = "temporal_luigi.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.8.0",
+]
+docs = [
+    "mkdocs-material>=9.5.0",
+    "mkdocstrings[python]>=0.27.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/temporal_luigi"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/examples",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+
+[tool.coverage.run]
+source = ["temporal_luigi"]
+branch = true
+omit = ["src/temporal_luigi/__main__.py"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+src = ["src", "tests", "examples"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "RUF",  # ruff-specific rules
+    "PT",   # flake8-pytest-style
+]
+ignore = [
+    "E501", # handled by ruff format
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["temporal_luigi"]
+force-sort-within-sections = true
+
+[tool.ruff.lint.per-file-ignores]
+"examples/*" = ["T201"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+warn_unused_configs = true
+show_error_codes = true
+mypy_path = "src"
+packages = ["temporal_luigi"]

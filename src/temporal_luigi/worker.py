@@ -1,0 +1,150 @@
+"""Helpers for running Temporal workers, resource managers, and Luigi tasks."""
+
+from __future__ import annotations
+
+from typing import Any
+import uuid
+
+from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
+from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
+from temporalio.worker import Worker
+
+from temporal_luigi.activities import LuigiActivities
+from temporal_luigi.models import ExecutionSummary, TaskOutcome, TaskStatus
+from temporal_luigi.resources import (
+    DEFAULT_RESOURCE_MANAGER_ID,
+    ResourceManagerWorkflow,
+    ResourceState,
+)
+from temporal_luigi.spec import TaskSpec
+from temporal_luigi.task import LuigiTask
+from temporal_luigi.workflow import DAGRunInput, LuigiDAGWorkflow
+
+
+def create_worker(
+    client: Client,
+    task_queue: str = "default",
+    *,
+    include_workflows: bool = True,
+    heartbeat_interval_seconds: float = 5.0,
+) -> Worker:
+    """Create a Temporal `Worker` configured for Temporal-Luigi.
+
+    Set `include_workflows=False` to spin up a specialized activity-only
+    worker pool (for example, `task_queue="gpu"`).
+    """
+    activities = LuigiActivities(
+        client, heartbeat_interval_seconds=heartbeat_interval_seconds
+    )
+    workflows = [LuigiDAGWorkflow, ResourceManagerWorkflow] if include_workflows else []
+    return Worker(
+        client,
+        task_queue=task_queue,
+        workflows=workflows,
+        activities=[
+            activities.luigi_is_complete,
+            activities.luigi_requires,
+            activities.luigi_run,
+            activities.acquire_resources,
+        ],
+    )
+
+
+async def ensure_resource_manager(
+    client: Client,
+    capacity: dict[str, int],
+    *,
+    workflow_id: str = DEFAULT_RESOURCE_MANAGER_ID,
+    task_queue: str = "default",
+    continue_as_new_threshold: int = 500,
+) -> WorkflowHandle[ResourceManagerWorkflow, None]:
+    """Start the global `ResourceManagerWorkflow` if not already running."""
+    state = ResourceState(
+        capacity=dict(capacity),
+        continue_as_new_threshold=continue_as_new_threshold,
+    )
+    cap_summary = ", ".join(f"{k}={v}" for k, v in sorted(capacity.items()))
+    try:
+        return await client.start_workflow(
+            ResourceManagerWorkflow.run,
+            state,
+            id=workflow_id,
+            task_queue=task_queue,
+            static_summary=f"Luigi Resource Manager ({cap_summary})",
+            static_details=(
+                f"**Capacity:** `{dict(capacity)}`\n\n"
+                f"**Continue-As-New threshold:** `{continue_as_new_threshold}` ops"
+            ),
+        )
+    except WorkflowAlreadyStartedError:
+        handle: WorkflowHandle[Any, Any] = client.get_workflow_handle(workflow_id)
+        return handle
+
+
+def extract_summary_from_error(
+    err: WorkflowFailureError,
+) -> ExecutionSummary | None:
+    """Decode the structured `ExecutionSummary` attached to a failed DAG workflow."""
+    cause = err.cause
+    if not isinstance(cause, ApplicationError) or cause.type != "LuigiDAGFailed":
+        return None
+    if not cause.details:
+        return None
+
+    raw = cause.details[0]
+    if isinstance(raw, ExecutionSummary):
+        return raw
+    if isinstance(raw, dict):
+        outcomes = {
+            tid: TaskOutcome(
+                task_id=item["task_id"],
+                status=TaskStatus(item["status"]),
+                error=item.get("error"),
+            )
+            for tid, item in raw.get("outcomes", {}).items()
+        }
+        return ExecutionSummary(
+            root_task_id=raw.get("root_task_id", ""),
+            outcomes=outcomes,
+        )
+    return None
+
+
+async def run_task(
+    client: Client,
+    task: LuigiTask,
+    *,
+    task_queue: str = "default",
+    workflow_id: str | None = None,
+    resource_manager_id: str | None = None,
+    fail_workflow_on_task_error: bool = True,
+    max_attempts: int = 1,
+    activity_timeout_seconds: int = 3600,
+    heartbeat_timeout_seconds: int = 30,
+) -> ExecutionSummary:
+    """Execute a `LuigiTask` DAG via `LuigiDAGWorkflow`.
+
+    By default `fail_workflow_on_task_error=True` so failed tasks fail the
+    Temporal workflow execution (with the formatted Luigi ASCII summary as the
+    error message and structured `ExecutionSummary` in error details).
+    """
+    spec = TaskSpec.from_task(task)
+    wf_id = workflow_id or f"luigi-{spec.class_name}-{uuid.uuid4().hex[:8]}"
+    return await client.execute_workflow(
+        LuigiDAGWorkflow.run,
+        DAGRunInput(
+            root=spec,
+            resource_manager_id=resource_manager_id,
+            fail_workflow_on_task_error=fail_workflow_on_task_error,
+            max_attempts=max_attempts,
+            activity_timeout_seconds=activity_timeout_seconds,
+            heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+        ),
+        id=wf_id,
+        task_queue=task_queue,
+        static_summary=f"Luigi DAG: {spec.display_name()}",
+        static_details=(
+            f"**Root task:** `{spec.task_id()}`\n\n"
+            f"**Resource manager:** `{resource_manager_id or 'none'}`"
+        ),
+    )

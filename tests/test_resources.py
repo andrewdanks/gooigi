@@ -1,0 +1,257 @@
+"""Tests for ResourceManagerWorkflow (Entity Workflow + Continue-As-New)."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from pathlib import Path
+import threading
+import time
+import uuid
+
+import pytest
+from temporalio.client import WorkflowFailureError, WorkflowUpdateFailedError
+from temporalio.testing import WorkflowEnvironment
+
+from temporal_luigi import (
+    LocalTarget,
+    LuigiTask,
+    ResourceManagerWorkflow,
+    ResourceState,
+    TaskSpec,
+    TaskStatus,
+    create_worker,
+    ensure_resource_manager,
+    extract_summary_from_error,
+    run_task,
+)
+
+_LOCK = threading.Lock()
+_ACTIVE_DB: dict[str, int] = {}
+_MAX_DB: dict[str, int] = {}
+
+
+def _enter_db(run_key: str, units: int) -> None:
+    with _LOCK:
+        current = _ACTIVE_DB.get(run_key, 0) + units
+        _ACTIVE_DB[run_key] = current
+        _MAX_DB[run_key] = max(_MAX_DB.get(run_key, 0), current)
+
+
+def _exit_db(run_key: str, units: int) -> None:
+    with _LOCK:
+        _ACTIVE_DB[run_key] = _ACTIVE_DB.get(run_key, 0) - units
+
+
+@dataclass(frozen=True)
+class DbTask(LuigiTask):
+    slot_id: int
+    work_dir: str
+    run_key: str
+    fail: bool = False
+    sleep_seconds: float = 0.15
+    resources: dict[str, int] = field(default_factory=lambda: {"db": 1})
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/db_{self.slot_id}.txt")
+
+    def run(self) -> None:
+        units = self.resources.get("db", 1)
+        _enter_db(self.run_key, units)
+        try:
+            time.sleep(self.sleep_seconds)
+            if self.fail:
+                raise RuntimeError(f"db task {self.slot_id} failed")
+            self.output().write_text(f"slot-{self.slot_id}")
+        finally:
+            _exit_db(self.run_key, units)
+
+
+@dataclass(frozen=True)
+class ParallelDbRoot(LuigiTask):
+    work_dir: str
+    run_key: str
+    count: int = 3
+    fail_slot: int = -1
+
+    def requires(self) -> list[LuigiTask]:
+        return [
+            DbTask(
+                slot_id=i,
+                work_dir=self.work_dir,
+                run_key=self.run_key,
+                fail=(i == self.fail_slot),
+            )
+            for i in range(self.count)
+        ]
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/parallel_root.txt")
+
+    def run(self) -> None:
+        self.output().write_text("all-db-done")
+
+
+async def test_resource_capacity_enforced_across_parallel_tasks(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"res-cap-q-{run_key}"
+    rm_id = f"rm-{run_key}"
+
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        heartbeat_interval_seconds=0.2,
+    ):
+        rm_handle = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 2},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
+
+        # 4 parallel tasks each requiring db=1 against capacity db=2
+        root = ParallelDbRoot(work_dir=str(tmp_path), run_key=run_key, count=4)
+        summary = await run_task(
+            temporal_env.client,
+            root,
+            task_queue=queue,
+            resource_manager_id=rm_id,
+        )
+
+        assert summary.succeeded()
+        assert _MAX_DB[run_key] <= 2
+        assert _MAX_DB[run_key] >= 1
+        assert _ACTIVE_DB[run_key] == 0
+
+        # Confirm all leases were released
+        state: ResourceState = await rm_handle.query(ResourceManagerWorkflow.get_state)
+        assert state.leases == {}
+
+
+async def test_resource_released_when_task_raises_exception(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"res-fail-q-{run_key}"
+    rm_id = f"rm-fail-{run_key}"
+
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        heartbeat_interval_seconds=0.2,
+    ):
+        rm_handle = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 2},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
+
+        # Slot 0 fails, slots 1 & 2 succeed; capacity must never exceed 2 and
+        # slot 0's lease must be freed in the finally block!
+        root = ParallelDbRoot(
+            work_dir=str(tmp_path), run_key=run_key, count=3, fail_slot=0
+        )
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(
+                temporal_env.client,
+                root,
+                task_queue=queue,
+                resource_manager_id=rm_id,
+            )
+        summary = extract_summary_from_error(exc_info.value)
+        assert summary is not None
+
+        assert summary.has_failures()
+        assert _MAX_DB[run_key] <= 2
+
+        failing_task = DbTask(
+            slot_id=0, work_dir=str(tmp_path), run_key=run_key, fail=True
+        )
+        assert (
+            summary.outcomes[TaskSpec.from_task(failing_task).task_id()].status
+            == TaskStatus.FAILED
+        )
+        assert (
+            summary.outcomes[TaskSpec.from_task(root).task_id()].status
+            == TaskStatus.UPSTREAM_FAILED
+        )
+
+        # All leases must be released even after failure
+        state: ResourceState = await rm_handle.query(ResourceManagerWorkflow.get_state)
+        assert state.leases == {}
+
+        # A follow-up task requiring the full capacity db=2 must acquire cleanly
+        followup = DbTask(
+            slot_id=99,
+            work_dir=str(tmp_path),
+            run_key=run_key,
+            sleep_seconds=0.02,
+            resources={"db": 2},
+        )
+        summary2 = await run_task(
+            temporal_env.client,
+            followup,
+            task_queue=queue,
+            resource_manager_id=rm_id,
+        )
+        assert summary2.succeeded()
+
+
+async def test_resource_manager_idempotency_validation_and_continue_as_new(
+    temporal_env: WorkflowEnvironment,
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"res-can-q-{run_key}"
+    rm_id = f"rm-can-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        rm_handle = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 2, "gpu": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+            continue_as_new_threshold=4,
+        )
+        initial_run_id = (await rm_handle.describe()).run_id
+
+        # Request exceeding capacity is rejected by validator
+        with pytest.raises(WorkflowUpdateFailedError):
+            await rm_handle.execute_update("acquire", args=["bad-lease", {"db": 5}])
+
+        # Acquire is idempotent on lease_id (calling twice does not double-charge)
+        await rm_handle.execute_update("acquire", args=["lease-1", {"db": 2}])
+        await rm_handle.execute_update("acquire", args=["lease-1", {"db": 2}])
+        state: ResourceState = await rm_handle.query(ResourceManagerWorkflow.get_state)
+        assert state.leases == {"lease-1": {"db": 2}}
+
+        # Trigger enough ops (acquire/release) to cross continue_as_new_threshold=4
+        # while keeping lease-1 held across Continue-As-New!
+        await rm_handle.execute_update("acquire", args=["lease-gpu", {"gpu": 1}])
+        await rm_handle.signal("release", "lease-gpu")
+
+        # Wait briefly for Continue-As-New to rotate to a new run_id
+        new_run_id = initial_run_id
+        for _ in range(40):
+            desc = await rm_handle.describe()
+            if desc.run_id != initial_run_id:
+                new_run_id = desc.run_id
+                break
+            await asyncio.sleep(0.05)
+
+        assert new_run_id != initial_run_id
+
+        # Active lease-1 must be preserved across Continue-As-New!
+        new_handle = temporal_env.client.get_workflow_handle(rm_id)
+        post_can_state: ResourceState = await new_handle.query(
+            ResourceManagerWorkflow.get_state
+        )
+        assert post_can_state.leases == {"lease-1": {"db": 2}}
+
+        await new_handle.signal("release", "lease-1")
+        final_state: ResourceState = await new_handle.query(
+            ResourceManagerWorkflow.get_state
+        )
+        assert final_state.leases == {}
