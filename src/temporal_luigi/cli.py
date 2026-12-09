@@ -15,6 +15,7 @@ from typing import Any
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
+from temporal_luigi.codec import instantiate_task_class
 from temporal_luigi.models import ExecutionSummary
 from temporal_luigi.resources import DEFAULT_RESOURCE_MANAGER_ID
 from temporal_luigi.task import LuigiTask
@@ -89,9 +90,14 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
     params = dict(args.param)
     mod = importlib.import_module(module_name)
     task_cls = getattr(mod, class_name)
-    task = task_cls(**params)
-    if not isinstance(task, LuigiTask):
+    if not isinstance(task_cls, type) or not issubclass(task_cls, LuigiTask):
         raise SystemExit(f"{module_name}.{class_name} is not a LuigiTask subclass.")
+    try:
+        task = instantiate_task_class(task_cls, params)
+    except (TypeError, ValueError) as err:
+        raise SystemExit(
+            f"Invalid parameters for {module_name}.{class_name}: {err}"
+        ) from err
 
     resources_capacity = dict(args.resource)
     rm_id = args.resource_manager_id if resources_capacity else None

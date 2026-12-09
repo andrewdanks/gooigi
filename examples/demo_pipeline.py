@@ -23,6 +23,7 @@ import argparse
 import asyncio
 from collections.abc import Generator
 from dataclasses import dataclass, field
+import datetime
 from pathlib import Path
 import tempfile
 import time
@@ -49,19 +50,19 @@ from temporal_luigi import (
 
 @dataclass(frozen=True)
 class ExtractRawData(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/raw_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/raw_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
-        self.output().write_text(f"raw-events-{self.date}\n")
+        self.output().write_text(f"raw-events-{self.date.isoformat()}\n")
 
 
 @dataclass(frozen=True)
 class EnrichOrders(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
     config = TaskConfig(resources={"db": 1})
 
@@ -69,7 +70,7 @@ class EnrichOrders(LuigiTask):
         return ExtractRawData(date=self.date, work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/orders_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/orders_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
         raw = self.input().read_text()
@@ -82,7 +83,7 @@ class EnrichOrders(LuigiTask):
 
 @dataclass(frozen=True)
 class EnrichUsers(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
     config = TaskConfig(resources={"db": 1})
 
@@ -90,7 +91,7 @@ class EnrichUsers(LuigiTask):
         return ExtractRawData(date=self.date, work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/users_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/users_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
         raw = self.input().read_text()
@@ -103,7 +104,7 @@ class EnrichUsers(LuigiTask):
 
 @dataclass(frozen=True)
 class DailyReport(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
 
     def requires(self) -> dict[str, LuigiTask]:
@@ -113,7 +114,7 @@ class DailyReport(LuigiTask):
         }
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/daily_report_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/daily_report_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
         inputs = self.input()
@@ -143,11 +144,11 @@ class ProcessPartition(LuigiTask):
 
 @dataclass(frozen=True)
 class DynamicPartitionRollup(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/rollup_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/rollup_{self.date.isoformat()}.txt")
 
     def run(self) -> Generator[list[LuigiTask], list[LocalTarget], None]:
         # Discover partitions dynamically at runtime and yield them to Temporal!
@@ -318,7 +319,7 @@ async def _run_demos(
         print("\n--- Demo 1: Diamond DAG (first run) ---")
         summary1 = await run_task(
             client,
-            DailyReport(date="2026-01-15", work_dir=work_dir),
+            DailyReport(date=datetime.date(2026, 1, 15), work_dir=work_dir),
             task_queue=task_queue,
             resource_manager_id=resource_manager_id,
         )
@@ -327,7 +328,7 @@ async def _run_demos(
         print("\n--- Demo 1b: Diamond DAG (idempotent re-run) ---")
         summary1b = await run_task(
             client,
-            DailyReport(date="2026-01-15", work_dir=work_dir),
+            DailyReport(date=datetime.date(2026, 1, 15), work_dir=work_dir),
             task_queue=task_queue,
             resource_manager_id=resource_manager_id,
         )
@@ -336,7 +337,7 @@ async def _run_demos(
         print("\n--- Demo 2: Dynamic yield + logical resources ---")
         summary2 = await run_task(
             client,
-            DynamicPartitionRollup(date="2026-01-15", work_dir=work_dir),
+            DynamicPartitionRollup(date=datetime.date(2026, 1, 15), work_dir=work_dir),
             task_queue=task_queue,
             resource_manager_id=resource_manager_id,
         )

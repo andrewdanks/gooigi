@@ -12,38 +12,39 @@ pip install temporal-luigi
 
 ## Your First Pipeline
 
-Define tasks as frozen dataclasses inheriting from `LuigiTask`. Notice that user task modules never import `temporalio`:
+Define tasks as frozen dataclasses inheriting from `LuigiTask`. Standard typed fields (`date`, `datetime`, `timedelta`, `Path`, `Enum`, `UUID`, `Decimal`, nested dataclasses, etc.) are automatically encoded and decoded across Temporal, the CLI, and the Web UI — and user task modules never import `temporalio`:
 
 ```python
 from dataclasses import dataclass
+import datetime
 from temporal_luigi import LocalTarget, LuigiTask
 
 
 @dataclass(frozen=True)
 class Extract(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/raw_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/raw_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
-        self.output().write_text(f"events:{self.date}\n")
+        self.output().write_text(f"events:{self.date.isoformat()}\n")
 
 
 @dataclass(frozen=True)
 class Summarize(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
 
     def requires(self) -> LuigiTask:
         return Extract(date=self.date, work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/summary_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/summary_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
-        raw = Extract(date=self.date, work_dir=self.work_dir).output().read_text()
+        raw = self.input().read_text()
         self.output().write_text(f"summary({raw.strip()})\n")
 ```
 
@@ -51,6 +52,7 @@ Run the pipeline against an ephemeral local Temporal server (zero external infra
 
 ```python
 import asyncio
+import datetime
 from temporalio.testing import WorkflowEnvironment
 from temporal_luigi import create_worker, run_task
 
@@ -62,7 +64,7 @@ async def main() -> None:
     ):
         summary = await run_task(
             env.client,
-            Summarize(date="2026-01-15", work_dir="/tmp/luigi_demo"),
+            Summarize(date=datetime.date(2026, 1, 15), work_dir="/tmp/luigi_demo"),
         )
         print(summary.format_ascii())
 

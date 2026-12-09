@@ -1991,6 +1991,9 @@ function readTriggerFormValues() {
     if (f.input_type === 'bool') {
       if (el.value === '__null__') out[f.name] = null;
       else out[f.name] = el.value === 'true';
+    } else if (f.input_type === 'enum') {
+      if (el.value === '__null__') out[f.name] = null;
+      else if (el.value !== '') out[f.name] = JSON.parse(el.value);
     } else if (f.input_type === 'int') {
       const raw = el.value.trim();
       if (raw === '') {
@@ -2009,6 +2012,17 @@ function readTriggerFormValues() {
       const n = parseFloat(raw);
       if (Number.isNaN(n)) throw new Error(`Field '${f.name}' must be a number.`);
       out[f.name] = n;
+    } else if (f.input_type === 'timedelta') {
+      const raw = el.value.trim();
+      if (raw === '') {
+        if (f.nullable) out[f.name] = null;
+        return;
+      }
+      if (/^[+-]?\d+(?:\.\d+)?$/.test(raw)) {
+        out[f.name] = parseFloat(raw);
+      } else {
+        out[f.name] = raw;
+      }
     } else if (f.input_type === 'json') {
       const raw = el.value.trim();
       if (raw === '') {
@@ -2084,6 +2098,31 @@ function renderTriggerForm() {
           <option value="true" ${strVal === 'true' ? 'selected' : ''}>true</option>
         </select>
       `;
+    } else if (f.input_type === 'enum' && Array.isArray(f.choices)) {
+      const selectedEnc = val === null ? '__null__' : (val === '' || val === undefined ? '' : JSON.stringify(val));
+      const opts = f.choices.map(c => {
+        const enc = JSON.stringify(c);
+        return `<option value="${esc(enc)}" ${selectedEnc === enc ? 'selected' : ''}>${esc(String(c))}</option>`;
+      }).join('');
+      inputHtml = `
+        <select class="form-select" id="trig-f-${esc(f.name)}">
+          ${!f.has_default && !f.nullable ? `<option value="" ${selectedEnc === '' ? 'selected' : ''}>— select —</option>` : ''}
+          ${f.nullable ? `<option value="__null__" ${selectedEnc === '__null__' ? 'selected' : ''}>null</option>` : ''}
+          ${opts}
+        </select>
+      `;
+    } else if (f.input_type === 'date') {
+      const disp = val === null || val === undefined ? '' : String(val);
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" type="date" style="font-family:var(--mono);" value="${esc(disp)}" />`;
+    } else if (f.input_type === 'time') {
+      const disp = val === null || val === undefined ? '' : String(val);
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" type="time" step="1" style="font-family:var(--mono);" value="${esc(disp)}" />`;
+    } else if (f.input_type === 'datetime') {
+      const disp = val === null || val === undefined ? '' : String(val);
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="${f.has_default ? esc(String(f.default)) : 'YYYY-MM-DDTHH:MM:SSZ'}" />`;
+    } else if (f.input_type === 'timedelta') {
+      const disp = val === null || val === undefined ? '' : String(val);
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="${f.has_default ? esc(String(f.default)) : 'seconds or PT1H30M'}" />`;
     } else if (f.input_type === 'int' || f.input_type === 'float') {
       const step = f.input_type === 'int' ? '1' : 'any';
       const disp = val === null || val === undefined ? '' : String(val);

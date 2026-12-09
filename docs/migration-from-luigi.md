@@ -9,13 +9,14 @@ Most pipeline code translates mechanically — user task modules still have **ze
 | Concept | Classic Luigi | Temporal-Luigi |
 |---|---|---|
 | Base class | `luigi.Task` | `LuigiTask` with `@dataclass(frozen=True)` |
-| Parameters | `luigi.Parameter()`, `luigi.IntParameter()`, etc. | Standard typed dataclass fields (JSON-serializable) |
+| Parameters | `luigi.Parameter()`, `luigi.IntParameter()`, etc. | Standard typed dataclass fields (`str`, `int`, `date`, `datetime`, `timedelta`, `Enum`, `Path`, nested `@dataclass`, etc.) |
 | Dependencies | `requires()` returning task / `list` / `dict` | Identical (`requires()`) |
 | Targets | `output()` + `input()` + `complete()` | Identical (`output()` + `input()` + `complete()`) |
 | Dynamic deps | `yield Task(...)` or `yield [...]` inside `run()` | Identical (`outputs = yield [...]`) |
 | Logical resources | `resources = {"db": 1}` class attribute | `config = TaskConfig(resources={"db": 1})` |
 | Retries & timeouts | `luigi.cfg` / `worker-retry-count` | `TaskConfig(max_attempts=..., timeout_seconds=...)` |
 | Worker routing | Manual multi-scheduler or separate worker configs | `TaskConfig(task_queue="gpu")` + worker pools |
+| Task execution model | Ephemeral forked OS processes (`--workers N` on one host) | Long-lived distributed worker processes running tasks in threads (`asyncio.to_thread`) |
 | Progress reporting | `set_status_message()`, `set_progress_percentage()` | Identical, plus `set_checkpoint()` / `get_last_checkpoint()` |
 | Scheduler daemon | Single-process `luigid` | Temporal Server (horizontally scalable, durable) |
 | Local execution | `luigi --module ... --local-scheduler` | `temporal-luigi module:Task --local` |
@@ -66,24 +67,25 @@ class EnrichOrders(luigi.Task):
 
 ```python
 from dataclasses import dataclass
+import datetime
 from temporal_luigi import LocalTarget, LuigiTask, TaskConfig
 
 
 @dataclass(frozen=True)
 class ExtractRawData(LuigiTask):
-    date: str  # ISO date string (JSON-serializable)
+    date: datetime.date
     work_dir: str
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/raw_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/raw_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
-        self.output().write_text(f"raw-events-{self.date}\n")
+        self.output().write_text(f"raw-events-{self.date.isoformat()}\n")
 
 
 @dataclass(frozen=True)
 class EnrichOrders(LuigiTask):
-    date: str
+    date: datetime.date
     work_dir: str
     config = TaskConfig(
         resources={"db": 1},
@@ -95,7 +97,7 @@ class EnrichOrders(LuigiTask):
         return ExtractRawData(date=self.date, work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/orders_{self.date}.txt")
+        return LocalTarget(f"{self.work_dir}/orders_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
         raw = self.input().read_text()
@@ -107,7 +109,7 @@ class EnrichOrders(LuigiTask):
 
 ### Key Code Changes
 
-1. **Replace `luigi.*Parameter()` with frozen dataclass fields**: Decorate tasks with `@dataclass(frozen=True)` and inherit from `LuigiTask`. Because Temporal serializes task specs across the Workflow/Activity boundary as JSON, keep parameters JSON-serializable (`str`, `int`, `float`, `bool`, `list`, `dict`, `None`) — convert `luigi.DateParameter()` / `DateMinuteParameter()` fields to ISO strings (e.g., `date: str`).
+1. **Replace `luigi.*Parameter()` with frozen dataclass fields**: Decorate tasks with `@dataclass(frozen=True)` and inherit from `LuigiTask`. Standard typed fields — including `date`, `datetime`, `time`, `timedelta`, `Path`, `Enum`, `UUID`, `Decimal`, `Literal`, typed collections, and nested `@dataclass` types (as well as duck-typed Pydantic v2 models if installed) — are automatically encoded to canonical JSON across the Temporal Workflow/Activity boundary and decoded back into typed Python objects inside Activities, the CLI (`--param date=2026-01-15`), and the Web UI.
 2. **Move runtime policies into `TaskConfig`**: Replace class attributes like `resources = {...}` and global `luigi.cfg` retry/timeout settings with `config = TaskConfig(...)`.
 3. **Prefer atomic target writes**: `LocalTarget.write_text()`, `write_json()`, and `temporary_path()` write to a sibling temp file and atomically `os.replace()`, preventing partial files on crash or retry.
 
@@ -169,6 +171,43 @@ Tasks route to specialized pools by setting `config = TaskConfig(task_queue="gpu
 ### 3. Trigger Pipelines Without `luigid`
 
 Trigger DAGs programmatically with `run_task()`, via the CLI (`temporal-luigi module:Task --target-host localhost:7233 ...`), or on a recurring cadence using Temporal Schedules targeting `LuigiDAGWorkflow`.
+
+## Execution Model: Processes vs. Threads
+
+One of the biggest behavioral shifts when moving off classic Luigi is **how and where your `run()` code executes**.
+
+### Before (Classic Luigi: Process-per-Task)
+
+- Running `luigi --workers N` spawns up to `N` **ephemeral forked OS child processes** on a single machine (or runs inline in the main process when `--workers 1`).
+- Each task gets its own process address space and GIL, and the OS reclaims all memory, file descriptors, and global state as soon as the child process exits.
+- Hung tasks can be hard-killed via `SIGKILL` when a worker timeout fires.
+- Downside: workers are tied to one host per CLI invocation, fork overhead adds up on many small tasks, and scaling across machines requires ad-hoc external orchestration.
+
+### After (Temporal-Luigi: Long-Lived Workers + Thread Pool)
+
+- You run **long-lived Temporal worker processes** scaled horizontally across hosts, containers, or Kubernetes pods (optionally separated by `task_queue`).
+- Inside each worker process, `LuigiActivities` are `async def` activities that execute your synchronous `is_complete()`, `requires()`, and `run()` methods on Python's thread pool via `asyncio.to_thread()`.
+- Running user code in threads inside an `async` worker keeps Temporal's event loop responsive for background heartbeats and async Workflow Updates (dynamic `yield` and resource acquisition), without requiring user tasks to be `async`.
+- Tradeoffs: concurrent tasks inside the same worker process share memory and the Python GIL, worker processes stay alive across runs, and Python threads cannot be `SIGKILL`ed on timeout or cancellation.
+
+### What You Should Do When Migrating
+
+1. **Audit tasks for thread safety and process-global state**
+   - Avoid `os.chdir()`, mutating `os.environ`, unguarded module-level globals, or non-thread-safe singletons (e.g., global `matplotlib.pyplot` state or shared non-thread-safe DB connections).
+   - Use explicit paths (`Path`), pass settings through dataclass fields, and create per-task clients or thread-safe connection pools.
+   - Clean up resources in `finally:` blocks (close files, DB cursors, temp directories, and large in-memory objects) so long-lived worker processes do not leak memory or file descriptors over time.
+
+2. **Scale CPU-bound Python work with multiple worker *processes*, not threads**
+   - I/O-bound tasks and C extensions that release the GIL (NumPy, Polars, PyArrow, DuckDB, HTTP/SQL calls) parallelize cleanly across threads in one worker.
+   - Pure-Python CPU-bound loops share the GIL within a single worker process. To use multiple cores, run **multiple worker OS processes / container replicas** polling the same `task_queue` (for example, 1 worker process per CPU core), and instantiate `temporalio.worker.Worker` directly with `LuigiActivities` if you need to tune `max_concurrent_activities` per process.
+
+3. **Set explicit I/O timeouts and isolate killable workloads in subprocesses**
+   - Because Python threads cannot be forcibly killed, always set timeouts on HTTP, database, and RPC clients inside `run()`, alongside `TaskConfig(timeout_seconds=...)`.
+   - Note that Temporal-Luigi's automatic background heartbeat loop keeps heartbeating while the worker process is alive — it detects worker crashes/OOMs, not deadlocked threads inside user code.
+   - For tasks that use non-thread-safe native libraries, spawn external CLI tools (`dbt`, `spark-submit`, `ffmpeg`), or require hard `SIGKILL` termination on timeout, run them via `subprocess.run(..., timeout=...)` inside `run()`.
+
+4. **Separate queues for heavy dynamic `yield` fan-ins**
+   - A generator task holds an activity slot while awaiting `yield [...]`. For deep recursive or high fan-in pipelines, route parent generator tasks and leaf tasks to separate `task_queue`s (e.g., `"orchestration"` vs. `"compute"`) so waiting parents cannot starve leaf work on a small worker pool.
 
 ## Production Pain Points Solved Along the Way
 

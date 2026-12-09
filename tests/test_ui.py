@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Generator
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time, timedelta
+from enum import StrEnum
 from pathlib import Path
 import threading
+from typing import Literal
 import uuid
 
 import httpx
@@ -210,6 +213,52 @@ class UiRerunRoot(LuigiTask):
 
     def run(self) -> None:
         self.output().write_text("rerun-ok")
+
+
+class UiEnv(StrEnum):
+    DEV = "dev"
+    PROD = "prod"
+
+
+@dataclass(frozen=True)
+class UiRichTypedTask(LuigiTask):
+    """Richly typed sample task with date, datetime, time, timedelta, enum, and Path."""
+
+    work_dir: Path
+    run_date: date = date(2026, 1, 15)
+    started_at: datetime | None = None
+    cutoff: time = time(9, 30, 0)
+    window: timedelta = timedelta(minutes=45)
+    env: UiEnv = UiEnv.DEV
+    mode: Literal["fast", "safe"] = "fast"
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(
+            str(
+                self.work_dir
+                / f"rich_{self.run_date.isoformat()}_{self.env.value}.json"
+            )
+        )
+
+    def run(self) -> None:
+        assert isinstance(self.work_dir, Path)
+        assert type(self.run_date) is date
+        assert self.started_at is None or isinstance(self.started_at, datetime)
+        assert isinstance(self.cutoff, time)
+        assert isinstance(self.window, timedelta)
+        assert isinstance(self.env, UiEnv)
+        self.output().write_json(
+            {
+                "run_date": self.run_date.isoformat(),
+                "started_at": self.started_at.astimezone(UTC).isoformat()
+                if self.started_at
+                else None,
+                "cutoff": self.cutoff.isoformat(),
+                "window_seconds": self.window.total_seconds(),
+                "env": self.env.value,
+                "mode": self.mode,
+            }
+        )
 
 
 class _NotATask:
@@ -696,3 +745,104 @@ def test_cli_ui_parser_and_flags() -> None:
     with pytest.raises(SystemExit) as exc_info:
         main(["mod.sub:Task", "--ui"])
     assert exc_info.value.code == 2
+
+
+async def test_ui_inspect_and_trigger_rich_typed_task(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"ui-rich-q-{run_key}"
+    spec_str = f"{UiRichTypedTask.__module__}:{UiRichTypedTask.__name__}"
+
+    app = create_ui_app(temporal_env.client)
+    transport = httpx.ASGITransport(app=app)
+
+    async with (
+        create_worker(temporal_env.client, task_queue=queue),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as http,
+    ):
+        insp = await http.get("/api/tasks/inspect", params={"spec": spec_str})
+        assert insp.status_code == 200
+        info = insp.json()
+        by_name = {f["name"]: f for f in info["fields"]}
+
+        assert by_name["work_dir"]["input_type"] == "str"
+        assert by_name["work_dir"]["type_label"] == "Path"
+        assert by_name["work_dir"]["required"] is True
+
+        assert by_name["run_date"]["input_type"] == "date"
+        assert by_name["run_date"]["has_default"] is True
+        assert by_name["run_date"]["required"] is False
+        assert by_name["run_date"]["default"] == "2026-01-15"
+
+        assert by_name["started_at"]["input_type"] == "datetime"
+        assert by_name["started_at"]["nullable"] is True
+
+        assert by_name["cutoff"]["input_type"] == "time"
+        assert by_name["cutoff"]["default"] == "09:30:00"
+
+        assert by_name["window"]["input_type"] == "timedelta"
+        assert by_name["window"]["default"] == 2700.0
+
+        assert by_name["env"]["input_type"] == "enum"
+        assert by_name["env"]["choices"] == ["dev", "prod"]
+        assert by_name["env"]["default"] == "dev"
+
+        assert by_name["mode"]["input_type"] == "enum"
+        assert by_name["mode"]["choices"] == ["fast", "safe"]
+        assert by_name["mode"]["default"] == "fast"
+
+        # Invalid date / enum rejected with 400 before scheduling
+        bad_date = await http.post(
+            "/api/runs/trigger",
+            json={
+                "task": spec_str,
+                "params": {"work_dir": str(tmp_path), "run_date": "not-a-date"},
+                "task_queue": queue,
+            },
+        )
+        assert bad_date.status_code == 400
+
+        bad_enum = await http.post(
+            "/api/runs/trigger",
+            json={
+                "task": spec_str,
+                "params": {"work_dir": str(tmp_path), "env": "staging"},
+                "task_queue": queue,
+            },
+        )
+        assert bad_enum.status_code == 400
+
+        # Valid trigger runs end-to-end through Temporal with typed values
+        trig = await http.post(
+            "/api/runs/trigger",
+            json={
+                "task": spec_str,
+                "params": {
+                    "work_dir": str(tmp_path),
+                    "run_date": "2026-02-20",
+                    "started_at": "2026-02-20T14:00:00Z",
+                    "window": "PT1H",
+                    "env": "prod",
+                    "mode": "safe",
+                },
+                "task_queue": queue,
+            },
+        )
+        assert trig.status_code == 201
+        wf_id = trig.json()["workflow_id"]
+
+        handle = temporal_env.client.get_workflow_handle_for(
+            LuigiDAGWorkflow.run, wf_id
+        )
+        summary = await handle.result()
+        assert summary.succeeded()
+
+        out = tmp_path / "rich_2026-02-20_prod.json"
+        assert out.exists()
+        text = out.read_text()
+        assert '"run_date": "2026-02-20"' in text
+        assert '"started_at": "2026-02-20T14:00:00+00:00"' in text
+        assert '"window_seconds": 3600.0' in text
+        assert '"env": "prod"' in text
+        assert '"mode": "safe"' in text

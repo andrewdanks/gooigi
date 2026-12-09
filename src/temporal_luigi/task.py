@@ -212,9 +212,12 @@ class LuigiTask:
     """Base class for user-defined Luigi tasks.
 
     Subclasses should be decorated with ``@dataclass(frozen=True)`` and declare
-    JSON-serializable parameters as dataclass fields. Override ``config`` with
-    a :class:`TaskConfig` instance to customize ``task_queue``, ``resources``,
-    ``version``, retries, or timeouts without polluting task parameter names.
+    typed task parameters as dataclass fields (primitives, ``date``, ``datetime``,
+    ``time``, ``timedelta``, ``Path``, ``Enum``, ``UUID``, ``Decimal``, ``Literal``,
+    typed collections, nested dataclasses, or duck-typed Pydantic v2 models).
+    Override ``config`` with a :class:`TaskConfig` instance to customize
+    ``task_queue``, ``resources``, ``version``, retries, or timeouts without
+    polluting task parameter names.
     """
 
     config: TaskConfig = TaskConfig()

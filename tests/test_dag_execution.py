@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 import threading
 import uuid
@@ -274,3 +276,86 @@ async def test_per_task_retry_and_timeout_overrides(
         assert summary.succeeded()
         assert _RUN_COUNTS[f"{run_key}:flaky"] == 3
         assert task.output().read_json() == {"succeeded_on_attempt": 3}
+
+
+class DagEnv(StrEnum):
+    DEV = "dev"
+    PROD = "prod"
+
+
+@dataclass(frozen=True)
+class DateWindow:
+    start: date
+    span: timedelta
+
+
+@dataclass(frozen=True)
+class TypedExtractTask(LuigiTask):
+    work_dir: Path
+    window: DateWindow
+    as_of: datetime
+    env: DagEnv
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(
+            str(self.work_dir / f"extract_{self.window.start.isoformat()}.json")
+        )
+
+    def run(self) -> None:
+        end = self.window.start + self.window.span
+        self.output().write_json(
+            {
+                "start": self.window.start.isoformat(),
+                "end": end.isoformat(),
+                "as_of": self.as_of.astimezone(UTC).isoformat(),
+                "env": self.env.value,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class TypedRollupTask(LuigiTask):
+    work_dir: Path
+    run_date: date
+    as_of: datetime
+    env: DagEnv = DagEnv.PROD
+
+    def requires(self) -> LuigiTask:
+        return TypedExtractTask(
+            work_dir=self.work_dir,
+            window=DateWindow(start=self.run_date, span=timedelta(days=3)),
+            as_of=self.as_of,
+            env=self.env,
+        )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(
+            str(self.work_dir / f"rollup_{self.run_date.isoformat()}.json")
+        )
+
+    def run(self) -> None:
+        extracted = self.input().read_json()
+        self.output().write_json({"rollup_for": self.run_date.isoformat(), **extracted})
+
+
+async def test_dag_execution_with_date_datetime_timedelta_enum_and_nested_dataclass(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    queue = f"typed-dag-q-{uuid.uuid4().hex[:8]}"
+    root = TypedRollupTask(
+        work_dir=tmp_path,
+        run_date=date(2026, 3, 10),
+        as_of=datetime(2026, 3, 10, 12, 0, tzinfo=UTC),
+    )
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        assert summary.succeeded()
+        assert len(summary.tasks_by_status(TaskStatus.SUCCEEDED)) == 2
+        assert root.output().read_json() == {
+            "rollup_for": "2026-03-10",
+            "start": "2026-03-10",
+            "end": "2026-03-13",
+            "as_of": "2026-03-10T12:00:00+00:00",
+            "env": "prod",
+        }

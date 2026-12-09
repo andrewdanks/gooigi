@@ -15,7 +15,7 @@ python -m temporal_luigi MODULE:CLASS [OPTIONS]
 | Flag | Default | Description |
 |---|---|---|
 | `--version` | — | Show the installed `temporal-luigi` version and exit. |
-| `--param KEY=VALUE` | `[]` | Task parameter (JSON-parsed if valid JSON, otherwise kept as a string). Repeatable. |
+| `--param KEY=VALUE` | `[]` | Task parameter (JSON-parsed if valid JSON, otherwise kept as a string, then decoded against the task's type annotations such as `date`, `datetime`, `timedelta`, `Enum`, `Path`, etc.). Repeatable. |
 | `--local` | `False` | Run against an ephemeral local Temporal dev server and embedded worker. |
 | `--ui` | `False` | With `--local`, launch the optional Web UI server and keep it open after completion. |
 | `--ui-host HOST` | `127.0.0.1` | Host interface for the embedded `--ui` server. |

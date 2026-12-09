@@ -2,7 +2,7 @@
 
 A modern Python re-implementation of Spotify's **[Luigi](https://github.com/spotify/luigi)** backed by **[Temporal](https://github.com/temporalio/temporal)**.
 
-Luigi was once the most widely adopted Python workflow engine — powering production data pipelines at Stripe, Spotify, Foursquare, SeatGeek, and many others. It got a lot of core concepts right: its Make-style, target-driven `requires()` / `output()` / `input()` / `run()` model is intuitive, composable, and easy to build with. But it lacked true distributed execution and depended on a single-process scheduler that doesn't scale horizontally.
+Luigi was once the most widely adopted Python workflow engine — powering production data pipelines at Stripe, Spotify, Foursquare, SeatGeek, and many others. It got a lot of core concepts right: its Target-driven model is intuitive, composable, and easy to build with. But it lacked true distributed execution and depended on a single-process scheduler that doesn't scale horizontally.
 
 Modern alternatives exist, but follow very different philosophies. Airflow, for example, centers around schedule-driven, static DAGs rather than Asset/Target-driven backward resolution. And Temporal is general-purpose: it isn't data-centric, has no built-in concept of assets, and requires one to learn replay determinism and low-level orchestration primitives that aren't directly relevant to writing data pipelines.
 
@@ -16,12 +16,13 @@ For teams still running legacy Luigi, it offers a practical pathway off the old 
 
 ```python
 from dataclasses import dataclass
+import datetime
 from temporal_luigi import LocalTarget, LuigiTask, TaskConfig
 
 
 @dataclass(frozen=True)
 class ScoreRegion(LuigiTask):
-    date: str
+    date: datetime.date
     region: str
     config = TaskConfig(
         version="2",          # Bumping automatically invalidates downstream tasks
@@ -30,7 +31,9 @@ class ScoreRegion(LuigiTask):
     )
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"/tmp/data/scores_{self.date}_{self.region}.json")
+        return LocalTarget(
+            f"/tmp/data/scores_{self.date.isoformat()}_{self.region}.json"
+        )
 
     def run(self) -> None:
         # Resume mid-work from Temporal Heartbeat checkpoints on retry
@@ -43,7 +46,7 @@ class ScoreRegion(LuigiTask):
 
 @dataclass(frozen=True)
 class DailyRollup(LuigiTask):
-    date: str
+    date: datetime.date
     config = TaskConfig(version="1")
 
     def requires(self) -> list[LuigiTask]:
@@ -53,7 +56,7 @@ class DailyRollup(LuigiTask):
         ]
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"/tmp/data/rollup_{self.date}.json")
+        return LocalTarget(f"/tmp/data/rollup_{self.date.isoformat()}.json")
 
     def run(self) -> None:
         input_data = [t.read_json() for t in self.input()]
@@ -79,7 +82,7 @@ temporal-luigi pipeline:DailyRollup --local --ui \
 ## Improvements
 
 * **Distributed & horizontally scalable**: Run tasks across distributed worker pools (including specialized queues like `task_queue="gpu"`) backed by Temporal's horizontally scalable scheduling — no single-process `luigid` bottleneck.
-* **Type safety & modern Python**: Plain `@dataclass(frozen=True)` tasks with standard type annotations and PEP 561 typing (`py.typed`, strict `mypy`) replace untyped `luigi.Parameter()` descriptors for full IDE autocomplete and static checking.
+* **Type safety & rich typed parameters**: Plain `dataclass` tasks with PEP 561 typing replace `luigi.*Parameter()` descriptors, with a zero-dependency codec for `date`, `datetime`, `time`, `timedelta`, `Path`, `Enum`, `UUID`, `Decimal`, `Literal`, typed collections, nested dataclasses, and duck-typed Pydantic v2 models across Python, CLI flags, and Web UI forms.
 * **Durable crash recovery**: Workflow state replays cleanly across orchestrator or worker crashes without restarting already-completed upstream tasks.
 * **Heartbeat checkpoints & mid-work resume**: Persist progress with `set_checkpoint()` and resume on retry via `get_last_checkpoint()`.
 * **Target versioning**: Set `TaskConfig(version="2")` on an upstream task to automatically invalidate and recompute downstream outputs while untouched branches stay `ALREADY_DONE`.
