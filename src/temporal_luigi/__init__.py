@@ -6,7 +6,10 @@ from importlib.metadata import PackageNotFoundError, version
 
 from temporal_luigi.activities import LuigiActivities
 from temporal_luigi.models import (
+    DAGEdge,
+    DAGSnapshot,
     ExecutionSummary,
+    TaskNodeSnapshot,
     TaskOutcome,
     TaskStatus,
     format_execution_summary,
@@ -33,7 +36,9 @@ except PackageNotFoundError:  # pragma: no cover
 
 __all__ = [
     "DEFAULT_RESOURCE_MANAGER_ID",
+    "DAGEdge",
     "DAGRunInput",
+    "DAGSnapshot",
     "ExecutionSummary",
     "LocalTarget",
     "LuigiActivities",
@@ -43,6 +48,7 @@ __all__ = [
     "ResourceState",
     "Target",
     "TaskConfig",
+    "TaskNodeSnapshot",
     "TaskOutcome",
     "TaskSpec",
     "TaskStatus",

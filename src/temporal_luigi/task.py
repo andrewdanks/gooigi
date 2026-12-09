@@ -63,7 +63,14 @@ class Target(ABC):
 
 @dataclass(frozen=True)
 class LocalTarget(Target):
-    """A filesystem-backed :class:`Target` with atomic writes and version metadata."""
+    """A filesystem-backed :class:`Target` with atomic write helpers and version metadata.
+
+    ``write_text()``, ``write_json()``, and ``temporary_path()`` write to a
+    temporary sibling file and atomically ``os.replace()`` on completion so
+    crashed tasks never leave partial files that pass ``exists()``. For
+    distributed workers without a shared filesystem, subclass :class:`Target`
+    for object storage (S3/GCS) or databases.
+    """
 
     path: str
 

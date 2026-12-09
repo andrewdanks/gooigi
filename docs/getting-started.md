@@ -162,7 +162,9 @@ class ResumableBatchJob(LuigiTask):
 
         for idx in range(resumed_from, self.total_items):
             processed.append(idx)
-            self.set_status_message(f"Processed item {len(processed)}/{self.total_items}")
+            self.set_status_message(
+                f"Processed item {len(processed)}/{self.total_items}"
+            )
             self.set_progress_percentage((len(processed) / self.total_items) * 100.0)
             self.set_checkpoint(list(processed))
 
@@ -170,6 +172,9 @@ class ResumableBatchJob(LuigiTask):
 ```
 
 See Demo 4 in `examples/demo_pipeline.py` for a runnable crash-and-resume demonstration.
+
+!!! warning "Heartbeat checkpoints are best-effort bookmarks"
+    Temporal throttles heartbeats asynchronously (up to `min(heartbeat_timeout * 0.8, 60s)`), so a crash before the next flush can lose recent progress. Treat `set_checkpoint()` as an at-least-once cursor for **idempotent** batch work (keeping payloads small, e.g., an offset or page token) rather than a transactional commit log. See [Architecture](architecture.md#heartbeat-checkpoints-set_checkpoint-get_last_checkpoint) for details.
 
 ## Cascading Target Versioning
 

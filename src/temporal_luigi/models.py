@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 
 class TaskStatus(StrEnum):
@@ -24,6 +25,60 @@ class TaskOutcome:
     task_id: str
     status: TaskStatus
     error: str | None = None
+
+
+@dataclass
+class TaskNodeSnapshot:
+    """Detailed point-in-time snapshot of a single task node in a DAG run."""
+
+    task_id: str
+    label: str
+    class_name: str
+    module: str
+    params: dict[str, Any] = field(default_factory=dict)
+    status: TaskStatus = TaskStatus.PENDING
+    error: str | None = None
+    error_traceback: str | None = None
+    task_queue: str = "default"
+    resources: dict[str, int] = field(default_factory=dict)
+    version: str | None = None
+    effective_version: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    is_dynamic: bool = False
+
+
+@dataclass
+class DAGEdge:
+    """Directed dependency edge: ``source`` depends on ``target``."""
+
+    source: str
+    target: str
+    dynamic: bool = False
+
+
+@dataclass
+class DAGSnapshot:
+    """Complete live DAG graph and task state for a workflow execution."""
+
+    root_task_id: str
+    nodes: dict[str, TaskNodeSnapshot] = field(default_factory=dict)
+    edges: list[DAGEdge] = field(default_factory=list)
+    resource_manager_id: str | None = None
+
+    def to_summary(self) -> ExecutionSummary:
+        """Project this snapshot into a compact :class:`ExecutionSummary`."""
+        return ExecutionSummary(
+            root_task_id=self.root_task_id,
+            outcomes={
+                tid: TaskOutcome(
+                    task_id=node.task_id,
+                    status=node.status,
+                    error=node.error,
+                )
+                for tid, node in self.nodes.items()
+            },
+        )
 
 
 @dataclass

@@ -22,7 +22,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv sync --group dev
+      - run: uv sync --group dev --extra ui
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy src tests examples
@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-      - run: uv sync --group dev
+      - run: uv sync --group dev --extra ui
       - run: uv run pytest --cov=temporal_luigi --cov-report=term-missing --cov-report=xml
 
   build:

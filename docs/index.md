@@ -4,6 +4,8 @@ A clean, minimal, well-tested Python re-implementation of Spotify's **Luigi** da
 
 Pipeline authors write plain Python `@dataclass(frozen=True)` tasks using Luigi's familiar `requires()` / `output()` / `run()` mental model—with **zero** `temporalio` imports in user task code—while Temporal handles durable execution, diamond DAG deduplication, dynamic `yield` dependencies, global logical resources, and live observability.
 
+![Temporal-Luigi Web UI showing an interactive DAG graph, task statuses, and full Python stack trace inspector](images/ui-screenshot.jpg)
+
 ## Why Temporal-Luigi?
 
 - **Clean separation of concerns**: User tasks live in plain Python dataclasses with zero Temporal determinism constraints; all I/O runs inside Activities.

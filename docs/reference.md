@@ -23,6 +23,9 @@
       members:
         - TaskStatus
         - TaskOutcome
+        - TaskNodeSnapshot
+        - DAGEdge
+        - DAGSnapshot
         - ExecutionSummary
         - format_execution_summary
 

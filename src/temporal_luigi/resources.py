@@ -28,6 +28,7 @@ class ResourceState:
     capacity: dict[str, int]
     leases: dict[str, dict[str, int]] = field(default_factory=dict)
     continue_as_new_threshold: int = 500
+    waiters: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @workflow.defn
@@ -41,23 +42,29 @@ class ResourceManagerWorkflow:
             leases={k: dict(v) for k, v in state.leases.items()},
             continue_as_new_threshold=state.continue_as_new_threshold,
         )
+        self._waiters: dict[str, dict[str, int]] = {}
         self._ops: int = 0
 
     def _update_current_details(self) -> None:
         lines = [
             "### Resource Pool",
             "",
-            "| Resource | Used | Capacity |",
-            "|---|---:|---:|",
+            "| Resource | Used | Capacity | Waiting |",
+            "|---|---:|---:|---:|",
         ]
         for name, cap in sorted(self._state.capacity.items()):
-            lines.append(f"| `{name}` | {self._used(name)} | {cap} |")
+            waiting = sum(1 for req in self._waiters.values() if req.get(name, 0) > 0)
+            lines.append(f"| `{name}` | {self._used(name)} | {cap} | {waiting} |")
         if self._state.leases:
             lines.extend(["", "### Active Leases", ""])
             for lease_id, req in sorted(self._state.leases.items()):
                 lines.append(f"- `{lease_id}`: `{req}`")
         else:
             lines.extend(["", "_No active leases._"])
+        if self._waiters:
+            lines.extend(["", "### Queued Waiters", ""])
+            for lease_id, req in sorted(self._waiters.items()):
+                lines.append(f"- `{lease_id}`: `{req}`")
         workflow.set_current_details("\n".join(lines))
 
     @workflow.run
@@ -99,13 +106,19 @@ class ResourceManagerWorkflow:
         waiters always re-verify available capacity upon waking.
         """
         self._ops += 1
-        while lease_id not in self._state.leases and not self._can_allocate(req):
-            await workflow.wait_condition(
-                lambda: lease_id in self._state.leases or self._can_allocate(req)
-            )
-        if lease_id not in self._state.leases:
-            self._state.leases[lease_id] = dict(req)
-            workflow.logger.debug("Acquired lease %s: %s", lease_id, req)
+        if lease_id not in self._state.leases and not self._can_allocate(req):
+            self._waiters[lease_id] = dict(req)
+            self._update_current_details()
+        try:
+            while lease_id not in self._state.leases and not self._can_allocate(req):
+                await workflow.wait_condition(
+                    lambda: lease_id in self._state.leases or self._can_allocate(req)
+                )
+            if lease_id not in self._state.leases:
+                self._state.leases[lease_id] = dict(req)
+                workflow.logger.debug("Acquired lease %s: %s", lease_id, req)
+        finally:
+            self._waiters.pop(lease_id, None)
             self._update_current_details()
 
     @acquire.validator
@@ -131,11 +144,21 @@ class ResourceManagerWorkflow:
             workflow.logger.debug("Released lease %s: %s", lease_id, removed)
         self._update_current_details()
 
+    @workflow.signal
+    def set_capacity(self, capacity: dict[str, int]) -> None:
+        """Update logical resource capacity limits at runtime."""
+        self._ops += 1
+        for name, limit in capacity.items():
+            if limit >= 0:
+                self._state.capacity[name] = limit
+        self._update_current_details()
+
     @workflow.query
     def get_state(self) -> ResourceState:
-        """Return a snapshot of current resource capacity and active leases."""
+        """Return a snapshot of current resource capacity, active leases, and waiters."""
         return ResourceState(
             capacity=dict(self._state.capacity),
             leases={k: dict(v) for k, v in self._state.leases.items()},
             continue_as_new_threshold=self._state.continue_as_new_threshold,
+            waiters={k: dict(v) for k, v in self._waiters.items()},
         )

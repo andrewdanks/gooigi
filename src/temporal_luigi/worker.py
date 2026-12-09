@@ -142,6 +142,7 @@ async def run_task(
         ),
         id=wf_id,
         task_queue=task_queue,
+        memo={"luigi_root": spec.display_name()},
         static_summary=f"Luigi DAG: {spec.display_name()}",
         static_details=(
             f"**Root task:** `{spec.task_id()}`\n\n"

@@ -4,10 +4,17 @@ A minimal Python re-implementation of Spotify's **Luigi** backed by **Temporal**
 
 Write plain Python `@dataclass` tasks using Luigi's `requires()` / `output()` / `input()` / `run()` model — with zero `temporalio` imports — while Temporal handles durable execution, retries, resource leases, and live observability.
 
+![Temporal-Luigi Web UI showing an interactive DAG graph, task statuses, and full Python stack trace inspector](docs/images/ui-screenshot.jpg)
+
+## Why Temporal-Luigi?
+
+* **Luigi got the data DSL right, not the distributed runtime**: Target-driven backward pruning and `requires()` / `output()` / `run()` remain one of the cleanest mental models for data pipelines — yet as Luigi's own README notes, its central scheduler wasn't built for scalable distributed execution. Teams already invested in Luigi can modernize the engine without rewriting their pipelines.
+* **Domain ergonomics without Temporal boilerplate**: Raw Temporal is general-purpose and requires data engineers to think about replay determinism while hand-rolling diamond dedup, target pruning, resource semaphores, and DAG summaries. Temporal-Luigi hides those mechanics behind a familiar, zero-`temporalio` task API.
+* **A compact Durable Execution reference**: Built as the companion codebase for an upcoming technical blog post showing how Activities, Workflows, Workflow Updates (with validators), Queries, Entity Workflows, Continue-As-New, Heartbeat checkpoints, and Task Queues fit together in a real engine.
+
 ## Luigi Features
 
-* **Declarative DAGs**: `requires()`, `output()`, `input()`, `complete()`, and `run()` with single, `list`, and `dict` dependencies/targets.
-* **Atomic `LocalTarget`**: `temporary_path()`, `write_text()`, and `write_json()` write via temp files + `os.replace()`.
+* **Declarative DAGs**: `requires()`, `output()`, `input()`, `complete()`, and `run()` with single, `list`, and `dict` dependencies/targets, plus pluggable `Target` / `LocalTarget`.
 * **Backward pruning & diamond dedup**: Completed tasks are pruned as `ALREADY_DONE`; shared upstream tasks run once per DAG.
 * **Dynamic `yield` dependencies**: Yield tasks mid-`run()` and receive their outputs directly (`a, b = yield [TaskA(), TaskB()]`), with cycle detection.
 * **Global logical resources**: `TaskConfig(resources={"db": 2})` enforces cluster-wide concurrency limits.
@@ -20,6 +27,7 @@ Write plain Python `@dataclass` tasks using Luigi's `requires()` / `output()` / 
 * **Cascading Merkle target versioning**: Set `TaskConfig(version="2")` on an upstream task to automatically invalidate and recompute downstream outputs while untouched branches stay `ALREADY_DONE`.
 * **Per-task retries, timeouts & worker pools**: Configure `max_attempts`, backoff, timeouts, and `task_queue` (e.g. `"gpu"`) via `TaskConfig`.
 * **Rich Temporal Web UI**: Human-readable activity summaries, live Markdown DAG status tables (`set_current_details()`), and failed workflows carrying both the ASCII box and structured `ExecutionSummary`.
+* **Optional Stateless Luigi Web UI (`temporal-luigi[ui]`)**: Interactive DAG graph (static vs. dynamic `yield` edges), live task progress bars/checkpoints from Activity heartbeats, and global resource pool / waiter monitoring — backed directly by Temporal with zero separate database.
 
 ## Quickstart
 
@@ -38,6 +46,13 @@ uv run python -m examples.demo_pipeline --target-host localhost:7233
 # Run a single task via the CLI
 uv run temporal-luigi examples.demo_pipeline:DailyReport --local \
   --param date=2026-01-15 --param work_dir=/tmp/temporal_luigi_cli --resource db=2
+
+# Launch the optional stateless Web UI (install with `uv sync --extra ui` or `pip install 'temporal-luigi[ui]'`)
+uv run temporal-luigi ui --target-host localhost:7233 --port 8082
+
+# Or watch a local ephemeral run directly in the Web UI
+uv run temporal-luigi examples.demo_pipeline:DailyReport --local --ui \
+  --param date=2026-01-15 --param work_dir=/tmp/temporal_luigi_cli --resource db=2
 ```
 
 ## Architecture
@@ -52,6 +67,7 @@ uv run temporal-luigi examples.demo_pipeline:DailyReport --local \
 | Live progress & summary | `@workflow.query`, `set_current_details()`, & heartbeats | `src/temporal_luigi/models.py` |
 | Global logical resources | `ResourceManagerWorkflow` Entity Workflow + Continue-As-New | `src/temporal_luigi/resources.py` |
 | Worker pools | Activity `task_queue` routing | `src/temporal_luigi/worker.py` |
+| Web UI (`temporal-luigi[ui]`) | Stateless Starlette/Uvicorn server querying Temporal directly | `src/temporal_luigi/ui/` |
 
 ## Limitations & Production Tradeoffs
 

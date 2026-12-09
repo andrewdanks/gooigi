@@ -17,6 +17,9 @@ python -m temporal_luigi MODULE:CLASS [OPTIONS]
 | `--version` | — | Show the installed `temporal-luigi` version and exit. |
 | `--param KEY=VALUE` | `[]` | Task parameter (JSON-parsed if valid JSON, otherwise kept as a string). Repeatable. |
 | `--local` | `False` | Run against an ephemeral local Temporal dev server and embedded worker. |
+| `--ui` | `False` | With `--local`, launch the optional Web UI server and keep it open after completion. |
+| `--ui-host HOST` | `127.0.0.1` | Host interface for the embedded `--ui` server. |
+| `--ui-port PORT` | `8082` | Port for the embedded `--ui` server. |
 | `--target-host HOST` | `localhost:7233` | Temporal server address when not using `--local`. |
 | `--namespace NS` | `default` | Temporal namespace. |
 | `--task-queue QUEUE` | `default` | Temporal task queue. |
@@ -46,6 +49,31 @@ Run against a running Temporal server (`temporal server start-dev`):
 ```bash
 uv run temporal-luigi examples.demo_pipeline:DailyReport \
   --target-host localhost:7233 \
+  --param date=2026-01-15 \
+  --param work_dir=/tmp/temporal_luigi_cli \
+  --resource db=2
+```
+
+## Web UI Server (`temporal-luigi[ui]`)
+
+Install the optional UI dependencies (`pip install "temporal-luigi[ui]"` or `uv sync --extra ui`) and launch the stateless Web UI against any Temporal server:
+
+```bash
+temporal-luigi ui --target-host localhost:7233 --namespace default --port 8082
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--target-host HOST` | `localhost:7233` | Temporal server address. |
+| `--namespace NS` | `default` | Temporal namespace. |
+| `--host HOST` | `127.0.0.1` | Interface to bind the HTTP server to. |
+| `--port PORT` | `8082` | HTTP port for the Web UI. |
+| `--open` | `False` | Open the Web UI in your default browser on startup. |
+
+You can also inspect an ephemeral local run directly in the browser using `--local --ui`:
+
+```bash
+temporal-luigi examples.demo_pipeline:DailyReport --local --ui \
   --param date=2026-01-15 \
   --param work_dir=/tmp/temporal_luigi_cli \
   --resource db=2

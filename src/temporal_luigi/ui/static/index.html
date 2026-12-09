@@ -1,0 +1,3131 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Temporal-Luigi UI</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elevated: #121722;
+    --bg-card: #171e2c;
+    --bg-hover: #1e2738;
+    --border: #253046;
+    --border-strong: #344361;
+    --text: #e6edf7;
+    --text-muted: #8b9bb4;
+    --text-dim: #64748b;
+    --accent: #6366f1;
+    --accent-soft: rgba(99, 102, 241, 0.16);
+
+    --status-running: #3b82f6;
+    --status-running-bg: rgba(59, 130, 246, 0.15);
+    --status-succeeded: #10b981;
+    --status-succeeded-bg: rgba(16, 185, 129, 0.15);
+    --status-already: #14b8a6;
+    --status-already-bg: rgba(20, 184, 166, 0.14);
+    --status-pending: #94a3b8;
+    --status-pending-bg: rgba(148, 163, 184, 0.14);
+    --status-failed: #f43f5e;
+    --status-failed-bg: rgba(244, 63, 94, 0.16);
+    --status-upstream: #f59e0b;
+    --status-upstream-bg: rgba(245, 158, 11, 0.16);
+    --dynamic: #a855f7;
+    --dynamic-bg: rgba(168, 85, 247, 0.16);
+
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    --grid-dot: rgba(148, 163, 184, 0.12);
+  }
+
+  [data-theme="light"] {
+    --bg: #f6f8fb;
+    --bg-elevated: #ffffff;
+    --bg-card: #ffffff;
+    --bg-hover: #f1f5f9;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-dim: #64748b;
+    --accent: #4f46e5;
+    --accent-soft: rgba(79, 70, 229, 0.10);
+    --shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+    --grid-dot: rgba(100, 116, 139, 0.16);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    overflow: hidden;
+  }
+
+  button, input, select {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+  }
+
+  /* Top Header */
+  .topbar {
+    height: 52px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 16px;
+    z-index: 20;
+    position: relative;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+  .brand-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    background: linear-gradient(135deg, #10b981 0%, #6366f1 100%);
+    display: grid;
+    place-items: center;
+    color: #fff;
+    font-weight: 800;
+    font-size: 13px;
+  }
+  .version-tag {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 1px 7px;
+  }
+
+  .nav-tabs {
+    display: flex;
+    gap: 4px;
+    background: var(--bg);
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+  .nav-tab {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    padding: 5px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.12s, color 0.12s;
+  }
+  .nav-tab:hover { color: var(--text); }
+  .nav-tab.active {
+    background: var(--bg-card);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.18);
+  }
+  .nav-badge {
+    font-size: 11px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .nav-badge.running {
+    background: var(--status-running-bg);
+    color: var(--status-running);
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .conn-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-family: var(--mono);
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .conn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-succeeded);
+    flex-shrink: 0;
+  }
+  .conn-dot.err { background: var(--status-failed); }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text);
+    cursor: pointer;
+    font-weight: 500;
+    font-size: 12px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
+  .btn-danger {
+    color: var(--status-failed);
+    border-color: rgba(244, 63, 94, 0.35);
+    background: var(--status-failed-bg);
+  }
+  .btn-danger:hover { border-color: var(--status-failed); }
+  .btn-sm { padding: 3px 8px; font-size: 11.5px; }
+
+  select.control-select {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  /* Main Container */
+  .main-shell {
+    height: calc(100vh - 52px);
+    display: flex;
+    overflow: hidden;
+  }
+  .view-panel { display: none; width: 100%; height: 100%; }
+  .view-panel.active { display: flex; }
+
+  /* Runs Sidebar */
+  .sidebar {
+    width: 310px;
+    min-width: 260px;
+    background: var(--bg-elevated);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .sidebar-header {
+    padding: 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .search-input {
+    width: 100%;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--accent); }
+  .filter-row {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .chip {
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  .chip:hover { color: var(--text); border-color: var(--border-strong); }
+  .chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .runs-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .sidebar-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .group-toggle {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px;
+    flex-shrink: 0;
+  }
+  .group-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .group-btn.active {
+    background: var(--bg-card);
+    color: var(--text);
+  }
+  .family-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 4px;
+  }
+  .family-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    user-select: none;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .family-header:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+  .family-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .family-chevron {
+    font-size: 10px;
+    color: var(--text-dim);
+    width: 11px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .family-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .family-counts {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-family: var(--mono);
+    flex-shrink: 0;
+  }
+  .fcount {
+    padding: 0 5px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .fcount-run { background: var(--status-running-bg); color: var(--status-running); }
+  .fcount-ok { background: var(--status-succeeded-bg); color: var(--status-succeeded); }
+  .fcount-fail { background: var(--status-failed-bg); color: var(--status-failed); }
+  .fcount-total { background: var(--bg-card); color: var(--text-muted); border: 1px solid var(--border); }
+  .family-items {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding-left: 10px;
+    margin-top: 2px;
+    border-left: 1px solid var(--border);
+    margin-left: 12px;
+  }
+  .family-items.collapsed { display: none; }
+  .run-item {
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.1s, border-color 0.1s;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .run-item:hover { background: var(--bg-hover); }
+  .run-item.selected {
+    background: var(--bg-card);
+    border-color: var(--accent);
+  }
+  .run-item-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    justify-content: space-between;
+  }
+  .run-title {
+    font-weight: 600;
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }
+  .run-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-family: var(--mono);
+  }
+  .run-wfid {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Status Dots & Badges */
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot-RUNNING { background: var(--status-running); box-shadow: 0 0 0 3px var(--status-running-bg); animation: pulse 1.6s infinite; }
+  .dot-COMPLETED, .dot-SUCCEEDED { background: var(--status-succeeded); }
+  .dot-ALREADY_DONE { background: var(--status-already); }
+  .dot-PENDING { background: var(--status-pending); }
+  .dot-FAILED { background: var(--status-failed); }
+  .dot-UPSTREAM_FAILED, .dot-CANCELED, .dot-TERMINATED, .dot-TIMED_OUT { background: var(--status-upstream); }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+  .badge-RUNNING { background: var(--status-running-bg); color: var(--status-running); }
+  .badge-COMPLETED, .badge-SUCCEEDED { background: var(--status-succeeded-bg); color: var(--status-succeeded); }
+  .badge-ALREADY_DONE { background: var(--status-already-bg); color: var(--status-already); }
+  .badge-PENDING { background: var(--status-pending-bg); color: var(--status-pending); }
+  .badge-FAILED { background: var(--status-failed-bg); color: var(--status-failed); }
+  .badge-UPSTREAM_FAILED, .badge-CANCELED, .badge-TERMINATED, .badge-TIMED_OUT {
+    background: var(--status-upstream-bg); color: var(--status-upstream);
+  }
+  .badge-dynamic { background: var(--dynamic-bg); color: var(--dynamic); }
+  .badge-queue {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-family: var(--mono);
+    font-weight: 500;
+  }
+
+  /* Workspace */
+  .workspace {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-width: 0;
+  }
+  .run-header {
+    padding: 12px 18px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .run-header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .run-header-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .run-header-title h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .wf-id-copy {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+  }
+  .wf-id-copy:hover { color: var(--text); border-color: var(--border-strong); }
+
+  .run-header-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .status-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .sub-tabs {
+    display: flex;
+    gap: 4px;
+  }
+  .sub-tab {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .sub-tab:hover { color: var(--text); }
+  .sub-tab.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .workspace-body {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* Graph Canvas */
+  .graph-stage {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background-color: var(--bg);
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 20px 20px;
+    cursor: grab;
+    user-select: none;
+  }
+  .graph-stage:active { cursor: grabbing; }
+  .dag-canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform-origin: 0 0;
+    will-change: transform;
+  }
+  .graph-svg {
+    position: absolute;
+    left: 0;
+    top: 0;
+    overflow: visible;
+    pointer-events: none;
+    display: block;
+  }
+  .dag-nodes-layer {
+    position: absolute;
+    left: 0;
+    top: 0;
+  }
+  .dag-edge {
+    fill: none;
+    stroke: var(--border-strong);
+    stroke-width: 1.8;
+    transition: stroke 0.15s, stroke-width 0.15s, opacity 0.15s;
+  }
+  .dag-edge.dynamic {
+    stroke: var(--dynamic);
+    stroke-dasharray: 6 4;
+  }
+  .dag-edge.highlighted {
+    stroke: var(--accent);
+    stroke-width: 2.8;
+    opacity: 1 !important;
+  }
+  .dag-edge.dimmed { opacity: 0.25; }
+
+  .dag-node-card {
+    position: absolute;
+    cursor: pointer;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 11px 9px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+    transition: border-color 0.12s, box-shadow 0.12s;
+    overflow: hidden;
+  }
+  .dag-node-card:hover {
+    border-color: var(--border-strong);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+  }
+  .dag-node-card.selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft), 0 6px 18px rgba(0, 0, 0, 0.3);
+  }
+  .dag-node-stripe {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 4px;
+  }
+  .stripe-RUNNING { background: var(--status-running); }
+  .stripe-SUCCEEDED { background: var(--status-succeeded); }
+  .stripe-ALREADY_DONE { background: var(--status-already); }
+  .stripe-PENDING { background: var(--status-pending); }
+  .stripe-FAILED { background: var(--status-failed); }
+  .stripe-UPSTREAM_FAILED { background: var(--status-upstream); }
+
+  .node-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .node-name {
+    font-weight: 700;
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .node-params {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .node-tags {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+  .mini-tag {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: var(--mono);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .mini-tag.wait {
+    background: var(--status-upstream-bg);
+    border-color: rgba(245, 158, 11, 0.4);
+    color: var(--status-upstream);
+  }
+  .mini-tag.dyn {
+    background: var(--dynamic-bg);
+    border-color: rgba(168, 85, 247, 0.4);
+    color: var(--dynamic);
+  }
+  .mini-tag.root {
+    background: var(--accent-soft);
+    border-color: rgba(99, 102, 241, 0.4);
+    color: var(--accent);
+  }
+
+  .progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 2px;
+  }
+  .progress-track {
+    width: 100%;
+    height: 5px;
+    background: var(--bg);
+    border-radius: 999px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--status-running);
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .progress-fill.indeterminate {
+    width: 35% !important;
+    animation: slide 1.2s infinite ease-in-out;
+  }
+  @keyframes slide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(300%); }
+  }
+  .progress-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+  .progress-msg {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }
+
+  .graph-controls {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    display: flex;
+    gap: 6px;
+    background: var(--bg-elevated);
+    padding: 5px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow);
+  }
+  .graph-legend {
+    position: absolute;
+    left: 16px;
+    bottom: 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--bg-elevated);
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--text-muted);
+    box-shadow: var(--shadow);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .legend-line { width: 18px; height: 0; border-top: 2px solid var(--border-strong); }
+  .legend-line.dyn { border-top: 2px dashed var(--dynamic); }
+
+  /* Table View & ASCII View */
+  .table-pane, .ascii-pane {
+    flex: 1;
+    overflow: auto;
+    padding: 16px;
+  }
+  .table-toolbar {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  table.data-table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  table.data-table th {
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-card);
+  }
+  table.data-table td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  table.data-table tr:last-child td { border-bottom: none; }
+  table.data-table tbody tr { cursor: pointer; }
+  table.data-table tbody tr:hover { background: var(--bg-hover); }
+  table.data-table tbody tr.selected { background: var(--accent-soft); }
+
+  .ascii-box {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 20px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    white-space: pre;
+    overflow-x: auto;
+    line-height: 1.55;
+  }
+
+  /* Inspector Drawer */
+  .inspector {
+    width: 370px;
+    min-width: 320px;
+    background: var(--bg-elevated);
+    border-left: 1px solid var(--border);
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .inspector.open { display: flex; }
+  .inspector-header {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .inspector-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .section-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+    margin-bottom: 6px;
+  }
+  .info-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .kv-grid {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px 12px;
+    font-size: 12px;
+  }
+  .kv-key { color: var(--text-muted); font-family: var(--mono); font-size: 11.5px; }
+  .kv-val {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    word-break: break-word;
+    text-align: right;
+  }
+  .code-block {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 9px 10px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 200px;
+    overflow: auto;
+  }
+  .code-block.error {
+    border-color: rgba(244, 63, 94, 0.45);
+    background: var(--status-failed-bg);
+    color: var(--status-failed);
+  }
+  .code-block.trace {
+    white-space: pre;
+    word-break: normal;
+    overflow-x: auto;
+    max-height: 260px;
+    font-size: 11px;
+    line-height: 1.5;
+  }
+  .section-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .section-row .section-label { margin-bottom: 0; }
+  .dep-link {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    cursor: pointer;
+    margin-bottom: 5px;
+    font-size: 12px;
+  }
+  .dep-link:hover { border-color: var(--accent); }
+
+  /* Resources View */
+  .resources-shell {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 24px;
+    max-width: 1200px;
+    margin: 0 auto;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .rm-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .rm-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .pools-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 12px;
+  }
+  .pool-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pool-bar-track {
+    height: 8px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .pool-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+
+  /* Empty States & Toast */
+  .empty-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 36px;
+    color: var(--text-muted);
+    gap: 10px;
+  }
+  .empty-state h3 { margin: 0; color: var(--text); font-size: 15px; }
+  .empty-state code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+    border-radius: 6px;
+    color: var(--text);
+  }
+
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%) translateY(16px);
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    padding: 8px 14px;
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s, transform 0.18s;
+    z-index: 100;
+    font-size: 12.5px;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Capacity Edit Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 420px;
+    max-width: 92vw;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .modal.modal-wide {
+    width: 920px;
+    max-width: 94vw;
+    max-height: 86vh;
+  }
+  .modal.modal-trigger {
+    width: 580px;
+    max-width: 94vw;
+    max-height: 88vh;
+    overflow-y: auto;
+  }
+  .modal-wide .code-block.trace {
+    max-height: 66vh;
+    font-size: 12px;
+  }
+  .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .form-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .form-input, .form-textarea, .form-select {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    outline: none;
+  }
+  .form-input:focus, .form-textarea:focus, .form-select:focus {
+    border-color: var(--accent);
+  }
+  .form-textarea {
+    font-family: var(--mono);
+    font-size: 12px;
+    resize: vertical;
+    min-height: 110px;
+  }
+  .form-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .inspect-banner {
+    padding: 8px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .inspect-banner.ok {
+    border-color: rgba(16, 185, 129, 0.4);
+    background: var(--status-succeeded-bg);
+  }
+  .inspect-banner.warn {
+    border-color: rgba(245, 158, 11, 0.45);
+    background: var(--status-upstream-bg);
+  }
+  .inspect-banner.err {
+    border-color: rgba(244, 63, 94, 0.45);
+    background: var(--status-failed-bg);
+    color: var(--status-failed);
+  }
+  .param-field-row {
+    display: grid;
+    grid-template-columns: 155px 1fr;
+    gap: 8px;
+    align-items: center;
+  }
+  .param-field-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .param-field-name {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .req-star { color: var(--status-failed); margin-left: 2px; }
+  .modal h3 { margin: 0; font-size: 15px; }
+  .cap-row {
+    display: grid;
+    grid-template-columns: 1fr 90px auto;
+    gap: 8px;
+    align-items: center;
+  }
+  .cap-input {
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--mono);
+  }
+
+  @media (max-width: 900px) {
+    .sidebar { width: 220px; min-width: 200px; }
+    .inspector { position: absolute; right: 0; top: 0; bottom: 0; z-index: 15; box-shadow: var(--shadow); }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-icon">TL</div>
+    <span>Temporal-Luigi</span>
+    <span class="version-tag" id="versionTag">v0.1.0</span>
+  </div>
+
+  <nav class="nav-tabs" aria-label="Primary">
+    <button class="nav-tab active" data-view="runs" onclick="switchView('runs')">
+      DAG Runs <span class="nav-badge" id="navRunsBadge">0</span>
+    </button>
+    <button class="nav-tab" data-view="resources" onclick="switchView('resources')">
+      Resources <span class="nav-badge" id="navResBadge">0</span>
+    </button>
+  </nav>
+
+  <div class="topbar-right">
+    <button class="btn btn-primary" onclick="openTriggerModal()" title="Trigger a Luigi task ad-hoc">+ Trigger Task</button>
+    <div class="conn-pill" id="connPill" title="Temporal connection">
+      <span class="conn-dot" id="connDot"></span>
+      <span id="connText">connecting…</span>
+    </div>
+    <select class="control-select" id="pollInterval" title="Auto-refresh interval" onchange="updatePollInterval()">
+      <option value="1000">1s</option>
+      <option value="2000" selected>2s</option>
+      <option value="5000">5s</option>
+      <option value="0">Paused</option>
+    </select>
+    <button class="btn" onclick="refreshAll(true)" title="Refresh now">↻ Refresh</button>
+    <button class="btn" id="themeBtn" onclick="toggleTheme()" title="Toggle light/dark theme">☀</button>
+  </div>
+</header>
+
+<div class="main-shell">
+  <!-- DAG RUNS VIEW -->
+  <section class="view-panel active" id="view-runs">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <input type="search" class="search-input" id="runSearch" placeholder="Filter runs by task or workflow ID…" oninput="renderRunsList()" />
+        <div class="sidebar-controls">
+          <div class="filter-row" id="statusFilters">
+            <button class="chip active" data-status="" onclick="setRunStatusFilter('')">All</button>
+            <button class="chip" data-status="RUNNING" onclick="setRunStatusFilter('RUNNING')">Running</button>
+            <button class="chip" data-status="COMPLETED" onclick="setRunStatusFilter('COMPLETED')">OK</button>
+            <button class="chip" data-status="FAILED" onclick="setRunStatusFilter('FAILED')">Failed</button>
+          </div>
+          <div class="group-toggle" title="Group sidebar runs">
+            <button class="group-btn active" data-group="family" onclick="setRunsGroupBy('family')">Family</button>
+            <button class="group-btn" data-group="flat" onclick="setRunsGroupBy('flat')">Flat</button>
+          </div>
+        </div>
+      </div>
+      <div class="runs-list" id="runsList">
+        <div class="empty-state"><p>Loading DAG runs…</p></div>
+      </div>
+    </aside>
+
+    <main class="workspace" id="workspace">
+      <div class="empty-state" id="noRunSelected">
+        <h3>No DAG run selected</h3>
+        <p>Run a Temporal-Luigi task to watch its task tree, progress heartbeats, and resources live.</p>
+        <code>temporal-luigi examples.demo_pipeline:DailyReport --target-host localhost:7233</code>
+      </div>
+
+      <div id="runDetailContainer" style="display:none; flex-direction:column; height:100%;">
+        <div class="run-header">
+          <div class="run-header-top">
+            <div class="run-header-title">
+              <span class="badge" id="detailStatusBadge"></span>
+              <h2 id="detailTitle"></h2>
+              <span class="wf-id-copy" id="detailWfId" onclick="copyText(this.textContent, 'Workflow ID copied')"></span>
+              <span class="badge badge-queue" id="detailQueue"></span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span style="color:var(--text-muted); font-size:12px; font-family:var(--mono);" id="detailDuration"></span>
+              <button class="btn btn-sm" id="detailRmLink" style="display:none;" onclick="switchView('resources')">Resources →</button>
+              <button class="btn btn-sm" id="rerunBtn" onclick="rerunSelectedRun()" title="Re-run this DAG with its original input (pruning already-complete branches)">↻ Re-run</button>
+              <button class="btn btn-sm" id="cloneRunBtn" onclick="cloneSelectedRun()" title="Open Trigger modal pre-filled with this run's task &amp; params">Clone…</button>
+              <button class="btn btn-danger btn-sm" id="cancelRunBtn" style="display:none;" onclick="cancelSelectedRun()">Cancel Run</button>
+            </div>
+          </div>
+
+          <div class="run-header-bar">
+            <div class="status-pills" id="detailCounts"></div>
+            <div class="sub-tabs">
+              <button class="sub-tab active" data-sub="graph" onclick="switchSubTab('graph')">DAG Graph</button>
+              <button class="sub-tab" data-sub="table" onclick="switchSubTab('table')">Task Table</button>
+              <button class="sub-tab" data-sub="ascii" onclick="switchSubTab('ascii')">ASCII Summary</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="workspace-body">
+          <!-- GRAPH SUBTAB -->
+          <div class="graph-stage" id="sub-graph">
+            <div class="dag-canvas" id="dagCanvas">
+              <svg class="graph-svg" id="dagSvg" width="1" height="1">
+                <defs>
+                  <marker id="arrow-static" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--border-strong)"></path>
+                  </marker>
+                  <marker id="arrow-dynamic" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--dynamic)"></path>
+                  </marker>
+                  <marker id="arrow-hi" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"></path>
+                  </marker>
+                </defs>
+                <g id="dagEdgesGroup"></g>
+              </svg>
+              <div class="dag-nodes-layer" id="dagNodesLayer"></div>
+            </div>
+
+            <div class="graph-legend">
+              <span class="legend-item"><span class="legend-line"></span> static requires()</span>
+              <span class="legend-item"><span class="legend-line dyn"></span> dynamic yield</span>
+              <span class="legend-item" id="layoutDirLabel">Upstream → Root</span>
+            </div>
+
+            <div class="graph-controls">
+              <button class="btn btn-sm" onclick="zoomBy(1.18)" title="Zoom in">+</button>
+              <button class="btn btn-sm" onclick="zoomBy(1/1.18)" title="Zoom out">−</button>
+              <button class="btn btn-sm" onclick="fitGraph()" title="Fit DAG to viewport">Fit</button>
+              <button class="btn btn-sm" id="layoutToggleBtn" onclick="toggleLayoutDir()" title="Switch layout orientation">LR / TB</button>
+            </div>
+          </div>
+
+          <!-- TABLE SUBTAB -->
+          <div class="table-pane" id="sub-table" style="display:none;">
+            <div class="table-toolbar">
+              <input type="search" class="search-input" style="max-width:280px;" id="taskSearch" placeholder="Search tasks…" oninput="renderTaskTable()" />
+              <div class="filter-row" id="taskStatusFilters"></div>
+            </div>
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Task</th>
+                  <th>Status</th>
+                  <th>Progress / Activity</th>
+                  <th>Resources &amp; Queue</th>
+                  <th>Version</th>
+                  <th>Duration</th>
+                </tr>
+              </thead>
+              <tbody id="taskTableBody"></tbody>
+            </table>
+          </div>
+
+          <!-- ASCII SUBTAB -->
+          <div class="ascii-pane" id="sub-ascii" style="display:none;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+              <span style="color:var(--text-muted); font-size:12px;">Classic Luigi execution summary box</span>
+              <button class="btn btn-sm" onclick="copyText(state.runDetail?.summary_ascii || '', 'ASCII summary copied')">Copy Summary</button>
+            </div>
+            <div class="ascii-box" id="asciiBox"></div>
+          </div>
+
+          <!-- TASK INSPECTOR DRAWER -->
+          <aside class="inspector" id="taskInspector">
+            <div class="inspector-header">
+              <div style="min-width:0;">
+                <div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
+                  <span class="badge" id="inspStatus"></span>
+                  <span class="badge badge-dynamic" id="inspDynBadge" style="display:none;">⚡ dynamic</span>
+                </div>
+                <div style="font-weight:700; font-size:14px; word-break:break-word;" id="inspTitle"></div>
+              </div>
+              <button class="btn btn-sm" onclick="selectTask(null)" title="Close inspector">✕</button>
+            </div>
+            <div class="inspector-body" id="inspBody"></div>
+          </aside>
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <!-- RESOURCES VIEW -->
+  <section class="view-panel" id="view-resources">
+    <div class="resources-shell" id="resourcesShell">
+      <div class="empty-state"><p>Loading resource managers…</p></div>
+    </div>
+  </section>
+</div>
+
+<!-- EDIT CAPACITY MODAL -->
+<div class="modal-backdrop" id="capModal" onclick="if(event.target===this) closeCapModal()">
+  <div class="modal">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h3>Edit Resource Capacity</h3>
+      <button class="btn btn-sm" onclick="closeCapModal()">✕</button>
+    </div>
+    <div style="font-size:12px; color:var(--text-muted); font-family:var(--mono);" id="capModalWfId"></div>
+    <div id="capRows" style="display:flex; flex-direction:column; gap:8px;"></div>
+    <button class="btn btn-sm" style="align-self:flex-start;" onclick="addCapRow('', 1)">+ Add Resource</button>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+      <button class="btn" onclick="closeCapModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="saveCapacity()">Apply Capacity</button>
+    </div>
+  </div>
+</div>
+
+<!-- TRIGGER TASK MODAL -->
+<div class="modal-backdrop" id="triggerModal" onclick="if(event.target===this) closeTriggerModal()">
+  <div class="modal modal-trigger">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+      <h3>Trigger Luigi Task</h3>
+      <button class="btn btn-sm" onclick="closeTriggerModal()">✕</button>
+    </div>
+
+    <div class="form-field">
+      <label class="form-label" for="trigSpec">
+        <span>Task Class (<code>module.path:ClassName</code>)</span>
+      </label>
+      <div style="display:flex; gap:6px;">
+        <input class="form-input" id="trigSpec" style="font-family:var(--mono);"
+               placeholder="examples.demo_pipeline:DailyReport"
+               onkeydown="if(event.key==='Enter'){ event.preventDefault(); inspectTriggerTask(); }" />
+        <button class="btn" id="trigInspectBtn" onclick="inspectTriggerTask()">Inspect Fields</button>
+      </div>
+    </div>
+
+    <div id="trigInspectBanner" style="display:none;"></div>
+
+    <div class="form-field">
+      <div class="section-row">
+        <span class="section-label">Parameters</span>
+        <div class="sub-tabs">
+          <button class="sub-tab active" id="trigModeFormBtn" onclick="switchTriggerParamMode('form')">Form</button>
+          <button class="sub-tab" id="trigModeJsonBtn" onclick="switchTriggerParamMode('json')">JSON</button>
+        </div>
+      </div>
+
+      <div id="trigFormWrap" style="display:flex; flex-direction:column; gap:8px;">
+        <div style="color:var(--text-dim); font-size:12px;">
+          Click <strong>Inspect Fields</strong> to auto-extract dataclass fields, or switch to <strong>JSON</strong> to enter parameters manually.
+        </div>
+      </div>
+      <div id="trigJsonWrap" style="display:none;">
+        <textarea class="form-textarea" id="trigParamsJson" spellcheck="false">{}</textarea>
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="form-field">
+        <label class="form-label" for="trigQueue">Task Queue</label>
+        <input class="form-input" id="trigQueue" style="font-family:var(--mono);" value="default" />
+      </div>
+      <div class="form-field">
+        <label class="form-label" for="trigRm">Resource Manager</label>
+        <input class="form-input" id="trigRm" style="font-family:var(--mono);" list="trigRmList" placeholder="(none)" />
+        <datalist id="trigRmList"></datalist>
+      </div>
+    </div>
+
+    <div class="form-grid-2">
+      <div class="form-field">
+        <label class="form-label" for="trigAttempts">Max Attempts</label>
+        <input class="form-input" id="trigAttempts" type="number" min="1" step="1" value="1" />
+      </div>
+      <div class="form-field">
+        <label class="form-label" for="trigWfId">Workflow ID (optional)</label>
+        <input class="form-input" id="trigWfId" style="font-family:var(--mono);" placeholder="auto-generated" />
+      </div>
+    </div>
+
+    <div id="trigError" class="code-block error" style="display:none;"></div>
+
+    <div style="display:flex; justify-content:flex-end; gap:8px;">
+      <button class="btn" onclick="closeTriggerModal()">Cancel</button>
+      <button class="btn btn-primary" id="trigSubmitBtn" onclick="submitTriggerTask()">Trigger Run</button>
+    </div>
+  </div>
+</div>
+
+<!-- STACK TRACE MODAL -->
+<div class="modal-backdrop" id="traceModal" onclick="if(event.target===this) closeTraceModal()">
+  <div class="modal modal-wide">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+      <div style="min-width:0;">
+        <h3 id="traceModalTitle" style="margin:0 0 2px 0;">Full Stack Trace</h3>
+        <div id="traceModalSub" style="font-size:11.5px; color:var(--text-muted); font-family:var(--mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+      </div>
+      <div style="display:flex; gap:6px; flex-shrink:0;">
+        <button class="btn btn-sm" onclick="copyText(state.activeTraceText || '', 'Stack trace copied')">Copy</button>
+        <button class="btn btn-sm" onclick="closeTraceModal()">✕</button>
+      </div>
+    </div>
+    <pre class="code-block error trace" id="traceModalBody" style="margin:0;"></pre>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const state = {
+  view: 'runs',
+  subTab: 'graph',
+  runs: [],
+  runStatusFilter: '',
+  runsGroupBy: 'family',
+  collapsedFamilies: new Set(),
+  selectedWorkflowId: null,
+  selectedRunId: null,
+  runDetail: null,
+  selectedTaskId: null,
+  taskStatusFilter: '',
+  resources: [],
+  layoutDir: 'LR', // 'LR' (upstream -> root) or 'TB' (root -> upstream)
+  transform: { x: 40, y: 40, k: 1 },
+  lastLayoutKey: null,
+  nodeCoords: {},
+  pollMs: 2000,
+  pollTimer: null,
+  editingRmId: null,
+  detailReqSeq: 0,
+  closedCache: new Map(),
+};
+
+const NODE_W = 246;
+const NODE_H = 92;
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function copyText(text, label) {
+  if (!text) return;
+  navigator.clipboard?.writeText(text).then(() => showToast(label || 'Copied'));
+}
+
+function formatDuration(startIso, endIso) {
+  if (!startIso) return '—';
+  const start = new Date(startIso).getTime();
+  const end = endIso ? new Date(endIso).getTime() : Date.now();
+  const ms = Math.max(0, end - start);
+  if (ms < 1000) return `${ms}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const remS = Math.floor(secs % 60);
+  if (mins < 60) return `${mins}m ${remS}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m`;
+}
+
+function formatRelTime(iso) {
+  if (!iso) return '';
+  const diff = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diff < 5) return 'just now';
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function formatParamsInline(params) {
+  if (!params || typeof params !== 'object') return '';
+  const entries = Object.entries(params).sort(([a], [b]) => a.localeCompare(b));
+  if (!entries.length) return '()';
+  return entries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ');
+}
+
+const PREFS_KEY = 'tl-ui-prefs';
+
+function loadPrefs() {
+  let prefs = {};
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (raw) prefs = JSON.parse(raw) || {};
+  } catch (_) {}
+
+  // Backwards compatibility with legacy theme key
+  if (!prefs.theme) {
+    try {
+      const legacyTheme = localStorage.getItem('tl-ui-theme');
+      if (legacyTheme === 'light' || legacyTheme === 'dark') prefs.theme = legacyTheme;
+    } catch (_) {}
+  }
+
+  if (prefs.theme === 'light' || prefs.theme === 'dark') {
+    document.documentElement.setAttribute('data-theme', prefs.theme);
+    document.getElementById('themeBtn').textContent = prefs.theme === 'dark' ? '☀' : '☾';
+  }
+  if (prefs.layoutDir === 'LR' || prefs.layoutDir === 'TB') {
+    state.layoutDir = prefs.layoutDir;
+  }
+  if ([0, 1000, 2000, 5000].includes(Number(prefs.pollMs))) {
+    state.pollMs = Number(prefs.pollMs);
+    document.getElementById('pollInterval').value = String(state.pollMs);
+  }
+  if (['graph', 'table', 'ascii'].includes(prefs.subTab)) {
+    state.subTab = prefs.subTab;
+  }
+  if (['', 'RUNNING', 'COMPLETED', 'FAILED'].includes(prefs.runStatusFilter)) {
+    state.runStatusFilter = prefs.runStatusFilter;
+  }
+  if (prefs.runsGroupBy === 'family' || prefs.runsGroupBy === 'flat') {
+    state.runsGroupBy = prefs.runsGroupBy;
+  }
+}
+
+function savePrefs() {
+  const theme = document.documentElement.getAttribute('data-theme') || 'dark';
+  const payload = {
+    theme,
+    layoutDir: state.layoutDir,
+    pollMs: state.pollMs,
+    subTab: state.subTab,
+    runStatusFilter: state.runStatusFilter,
+    runsGroupBy: state.runsGroupBy,
+  };
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
+    localStorage.setItem('tl-ui-theme', theme);
+  } catch (_) {}
+}
+
+function syncUrl(push = false) {
+  if (state._suppressUrlSync) return;
+  const params = new URLSearchParams();
+  if (state.view && state.view !== 'runs') params.set('view', state.view);
+  if (state.selectedWorkflowId) params.set('wf', state.selectedWorkflowId);
+  if (state.selectedRunId) params.set('run', state.selectedRunId);
+  if (state.selectedTaskId) params.set('task', state.selectedTaskId);
+  if (state.subTab && state.subTab !== 'graph') params.set('tab', state.subTab);
+  const qs = params.toString();
+  const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+  const currentUrl = `${window.location.pathname}${window.location.search}`;
+  if (nextUrl === currentUrl) return;
+  try {
+    if (push) window.history.pushState(null, '', nextUrl);
+    else window.history.replaceState(null, '', nextUrl);
+  } catch (_) {}
+}
+
+function toggleTheme() {
+  const html = document.documentElement;
+  const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  html.setAttribute('data-theme', next);
+  document.getElementById('themeBtn').textContent = next === 'dark' ? '☀' : '☾';
+  savePrefs();
+}
+
+function switchView(view, { pushUrl = true } = {}) {
+  state.view = view;
+  document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === `view-${view}`));
+  syncUrl(pushUrl);
+  if (view === 'resources') fetchResources();
+  if (view === 'runs' && state.runDetail && state.subTab === 'graph') renderGraph(false);
+}
+
+function switchSubTab(sub, { pushUrl = true, persist = true } = {}) {
+  state.subTab = sub;
+  document.querySelectorAll('.sub-tab').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
+  document.getElementById('sub-graph').style.display = sub === 'graph' ? 'block' : 'none';
+  document.getElementById('sub-table').style.display = sub === 'table' ? 'block' : 'none';
+  document.getElementById('sub-ascii').style.display = sub === 'ascii' ? 'block' : 'none';
+  if (persist) savePrefs();
+  syncUrl(pushUrl);
+  if (sub === 'graph' && state.runDetail) renderGraph(false);
+  if (sub === 'table' && state.runDetail) renderTaskTable();
+}
+
+function setRunStatusFilter(st, { persist = true, refresh = true } = {}) {
+  state.runStatusFilter = st;
+  document.querySelectorAll('#statusFilters .chip').forEach(c => c.classList.toggle('active', c.dataset.status === st));
+  if (persist) savePrefs();
+  if (refresh) fetchRuns();
+}
+
+async function fetchJson(url, opts) {
+  const resp = await fetch(url, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+async function fetchHealth() {
+  try {
+    const h = await fetchJson('/api/health');
+    document.getElementById('versionTag').textContent = `v${h.version}`;
+    document.getElementById('connDot').classList.remove('err');
+    document.getElementById('connText').textContent = `${h.namespace} @ ${h.target_host}`;
+  } catch (err) {
+    document.getElementById('connDot').classList.add('err');
+    document.getElementById('connText').textContent = 'disconnected';
+  }
+}
+
+async function fetchRuns() {
+  try {
+    const q = new URLSearchParams({ limit: '60' });
+    if (state.runStatusFilter) q.set('status', state.runStatusFilter);
+    const data = await fetchJson(`/api/runs?${q}`);
+    state.runs = data.runs || [];
+
+    const runningCount = state.runs.filter(r => r.status === 'RUNNING').length;
+    const badge = document.getElementById('navRunsBadge');
+    badge.textContent = runningCount > 0 ? `${runningCount} live` : String(state.runs.length);
+    badge.classList.toggle('running', runningCount > 0);
+
+    if (!state.selectedWorkflowId && state.runs.length > 0) {
+      const firstRunning = state.runs.find(r => r.status === 'RUNNING') || state.runs[0];
+      await selectRun(firstRunning.workflow_id, firstRunning.run_id, null, { pushUrl: false });
+    } else {
+      renderRunsList();
+    }
+  } catch (err) {
+    document.getElementById('runsList').innerHTML =
+      `<div class="empty-state"><p style="color:var(--status-failed);">${esc(err.message)}</p></div>`;
+  }
+}
+
+function setRunsGroupBy(mode, { persist = true } = {}) {
+  state.runsGroupBy = mode === 'flat' ? 'flat' : 'family';
+  document.querySelectorAll('.group-btn').forEach(b => b.classList.toggle('active', b.dataset.group === state.runsGroupBy));
+  if (persist) savePrefs();
+  renderRunsList();
+}
+
+function toggleFamilyGroup(family) {
+  if (state.collapsedFamilies.has(family)) {
+    state.collapsedFamilies.delete(family);
+  } else {
+    state.collapsedFamilies.add(family);
+  }
+  renderRunsList();
+}
+
+function renderRunRow(r, { compact = false } = {}) {
+  const sel = r.workflow_id === state.selectedWorkflowId && (!state.selectedRunId || r.run_id === state.selectedRunId);
+  let titleText = r.summary || r.workflow_id;
+  if (compact && r.task_family && titleText.startsWith(`${r.task_family}(`)) {
+    titleText = titleText.slice(r.task_family.length);
+  }
+  return `
+    <div class="run-item ${sel ? 'selected' : ''}" onclick="selectRun('${esc(r.workflow_id)}', '${esc(r.run_id)}')">
+      <div class="run-item-top">
+        <span class="dot dot-${esc(r.status)}"></span>
+        <span class="run-title" title="${esc(r.summary)}">${esc(titleText)}</span>
+        <span style="font-size:11px; color:var(--text-dim); white-space:nowrap;">${formatRelTime(r.start_time)}</span>
+      </div>
+      <div class="run-meta">
+        <span class="run-wfid" title="${esc(r.workflow_id)}">${esc(r.workflow_id)}</span>
+        <span>${formatDuration(r.start_time, r.close_time)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderRunsList() {
+  const container = document.getElementById('runsList');
+  const needle = (document.getElementById('runSearch').value || '').trim().toLowerCase();
+  const filtered = state.runs.filter(r => {
+    if (!needle) return true;
+    return (
+      (r.summary || '').toLowerCase().includes(needle)
+      || (r.task_family || '').toLowerCase().includes(needle)
+      || r.workflow_id.toLowerCase().includes(needle)
+    );
+  });
+
+  if (!filtered.length) {
+    container.innerHTML = `<div class="empty-state"><p>No matching DAG runs.</p></div>`;
+    return;
+  }
+
+  if (state.runsGroupBy === 'flat') {
+    container.innerHTML = filtered.map(r => renderRunRow(r, { compact: false })).join('');
+    return;
+  }
+
+  // Group by task family, preserving most-recent ordering
+  const groups = new Map();
+  filtered.forEach(r => {
+    const fam = r.task_family || r.summary || r.workflow_id;
+    if (!groups.has(fam)) groups.set(fam, []);
+    groups.get(fam).push(r);
+  });
+
+  const sortedFamilies = [...groups.entries()].sort(([, a], [, b]) => {
+    const aRun = a.some(x => x.status === 'RUNNING') ? 1 : 0;
+    const bRun = b.some(x => x.status === 'RUNNING') ? 1 : 0;
+    if (aRun !== bRun) return bRun - aRun;
+    return 0; // preserve Temporal Visibility recency order
+  });
+
+  container.innerHTML = sortedFamilies.map(([fam, items]) => {
+    const hasSelected = items.some(
+      r => r.workflow_id === state.selectedWorkflowId && (!state.selectedRunId || r.run_id === state.selectedRunId)
+    );
+    const runningN = items.filter(r => r.status === 'RUNNING').length;
+    const okN = items.filter(r => r.status === 'COMPLETED').length;
+    const failN = items.filter(r => r.status === 'FAILED').length;
+    const isCollapsed = !needle && !hasSelected && runningN === 0 && state.collapsedFamilies.has(fam);
+
+    const badges = [];
+    if (runningN > 0) badges.push(`<span class="fcount fcount-run">${runningN} live</span>`);
+    if (okN > 0) badges.push(`<span class="fcount fcount-ok">${okN}</span>`);
+    if (failN > 0) badges.push(`<span class="fcount fcount-fail">${failN}</span>`);
+    if (!badges.length) badges.push(`<span class="fcount fcount-total">${items.length}</span>`);
+
+    return `
+      <div class="family-group">
+        <div class="family-header" onclick="toggleFamilyGroup('${esc(fam)}')">
+          <span class="family-header-left">
+            <span class="family-chevron">${isCollapsed ? '▸' : '▾'}</span>
+            <span class="family-name" title="${esc(fam)}">${esc(fam)}</span>
+          </span>
+          <span class="family-counts">${badges.join('')}</span>
+        </div>
+        <div class="family-items ${isCollapsed ? 'collapsed' : ''}">
+          ${items.map(r => renderRunRow(r, { compact: true })).join('')}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function selectRun(workflowId, runId, focusTaskId = null, { pushUrl = true } = {}) {
+  const changed = state.selectedWorkflowId !== workflowId || state.selectedRunId !== runId;
+  state.selectedWorkflowId = workflowId;
+  state.selectedRunId = runId || null;
+  if (changed) {
+    state.selectedTaskId = focusTaskId;
+    state.lastLayoutKey = null;
+  } else if (focusTaskId !== null) {
+    state.selectedTaskId = focusTaskId;
+  }
+  syncUrl(pushUrl);
+  renderRunsList();
+  await fetchSelectedRun(changed);
+}
+
+async function fetchSelectedRun(autoFit = false, force = false) {
+  if (!state.selectedWorkflowId) return;
+  const wfId = state.selectedWorkflowId;
+  const runId = state.selectedRunId;
+  const cacheKey = `${wfId}:${runId || ''}`;
+  if (!force && state.closedCache.has(cacheKey)) {
+    state.runDetail = state.closedCache.get(cacheKey);
+    renderRunDetail(autoFit);
+    return;
+  }
+
+  const seq = ++state.detailReqSeq;
+  try {
+    const q = runId ? `?run_id=${encodeURIComponent(runId)}` : '';
+    const detail = await fetchJson(`/api/runs/${encodeURIComponent(wfId)}${q}`);
+    if (seq !== state.detailReqSeq) return;
+    if (detail.status && detail.status !== 'RUNNING') {
+      state.closedCache.set(cacheKey, detail);
+      if (state.closedCache.size > 100) {
+        const oldest = state.closedCache.keys().next().value;
+        state.closedCache.delete(oldest);
+      }
+    }
+    state.runDetail = detail;
+    renderRunDetail(autoFit);
+  } catch (err) {
+    if (seq !== state.detailReqSeq) return;
+    showToast(`Failed to load run: ${err.message}`);
+  }
+}
+
+function renderRunDetail(autoFit = false) {
+  const d = state.runDetail;
+  if (!d) return;
+
+  document.getElementById('noRunSelected').style.display = 'none';
+  document.getElementById('runDetailContainer').style.display = 'flex';
+
+  const statusBadge = document.getElementById('detailStatusBadge');
+  statusBadge.className = `badge badge-${d.status}`;
+  statusBadge.textContent = d.status;
+
+  document.getElementById('detailTitle').textContent = d.summary || d.workflow_id;
+  document.getElementById('detailWfId').textContent = d.workflow_id;
+  document.getElementById('detailQueue').textContent = `queue:${d.task_queue}`;
+  document.getElementById('detailDuration').textContent = formatDuration(d.start_time, d.close_time);
+
+  const rmLink = document.getElementById('detailRmLink');
+  if (d.resource_manager_id) {
+    rmLink.style.display = 'inline-flex';
+    rmLink.textContent = `Pool: ${d.resource_manager_id}`;
+  } else {
+    rmLink.style.display = 'none';
+  }
+  document.getElementById('cancelRunBtn').style.display = d.status === 'RUNNING' ? 'inline-flex' : 'none';
+
+  const statusOrder = ['RUNNING', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
+  const pillsHtml = statusOrder
+    .filter(st => (d.counts?.[st] || 0) > 0)
+    .map(st => `<span class="badge badge-${st}">${st}: ${d.counts[st]}</span>`)
+    .join('');
+  document.getElementById('detailCounts').innerHTML = pillsHtml || `<span class="badge badge-PENDING">0 tasks</span>`;
+
+  document.getElementById('asciiBox').textContent = d.summary_ascii || '(No task summary available)';
+
+  if (state.subTab === 'graph') renderGraph(autoFit);
+  if (state.subTab === 'table') renderTaskTable();
+  renderInspector();
+}
+
+async function cancelSelectedRun() {
+  if (!state.selectedWorkflowId) return;
+  if (!confirm(`Cancel running workflow ${state.selectedWorkflowId}?`)) return;
+  try {
+    const q = state.selectedRunId ? `?run_id=${encodeURIComponent(state.selectedRunId)}` : '';
+    await fetchJson(`/api/runs/${encodeURIComponent(state.selectedWorkflowId)}/cancel${q}`, { method: 'POST' });
+    showToast('Cancellation requested');
+    setTimeout(() => refreshAll(true), 400);
+  } catch (err) {
+    showToast(`Cancel failed: ${err.message}`);
+  }
+}
+
+async function rerunSelectedRun() {
+  if (!state.selectedWorkflowId) return;
+  const btn = document.getElementById('rerunBtn');
+  btn.disabled = true;
+  try {
+    const q = state.selectedRunId ? `?run_id=${encodeURIComponent(state.selectedRunId)}` : '';
+    const res = await fetchJson(
+      `/api/runs/${encodeURIComponent(state.selectedWorkflowId)}/rerun${q}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+    );
+    showToast(`Re-run started: ${res.workflow_id}`);
+    switchView('runs', { pushUrl: false });
+    await selectRun(res.workflow_id, res.run_id || null, null, { pushUrl: true });
+    setTimeout(() => fetchRuns(), 300);
+  } catch (err) {
+    showToast(`Re-run failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function cloneSelectedRun() {
+  const d = state.runDetail;
+  if (!d) return;
+  const rootNode = d.nodes?.[d.root_task_id] || Object.values(d.nodes || {})[0];
+  const spec = rootNode && rootNode.module && rootNode.class_name
+    ? `${rootNode.module}:${rootNode.class_name}`
+    : '';
+  openTriggerModal({
+    spec,
+    params: rootNode?.params || {},
+    task_queue: d.task_queue || 'default',
+    resource_manager_id: d.resource_manager_id || '',
+  });
+}
+
+/* ---------------- AD-HOC TRIGGER TASK MODAL ---------------- */
+const triggerState = {
+  mode: 'form',
+  inspected: null,
+  params: {},
+};
+
+function openTriggerModal(prefill = null) {
+  document.getElementById('trigError').style.display = 'none';
+  document.getElementById('trigInspectBanner').style.display = 'none';
+  document.getElementById('trigWfId').value = '';
+  document.getElementById('trigAttempts').value = '1';
+
+  // Populate resource manager datalist from discovered running managers
+  const dl = document.getElementById('trigRmList');
+  dl.innerHTML = (state.resources || [])
+    .map(m => `<option value="${esc(m.workflow_id)}"></option>`)
+    .join('');
+
+  triggerState.inspected = null;
+  triggerState.params = prefill?.params ? { ...prefill.params } : {};
+
+  document.getElementById('trigSpec').value = prefill?.spec || '';
+  document.getElementById('trigQueue').value = prefill?.task_queue || 'default';
+  document.getElementById('trigRm').value = prefill?.resource_manager_id || '';
+  document.getElementById('trigParamsJson').value = JSON.stringify(triggerState.params, null, 2);
+
+  if (prefill?.spec) {
+    switchTriggerParamMode('json');
+    document.getElementById('triggerModal').classList.add('open');
+    inspectTriggerTask({ preserveParams: true });
+  } else {
+    switchTriggerParamMode('form');
+    renderTriggerForm();
+    document.getElementById('triggerModal').classList.add('open');
+    setTimeout(() => document.getElementById('trigSpec').focus(), 40);
+  }
+}
+
+function closeTriggerModal() {
+  document.getElementById('triggerModal').classList.remove('open');
+}
+
+function readTriggerFormValues() {
+  const fields = triggerState.inspected?.fields || [];
+  const out = {};
+  fields.forEach(f => {
+    const el = document.getElementById(`trig-f-${f.name}`);
+    if (!el) return;
+    if (f.input_type === 'bool') {
+      if (el.value === '__null__') out[f.name] = null;
+      else out[f.name] = el.value === 'true';
+    } else if (f.input_type === 'int') {
+      const raw = el.value.trim();
+      if (raw === '') {
+        if (f.nullable) out[f.name] = null;
+        return;
+      }
+      const n = parseInt(raw, 10);
+      if (Number.isNaN(n)) throw new Error(`Field '${f.name}' must be an integer.`);
+      out[f.name] = n;
+    } else if (f.input_type === 'float') {
+      const raw = el.value.trim();
+      if (raw === '') {
+        if (f.nullable) out[f.name] = null;
+        return;
+      }
+      const n = parseFloat(raw);
+      if (Number.isNaN(n)) throw new Error(`Field '${f.name}' must be a number.`);
+      out[f.name] = n;
+    } else if (f.input_type === 'json') {
+      const raw = el.value.trim();
+      if (raw === '') {
+        if (f.nullable) out[f.name] = null;
+        return;
+      }
+      try {
+        out[f.name] = JSON.parse(raw);
+      } catch (_) {
+        throw new Error(`Field '${f.name}' must be valid JSON.`);
+      }
+    } else {
+      const raw = el.value;
+      if (raw === '' && f.nullable && !f.required && f.default === null) {
+        out[f.name] = null;
+      } else if (raw !== '' || f.required || f.default === '') {
+        out[f.name] = raw;
+      }
+    }
+  });
+  return out;
+}
+
+function switchTriggerParamMode(mode) {
+  if (mode === 'json' && triggerState.mode === 'form' && triggerState.inspected?.importable) {
+    try {
+      triggerState.params = readTriggerFormValues();
+      document.getElementById('trigParamsJson').value = JSON.stringify(triggerState.params, null, 2);
+    } catch (_) {}
+  } else if (mode === 'form' && triggerState.mode === 'json') {
+    try {
+      const parsed = JSON.parse(document.getElementById('trigParamsJson').value || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        triggerState.params = parsed;
+      }
+    } catch (_) {}
+  }
+
+  triggerState.mode = mode;
+  document.getElementById('trigModeFormBtn').classList.toggle('active', mode === 'form');
+  document.getElementById('trigModeJsonBtn').classList.toggle('active', mode === 'json');
+  document.getElementById('trigFormWrap').style.display = mode === 'form' ? 'flex' : 'none';
+  document.getElementById('trigJsonWrap').style.display = mode === 'json' ? 'block' : 'none';
+  if (mode === 'form') renderTriggerForm();
+}
+
+function renderTriggerForm() {
+  const wrap = document.getElementById('trigFormWrap');
+  const info = triggerState.inspected;
+  if (!info) {
+    wrap.innerHTML = `<div style="color:var(--text-dim); font-size:12px;">Click <strong>Inspect Fields</strong> to auto-extract dataclass fields, or switch to <strong>JSON</strong> to enter parameters manually.</div>`;
+    return;
+  }
+  if (!info.importable) {
+    wrap.innerHTML = `<div style="color:var(--text-muted); font-size:12px;">Fields couldn't be introspected locally. Switch to <strong>JSON</strong> mode to provide parameters.</div>`;
+    return;
+  }
+  if (!info.fields.length) {
+    wrap.innerHTML = `<div style="color:var(--text-muted); font-size:12px;">This task takes no parameters.</div>`;
+    return;
+  }
+
+  wrap.innerHTML = info.fields.map(f => {
+    const hasVal = Object.prototype.hasOwnProperty.call(triggerState.params, f.name);
+    const val = hasVal ? triggerState.params[f.name] : (f.has_default ? f.default : '');
+    let inputHtml = '';
+    if (f.input_type === 'bool') {
+      const strVal = val === null ? '__null__' : (val ? 'true' : 'false');
+      inputHtml = `
+        <select class="form-select" id="trig-f-${esc(f.name)}">
+          ${f.nullable ? `<option value="__null__" ${strVal === '__null__' ? 'selected' : ''}>null</option>` : ''}
+          <option value="false" ${strVal === 'false' ? 'selected' : ''}>false</option>
+          <option value="true" ${strVal === 'true' ? 'selected' : ''}>true</option>
+        </select>
+      `;
+    } else if (f.input_type === 'int' || f.input_type === 'float') {
+      const step = f.input_type === 'int' ? '1' : 'any';
+      const disp = val === null || val === undefined ? '' : String(val);
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" type="number" step="${step}" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="${f.has_default ? esc(String(f.default)) : esc(f.type_label)}" />`;
+    } else if (f.input_type === 'json') {
+      const disp = val === '' || val === undefined ? '' : JSON.stringify(val);
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="JSON (${esc(f.type_label)})" />`;
+    } else {
+      const disp = val === null || val === undefined ? '' : String(val);
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="${f.has_default ? esc(String(f.default)) : esc(f.type_label)}" />`;
+    }
+    return `
+      <div class="param-field-row">
+        <div class="param-field-meta">
+          <span class="param-field-name" title="${esc(f.name)}">${esc(f.name)}${f.required ? '<span class="req-star">*</span>' : ''}</span>
+          <span style="font-size:10.5px; color:var(--text-dim); font-family:var(--mono);">${esc(f.type_label)}</span>
+        </div>
+        ${inputHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+async function inspectTriggerTask({ preserveParams = false } = {}) {
+  const spec = (document.getElementById('trigSpec').value || '').trim();
+  const banner = document.getElementById('trigInspectBanner');
+  const errBox = document.getElementById('trigError');
+  errBox.style.display = 'none';
+  if (!spec) {
+    banner.style.display = 'none';
+    return;
+  }
+
+  const btn = document.getElementById('trigInspectBtn');
+  btn.disabled = true;
+  try {
+    const info = await fetchJson(`/api/tasks/inspect?spec=${encodeURIComponent(spec)}`);
+    triggerState.inspected = info;
+
+    if (info.importable) {
+      const cfg = info.default_config || {};
+      if (!preserveParams) {
+        const defaults = {};
+        (info.fields || []).forEach(f => {
+          if (f.has_default) defaults[f.name] = f.default;
+        });
+        triggerState.params = defaults;
+        document.getElementById('trigParamsJson').value = JSON.stringify(defaults, null, 2);
+        if (cfg.task_queue && cfg.task_queue !== 'default') {
+          document.getElementById('trigQueue').value = cfg.task_queue;
+        }
+        if (cfg.max_attempts) {
+          document.getElementById('trigAttempts').value = String(cfg.max_attempts);
+        }
+      }
+
+      const cfgChips = [];
+      if (cfg.resources && Object.keys(cfg.resources).length) {
+        cfgChips.push(`<span class="mini-tag">resources: ${esc(JSON.stringify(cfg.resources))}</span>`);
+      }
+      if (cfg.version) cfgChips.push(`<span class="mini-tag">v${esc(cfg.version)}</span>`);
+      if (cfg.task_queue && cfg.task_queue !== 'default') {
+        cfgChips.push(`<span class="mini-tag">queue:${esc(cfg.task_queue)}</span>`);
+      }
+
+      banner.className = 'inspect-banner ok';
+      banner.style.display = 'flex';
+      banner.innerHTML = `
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+          <strong>✓ Extracted ${info.fields.length} field${info.fields.length === 1 ? '' : 's'} from ${esc(info.class_name)}</strong>
+          <span style="display:flex; gap:4px;">${cfgChips.join('')}</span>
+        </div>
+        ${info.doc ? `<div style="color:var(--text-muted); font-size:11.5px;">${esc(info.doc.split('\n')[0])}</div>` : ''}
+      `;
+      switchTriggerParamMode('form');
+    } else {
+      banner.className = 'inspect-banner warn';
+      banner.style.display = 'flex';
+      banner.innerHTML = `
+        <strong>Remote / unimportable task on UI server</strong>
+        <div style="color:var(--text-muted); font-size:11.5px;">${esc(info.reason || 'Module not found locally')}. Enter JSON parameters below — your Temporal worker will import it.</div>
+      `;
+      switchTriggerParamMode('json');
+    }
+  } catch (err) {
+    triggerState.inspected = null;
+    banner.className = 'inspect-banner err';
+    banner.style.display = 'flex';
+    banner.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function submitTriggerTask() {
+  const errBox = document.getElementById('trigError');
+  errBox.style.display = 'none';
+
+  const spec = (document.getElementById('trigSpec').value || '').trim();
+  if (!spec) {
+    errBox.textContent = "Please enter a task in 'module.path:ClassName' format.";
+    errBox.style.display = 'block';
+    return;
+  }
+
+  let params = {};
+  try {
+    if (triggerState.mode === 'form' && triggerState.inspected?.importable) {
+      params = readTriggerFormValues();
+    } else {
+      const raw = document.getElementById('trigParamsJson').value.trim() || '{}';
+      params = JSON.parse(raw);
+      if (!params || typeof params !== 'object' || Array.isArray(params)) {
+        throw new Error('Parameters must be a JSON object.');
+      }
+    }
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.style.display = 'block';
+    return;
+  }
+
+  const taskQueue = (document.getElementById('trigQueue').value || 'default').trim() || 'default';
+  const rmId = (document.getElementById('trigRm').value || '').trim() || null;
+  const maxAttempts = parseInt(document.getElementById('trigAttempts').value || '1', 10) || 1;
+  const workflowId = (document.getElementById('trigWfId').value || '').trim() || null;
+
+  const btn = document.getElementById('trigSubmitBtn');
+  btn.disabled = true;
+  try {
+    const res = await fetchJson('/api/runs/trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        task: spec,
+        params,
+        task_queue: taskQueue,
+        resource_manager_id: rmId,
+        max_attempts: maxAttempts,
+        workflow_id: workflowId,
+      }),
+    });
+    closeTriggerModal();
+    showToast(`Triggered: ${res.workflow_id}`);
+    switchView('runs', { pushUrl: false });
+    await selectRun(res.workflow_id, res.run_id || null, null, { pushUrl: true });
+    setTimeout(() => fetchRuns(), 300);
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.style.display = 'block';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------------- DAG LAYOUT & SVG RENDERER ---------------- */
+function computeLayeredLayout(nodesMap, edges, rootId, dir) {
+  const ids = Object.keys(nodesMap);
+  if (!ids.length) return { coords: {}, width: 0, height: 0 };
+
+  // edge.source requires edge.target
+  // In LR mode: upstream (target) -> downstream (source). Depth 0 = leaves (no deps).
+  // In TB mode: root at top (depth 0), dependencies downward.
+  const depsOf = {};
+  const dependentsOf = {};
+  ids.forEach(id => { depsOf[id] = []; dependentsOf[id] = []; });
+  edges.forEach(e => {
+    if (nodesMap[e.source] && nodesMap[e.target]) {
+      depsOf[e.source].push(e.target);
+      dependentsOf[e.target].push(e.source);
+    }
+  });
+
+  const depth = {};
+  if (dir === 'LR') {
+    // Longest path from leaves (nodes with no dependencies)
+    const memo = {};
+    const visiting = new Set();
+    function getDepth(id) {
+      if (memo[id] !== undefined) return memo[id];
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      const deps = depsOf[id] || [];
+      const d = deps.length === 0 ? 0 : 1 + Math.max(...deps.map(getDepth));
+      visiting.delete(id);
+      memo[id] = d;
+      return d;
+    }
+    ids.forEach(id => { depth[id] = getDepth(id); });
+  } else {
+    // Longest distance from root downward
+    const memo = {};
+    const visiting = new Set();
+    function getDepthTB(id) {
+      if (memo[id] !== undefined) return memo[id];
+      if (visiting.has(id)) return 0;
+      visiting.add(id);
+      const parents = dependentsOf[id] || [];
+      const d = parents.length === 0 ? 0 : 1 + Math.max(...parents.map(getDepthTB));
+      visiting.delete(id);
+      memo[id] = d;
+      return d;
+    }
+    ids.forEach(id => { depth[id] = getDepthTB(id); });
+  }
+
+  const layers = new Map();
+  ids.forEach(id => {
+    const l = depth[id] || 0;
+    if (!layers.has(l)) layers.set(l, []);
+    layers.get(l).push(id);
+  });
+
+  const sortedLayerKeys = [...layers.keys()].sort((a, b) => a - b);
+  // Sort first layer deterministically; order subsequent layers by neighbor barycenter
+  const orderIndex = {};
+  sortedLayerKeys.forEach((lk, li) => {
+    const arr = layers.get(lk);
+    if (li === 0) {
+      arr.sort((a, b) => (nodesMap[a].label || a).localeCompare(nodesMap[b].label || b));
+    } else {
+      arr.sort((a, b) => {
+        const nA = dir === 'LR' ? depsOf[a] : dependentsOf[a];
+        const nB = dir === 'LR' ? depsOf[b] : dependentsOf[b];
+        const avgA = nA.length ? nA.reduce((s, x) => s + (orderIndex[x] ?? 0), 0) / nA.length : 0;
+        const avgB = nB.length ? nB.reduce((s, x) => s + (orderIndex[x] ?? 0), 0) / nB.length : 0;
+        if (avgA !== avgB) return avgA - avgB;
+        return (nodesMap[a].label || a).localeCompare(nodesMap[b].label || b);
+      });
+    }
+    arr.forEach((id, idx) => { orderIndex[id] = idx; });
+  });
+
+  const gapX = dir === 'LR' ? 88 : 42;
+  const gapY = dir === 'LR' ? 28 : 74;
+  const maxPerLayer = Math.max(...sortedLayerKeys.map(lk => layers.get(lk).length));
+  const coords = {};
+
+  if (dir === 'LR') {
+    const totalH = maxPerLayer * NODE_H + (maxPerLayer - 1) * gapY;
+    sortedLayerKeys.forEach((lk, col) => {
+      const arr = layers.get(lk);
+      const colH = arr.length * NODE_H + (arr.length - 1) * gapY;
+      const offsetY = (totalH - colH) / 2;
+      arr.forEach((id, row) => {
+        coords[id] = {
+          x: col * (NODE_W + gapX),
+          y: offsetY + row * (NODE_H + gapY),
+        };
+      });
+    });
+    const width = sortedLayerKeys.length * NODE_W + Math.max(0, sortedLayerKeys.length - 1) * gapX;
+    return { coords, width, height: totalH };
+  } else {
+    const totalW = maxPerLayer * NODE_W + (maxPerLayer - 1) * gapX;
+    sortedLayerKeys.forEach((lk, row) => {
+      const arr = layers.get(lk);
+      const rowW = arr.length * NODE_W + (arr.length - 1) * gapX;
+      const offsetX = (totalW - rowW) / 2;
+      arr.forEach((id, col) => {
+        coords[id] = {
+          x: offsetX + col * (NODE_W + gapX),
+          y: row * (NODE_H + gapY),
+        };
+      });
+    });
+    const height = sortedLayerKeys.length * NODE_H + Math.max(0, sortedLayerKeys.length - 1) * gapY;
+    return { coords, width: totalW, height };
+  }
+}
+
+function renderGraph(autoFit = false) {
+  const d = state.runDetail;
+  const edgesGroup = document.getElementById('dagEdgesGroup');
+  const nodesLayer = document.getElementById('dagNodesLayer');
+  const svgEl = document.getElementById('dagSvg');
+  if (!d || !d.nodes || !Object.keys(d.nodes).length) {
+    edgesGroup.innerHTML = '';
+    nodesLayer.innerHTML = '';
+    return;
+  }
+
+  const nodeIds = Object.keys(d.nodes).sort();
+  const edgeKey = d.edges.map(e => `${e.source}->${e.target}`).sort().join('|');
+  const layoutKey = `${state.layoutDir}:${nodeIds.join(',')}:${edgeKey}`;
+  const layoutChanged = layoutKey !== state.lastLayoutKey;
+
+  const { coords, width, height } = computeLayeredLayout(d.nodes, d.edges, d.root_task_id, state.layoutDir);
+  state.nodeCoords = coords;
+  state.graphBounds = { width, height };
+  svgEl.setAttribute('width', String(Math.max(1, width + 40)));
+  svgEl.setAttribute('height', String(Math.max(1, height + 40)));
+
+  document.getElementById('layoutDirLabel').textContent =
+    state.layoutDir === 'LR' ? 'Upstream → Root' : 'Root ↓ Upstream';
+
+  const sel = state.selectedTaskId;
+  const connectedEdges = new Set();
+  if (sel) {
+    d.edges.forEach((e, idx) => {
+      if (e.source === sel || e.target === sel) connectedEdges.add(idx);
+    });
+  }
+
+  const edgesSvg = d.edges.map((e, idx) => {
+    const src = coords[e.source];
+    const tgt = coords[e.target];
+    if (!src || !tgt) return '';
+
+    let x1, y1, x2, y2, pathD;
+    if (state.layoutDir === 'LR') {
+      // Upstream (target) -> Downstream (source)
+      x1 = tgt.x + NODE_W;
+      y1 = tgt.y + NODE_H / 2;
+      x2 = src.x;
+      y2 = src.y + NODE_H / 2;
+      const dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
+      pathD = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+    } else {
+      // Root/parent (source) -> dependency (target)
+      x1 = src.x + NODE_W / 2;
+      y1 = src.y + NODE_H;
+      x2 = tgt.x + NODE_W / 2;
+      y2 = tgt.y;
+      const dy = Math.max(30, Math.abs(y2 - y1) * 0.5);
+      pathD = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
+    }
+
+    const isHi = connectedEdges.has(idx);
+    const cls = ['dag-edge', e.dynamic ? 'dynamic' : '', isHi ? 'highlighted' : (sel ? 'dimmed' : '')].join(' ');
+    const marker = isHi ? 'url(#arrow-hi)' : (e.dynamic ? 'url(#arrow-dynamic)' : 'url(#arrow-static)');
+    return `<path class="${cls}" d="${pathD}" marker-end="${marker}" />`;
+  }).join('');
+
+  const nodesHtml = nodeIds.map(id => {
+    const n = d.nodes[id];
+    const c = coords[id];
+    if (!c) return '';
+    const isSel = id === sel;
+    const isRoot = id === d.root_task_id;
+    const live = n.live;
+
+    const tags = [];
+    if (isRoot) tags.push(`<span class="mini-tag root">root</span>`);
+    if (n.is_dynamic) tags.push(`<span class="mini-tag dyn">⚡ dyn</span>`);
+    if (live?.waiting_for_resources) {
+      const reqStr = Object.entries(n.resources || {}).map(([k,v]) => `${k}:${v}`).join(' ');
+      tags.push(`<span class="mini-tag wait">⏳ ${esc(reqStr || 'resource')}</span>`);
+    } else if (n.resources && Object.keys(n.resources).length) {
+      const reqStr = Object.entries(n.resources).map(([k,v]) => `${k}:${v}`).join(' ');
+      tags.push(`<span class="mini-tag">${esc(reqStr)}</span>`);
+    }
+    if (live && live.attempt > 1) {
+      tags.push(`<span class="mini-tag wait">try ${live.attempt}</span>`);
+    }
+    if (n.version) {
+      tags.push(`<span class="mini-tag">v${esc(n.version)}</span>`);
+    }
+
+    let bottomHtml = '';
+    if (n.status === 'RUNNING') {
+      const pct = live && live.progress_percentage !== null && live.progress_percentage !== undefined
+        ? Math.max(0, Math.min(100, live.progress_percentage))
+        : null;
+      const msg = live?.waiting_for_resources
+        ? 'Waiting for resources…'
+        : (live?.status_message || (live?.state === 'SCHEDULED' ? 'Scheduled…' : 'Running…'));
+      bottomHtml = `
+        <div class="progress-wrap">
+          <div class="progress-track">
+            <div class="progress-fill ${pct === null ? 'indeterminate' : ''}" style="width:${pct ?? 35}%"></div>
+          </div>
+          <div class="progress-meta">
+            <span class="progress-msg" title="${esc(msg)}">${esc(msg)}</span>
+            <span>${pct !== null ? `${pct.toFixed(0)}%` : ''}</span>
+          </div>
+        </div>
+      `;
+    } else if (n.error) {
+      bottomHtml = `<div class="node-params" style="color:var(--status-failed);" title="${esc(n.error)}">${esc(n.error)}</div>`;
+    } else {
+      bottomHtml = `<div class="node-tags">${tags.join('') || `<span class="mini-tag">${esc(n.status)}</span>`}</div>`;
+    }
+
+    const dur = n.started_at ? formatDuration(n.started_at, n.finished_at) : '';
+
+    return `
+      <div class="dag-node-card ${isSel ? 'selected' : ''}"
+           style="left:${c.x}px; top:${c.y}px; width:${NODE_W}px; height:${NODE_H}px;"
+           onclick="event.stopPropagation(); selectTask('${esc(id)}')">
+        <div class="dag-node-stripe stripe-${esc(n.status)}"></div>
+        <div>
+          <div class="node-top">
+            <span style="display:flex; align-items:center; gap:6px; min-width:0;">
+              <span class="dot dot-${esc(n.status)}"></span>
+              <span class="node-name" title="${esc(n.label)}">${esc(n.class_name)}</span>
+            </span>
+            <span style="font-size:10px; font-family:var(--mono); color:var(--text-dim); flex-shrink:0;">${esc(dur)}</span>
+          </div>
+          <div class="node-params" title="${esc(formatParamsInline(n.params))}">${esc(formatParamsInline(n.params))}</div>
+        </div>
+        ${bottomHtml}
+      </div>
+    `;
+  }).join('');
+
+  edgesGroup.innerHTML = edgesSvg;
+  nodesLayer.innerHTML = nodesHtml;
+
+  if (autoFit || (layoutChanged && !state.lastLayoutKey)) {
+    state.lastLayoutKey = layoutKey;
+    fitGraph();
+  } else {
+    state.lastLayoutKey = layoutKey;
+    applyTransform();
+  }
+}
+
+function applyTransform() {
+  const { x, y, k } = state.transform;
+  document.getElementById('dagCanvas').style.transform = `translate(${x}px, ${y}px) scale(${k})`;
+}
+
+function fitGraph() {
+  const stage = document.getElementById('sub-graph');
+  const bounds = state.graphBounds;
+  if (!bounds || !bounds.width || !bounds.height) return;
+  const rect = stage.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const pad = 48;
+  const scaleX = (rect.width - pad * 2) / bounds.width;
+  const scaleY = (rect.height - pad * 2) / bounds.height;
+  const k = Math.max(0.3, Math.min(1.15, scaleX, scaleY));
+  const x = (rect.width - bounds.width * k) / 2;
+  const y = (rect.height - bounds.height * k) / 2;
+  state.transform = { x, y, k };
+  applyTransform();
+}
+
+function zoomBy(factor) {
+  const stage = document.getElementById('sub-graph');
+  const rect = stage.getBoundingClientRect();
+  const cx = rect.width / 2;
+  const cy = rect.height / 2;
+  const prevK = state.transform.k;
+  const nextK = Math.max(0.2, Math.min(2.5, prevK * factor));
+  state.transform.x = cx - ((cx - state.transform.x) / prevK) * nextK;
+  state.transform.y = cy - ((cy - state.transform.y) / prevK) * nextK;
+  state.transform.k = nextK;
+  applyTransform();
+}
+
+function toggleLayoutDir() {
+  state.layoutDir = state.layoutDir === 'LR' ? 'TB' : 'LR';
+  state.lastLayoutKey = null;
+  savePrefs();
+  renderGraph(true);
+}
+
+// Pan & zoom pointer handlers on graph stage
+(function initGraphPanZoom() {
+  const stage = document.getElementById('sub-graph');
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+
+  stage.addEventListener('mousedown', (e) => {
+    if (e.target.closest('.dag-node-card') || e.target.closest('.graph-controls')) return;
+    dragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    state.transform.x += e.clientX - lastX;
+    state.transform.y += e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    applyTransform();
+  });
+  window.addEventListener('mouseup', () => { dragging = false; });
+
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = stage.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+    const prevK = state.transform.k;
+    const nextK = Math.max(0.2, Math.min(2.5, prevK * factor));
+    state.transform.x = mx - ((mx - state.transform.x) / prevK) * nextK;
+    state.transform.y = my - ((my - state.transform.y) / prevK) * nextK;
+    state.transform.k = nextK;
+    applyTransform();
+  }, { passive: false });
+})();
+
+/* ---------------- TASK TABLE ---------------- */
+function setTaskStatusFilter(st) {
+  state.taskStatusFilter = st;
+  renderTaskTable();
+}
+
+function renderTaskTable() {
+  const d = state.runDetail;
+  if (!d) return;
+
+  const statuses = ['', 'RUNNING', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
+  document.getElementById('taskStatusFilters').innerHTML = statuses
+    .filter(st => !st || (d.counts?.[st] || 0) > 0)
+    .map(st => `<button class="chip ${state.taskStatusFilter === st ? 'active' : ''}" onclick="setTaskStatusFilter('${st}')">${st || 'All'}</button>`)
+    .join('');
+
+  const needle = (document.getElementById('taskSearch').value || '').trim().toLowerCase();
+  const nodes = Object.values(d.nodes || {}).filter(n => {
+    if (state.taskStatusFilter && n.status !== state.taskStatusFilter) return false;
+    if (!needle) return true;
+    return n.label.toLowerCase().includes(needle) || n.task_id.toLowerCase().includes(needle);
+  });
+
+  const tbody = document.getElementById('taskTableBody');
+  if (!nodes.length) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:24px;">No matching tasks.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = nodes.map(n => {
+    const live = n.live;
+    let progHtml = '—';
+    if (live) {
+      const pct = live.progress_percentage;
+      progHtml = `
+        <div style="min-width:150px;">
+          ${pct !== null && pct !== undefined ? `
+            <div class="progress-track" style="margin-bottom:3px;">
+              <div class="progress-fill" style="width:${Math.max(0, Math.min(100, pct))}%"></div>
+            </div>
+          ` : ''}
+          <div style="font-size:11.5px; color:var(--text-muted);">
+            ${live.waiting_for_resources ? '⏳ Waiting for resources' : esc(live.status_message || live.state)}
+            ${pct !== null && pct !== undefined ? ` (${pct.toFixed(0)}%)` : ''}
+            ${live.attempt > 1 ? ` · try ${live.attempt}` : ''}
+          </div>
+        </div>
+      `;
+    } else if (n.error) {
+      progHtml = `
+        <div style="color:var(--status-failed); font-size:11.5px;">
+          ${esc(n.error.slice(0, 90))}${n.error.length > 90 ? '…' : ''}
+          ${n.error_traceback ? ' <span class="mini-tag" style="color:var(--status-failed); border-color:rgba(244,63,94,0.4);">traceback</span>' : ''}
+        </div>
+      `;
+    }
+
+    const resEntries = Object.entries(n.resources || {}).map(([k, v]) => `<span class="mini-tag">${esc(k)}:${v}</span>`).join(' ');
+    const verHtml = n.version ? `<span class="mini-tag">v${esc(n.version)}${n.effective_version ? ` · ${esc(n.effective_version.slice(0,8))}` : ''}</span>` : '—';
+
+    return `
+      <tr class="${n.task_id === state.selectedTaskId ? 'selected' : ''}" onclick="selectTask('${esc(n.task_id)}')">
+        <td>
+          <div style="font-weight:600;">${esc(n.class_name)} ${n.is_dynamic ? '<span class="mini-tag dyn">⚡ dyn</span>' : ''} ${n.task_id === d.root_task_id ? '<span class="mini-tag root">root</span>' : ''}</div>
+          <div style="font-family:var(--mono); font-size:11px; color:var(--text-muted);">${esc(formatParamsInline(n.params))}</div>
+        </td>
+        <td><span class="badge badge-${esc(n.status)}">${esc(n.status)}</span></td>
+        <td>${progHtml}</td>
+        <td>${resEntries} <span class="mini-tag">${esc(n.task_queue)}</span></td>
+        <td>${verHtml}</td>
+        <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${n.started_at ? formatDuration(n.started_at, n.finished_at) : '—'}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+/* ---------------- TASK INSPECTOR DRAWER ---------------- */
+function openTraceModal(title, subtitle, traceText) {
+  state.activeTraceText = traceText || '';
+  document.getElementById('traceModalTitle').textContent = title || 'Full Stack Trace';
+  document.getElementById('traceModalSub').textContent = subtitle || '';
+  document.getElementById('traceModalBody').textContent = traceText || '';
+  document.getElementById('traceModal').classList.add('open');
+}
+
+function closeTraceModal() {
+  document.getElementById('traceModal').classList.remove('open');
+}
+
+function openSelectedTaskTrace(kind) {
+  const d = state.runDetail;
+  const n = d && state.selectedTaskId ? d.nodes?.[state.selectedTaskId] : null;
+  if (!n) return;
+  const trace = kind === 'retry' ? n.live?.last_failure_traceback : n.error_traceback;
+  if (!trace) return;
+  const label = kind === 'retry' ? `${n.class_name} — Retry Stack Trace` : `${n.class_name} — Stack Trace`;
+  openTraceModal(label, n.task_id, trace);
+}
+
+function copySelectedTaskTrace(kind) {
+  const d = state.runDetail;
+  const n = d && state.selectedTaskId ? d.nodes?.[state.selectedTaskId] : null;
+  if (!n) return;
+  const trace = kind === 'retry' ? n.live?.last_failure_traceback : n.error_traceback;
+  copyText(trace || n.error || '', 'Stack trace copied');
+}
+
+function selectTask(taskId, { pushUrl = true } = {}) {
+  state.selectedTaskId = taskId;
+  syncUrl(pushUrl);
+  renderInspector();
+  if (state.subTab === 'graph' && state.runDetail) renderGraph(false);
+  if (state.subTab === 'table' && state.runDetail) renderTaskTable();
+}
+
+function renderInspector() {
+  const drawer = document.getElementById('taskInspector');
+  const d = state.runDetail;
+  if (!d || !state.selectedTaskId || !d.nodes?.[state.selectedTaskId]) {
+    drawer.classList.remove('open');
+    return;
+  }
+
+  const n = d.nodes[state.selectedTaskId];
+  drawer.classList.add('open');
+
+  const stEl = document.getElementById('inspStatus');
+  stEl.className = `badge badge-${n.status}`;
+  stEl.textContent = n.status;
+  document.getElementById('inspDynBadge').style.display = n.is_dynamic ? 'inline-flex' : 'none';
+  document.getElementById('inspTitle').textContent = n.class_name;
+
+  const upstream = d.edges.filter(e => e.source === n.task_id);
+  const downstream = d.edges.filter(e => e.target === n.task_id);
+
+  let html = '';
+
+  if (n.live) {
+    const l = n.live;
+    const pct = l.progress_percentage;
+    html += `
+      <div>
+        <div class="section-label">Live Activity Heartbeat</div>
+        <div class="info-card" style="display:flex; flex-direction:column; gap:8px;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="badge badge-RUNNING">${l.waiting_for_resources ? '⏳ Acquiring Resources' : esc(l.state)}</span>
+            <span style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">Attempt ${l.attempt}${l.maximum_attempts ? ` / ${l.maximum_attempts}` : ''}</span>
+          </div>
+          ${pct !== null && pct !== undefined ? `
+            <div>
+              <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:4px;">
+                <span>Progress</span><span style="font-family:var(--mono); font-weight:600;">${pct.toFixed(1)}%</span>
+              </div>
+              <div class="progress-track" style="height:7px;">
+                <div class="progress-fill" style="width:${Math.max(0, Math.min(100, pct))}%"></div>
+              </div>
+            </div>
+          ` : ''}
+          ${l.status_message ? `<div style="font-size:12px;"><strong>Message:</strong> ${esc(l.status_message)}</div>` : ''}
+          <div class="kv-grid">
+            <span class="kv-key">activity</span><span class="kv-val">${esc(l.activity_type)}</span>
+            ${l.last_heartbeat_time ? `<span class="kv-key">heartbeat</span><span class="kv-val">${formatRelTime(l.last_heartbeat_time)}</span>` : ''}
+            ${l.worker_identity ? `<span class="kv-key">worker</span><span class="kv-val">${esc(l.worker_identity)}</span>` : ''}
+          </div>
+          ${l.has_checkpoint ? `
+            <div>
+              <div class="section-label" style="margin-top:4px;">Checkpoint</div>
+              <div class="code-block">${esc(JSON.stringify(l.checkpoint, null, 2))}</div>
+            </div>
+          ` : ''}
+          ${l.last_failure ? `
+            <div>
+              <div class="section-row" style="margin-top:4px;">
+                <span class="section-label">Last Retry Failure</span>
+                ${l.last_failure_traceback ? `
+                  <span style="display:flex; gap:4px;">
+                    <button class="btn btn-sm" onclick="copySelectedTaskTrace('retry')">Copy</button>
+                    <button class="btn btn-sm" onclick="openSelectedTaskTrace('retry')">Expand</button>
+                  </span>
+                ` : ''}
+              </div>
+              <div class="code-block error">${esc(l.last_failure)}</div>
+              ${l.last_failure_traceback ? `
+                <pre class="code-block error trace" style="margin:6px 0 0 0;">${esc(l.last_failure_traceback)}</pre>
+              ` : ''}
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  if (n.error || n.error_traceback) {
+    html += `
+      <div>
+        <div class="section-row">
+          <span class="section-label">Error</span>
+          ${n.error_traceback ? `
+            <span style="display:flex; gap:4px;">
+              <button class="btn btn-sm" onclick="copySelectedTaskTrace('error')">Copy</button>
+              <button class="btn btn-sm" onclick="openSelectedTaskTrace('error')">Expand</button>
+            </span>
+          ` : ''}
+        </div>
+        ${n.error ? `<div class="code-block error">${esc(n.error)}</div>` : ''}
+        ${n.error_traceback ? `
+          <div style="margin-top:8px;">
+            <div class="section-label">Full Stack Trace</div>
+            <pre class="code-block error trace" style="margin:0;">${esc(n.error_traceback)}</pre>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  html += `
+    <div>
+      <div class="section-label">Identity &amp; Execution</div>
+      <div class="info-card">
+        <div class="kv-grid">
+          <span class="kv-key">task_id</span><span class="kv-val" style="cursor:pointer;" onclick="copyText('${esc(n.task_id)}', 'Task ID copied')">${esc(n.task_id)}</span>
+          <span class="kv-key">module</span><span class="kv-val">${esc(n.module || '—')}</span>
+          <span class="kv-key">task_queue</span><span class="kv-val">${esc(n.task_queue)}</span>
+          <span class="kv-key">resources</span><span class="kv-val">${Object.keys(n.resources || {}).length ? esc(JSON.stringify(n.resources)) : 'none'}</span>
+          <span class="kv-key">version</span><span class="kv-val">${n.version ? esc(n.version) : 'unversioned'}</span>
+          ${n.effective_version ? `<span class="kv-key">merkle_hash</span><span class="kv-val">${esc(n.effective_version)}</span>` : ''}
+          <span class="kv-key">duration</span><span class="kv-val">${n.started_at ? formatDuration(n.started_at, n.finished_at) : '—'}</span>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const paramEntries = Object.entries(n.params || {});
+  html += `
+    <div>
+      <div class="section-label">Parameters (${paramEntries.length})</div>
+      ${paramEntries.length ? `
+        <div class="info-card">
+          <div class="kv-grid">
+            ${paramEntries.sort(([a],[b]) => a.localeCompare(b)).map(([k, v]) => `
+              <span class="kv-key">${esc(k)}</span>
+              <span class="kv-val">${esc(typeof v === 'string' ? v : JSON.stringify(v))}</span>
+            `).join('')}
+          </div>
+        </div>
+      ` : `<div style="color:var(--text-dim); font-size:12px;">No parameters</div>`}
+    </div>
+  `;
+
+  if (upstream.length) {
+    html += `
+      <div>
+        <div class="section-label">Requires (${upstream.length})</div>
+        ${upstream.map(e => {
+          const dep = d.nodes[e.target];
+          if (!dep) return '';
+          return `
+            <div class="dep-link" onclick="selectTask('${esc(dep.task_id)}')">
+              <span style="display:flex; align-items:center; gap:6px; min-width:0;">
+                <span class="dot dot-${esc(dep.status)}"></span>
+                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(dep.label)}</span>
+              </span>
+              ${e.dynamic ? '<span class="mini-tag dyn">yield</span>' : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  if (downstream.length) {
+    html += `
+      <div>
+        <div class="section-label">Required By (${downstream.length})</div>
+        ${downstream.map(e => {
+          const par = d.nodes[e.source];
+          if (!par) return '';
+          return `
+            <div class="dep-link" onclick="selectTask('${esc(par.task_id)}')">
+              <span style="display:flex; align-items:center; gap:6px; min-width:0;">
+                <span class="dot dot-${esc(par.status)}"></span>
+                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(par.label)}</span>
+              </span>
+              ${e.dynamic ? '<span class="mini-tag dyn">yield</span>' : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  document.getElementById('inspBody').innerHTML = html;
+}
+
+/* ---------------- RESOURCES VIEW ---------------- */
+async function fetchResources() {
+  try {
+    const data = await fetchJson('/api/resources');
+    state.resources = data.managers || [];
+
+    const totalLeases = state.resources.reduce((s, m) => s + (m.leases?.length || 0), 0);
+    const totalWaiters = state.resources.reduce((s, m) => s + (m.waiters?.length || 0), 0);
+    const badge = document.getElementById('navResBadge');
+    badge.textContent = totalWaiters > 0 ? `${totalLeases} / ${totalWaiters}q` : String(totalLeases);
+
+    if (state.view === 'resources') renderResources();
+  } catch (err) {
+    if (state.view === 'resources') {
+      document.getElementById('resourcesShell').innerHTML =
+        `<div class="empty-state"><p style="color:var(--status-failed);">${esc(err.message)}</p></div>`;
+    }
+  }
+}
+
+function jumpToLease(workflowId, taskId) {
+  switchView('runs', { pushUrl: false });
+  selectRun(workflowId, null, taskId, { pushUrl: true });
+}
+
+function renderResources() {
+  const shell = document.getElementById('resourcesShell');
+  if (!state.resources.length) {
+    shell.innerHTML = `
+      <div class="empty-state">
+        <h3>No active Resource Managers</h3>
+        <p>Start a task with logical resources (or call <code>ensure_resource_manager()</code>) to monitor cluster-wide semaphores here.</p>
+        <code>temporal-luigi examples.demo_pipeline:DailyReport --resource db=2</code>
+      </div>
+    `;
+    return;
+  }
+
+  shell.innerHTML = state.resources.map(rm => {
+    const poolsHtml = (rm.pools || []).map(p => {
+      const pct = Math.min(100, p.utilization_pct || 0);
+      const color = pct >= 100 ? 'var(--status-failed)' : (pct >= 70 ? 'var(--status-upstream)' : 'var(--status-succeeded)');
+      return `
+        <div class="pool-card">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-weight:700; font-family:var(--mono); font-size:13.5px;">${esc(p.name)}</span>
+            <span style="font-family:var(--mono); font-weight:600;">${p.used} / ${p.capacity}</span>
+          </div>
+          <div class="pool-bar-track">
+            <div class="pool-bar-fill" style="width:${pct}%; background:${color};"></div>
+          </div>
+          <div style="display:flex; justify-content:space-between; font-size:11.5px; color:var(--text-muted);">
+            <span>${pct.toFixed(0)}% utilized</span>
+            <span>${p.waiting_tasks > 0 ? `⏳ ${p.waiting_tasks} waiting (${p.waiting_units}u)` : '0 waiting'}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    const leaseRows = (rm.leases || []).map(l => `
+      <tr ${l.workflow_id ? `onclick="jumpToLease('${esc(l.workflow_id)}', '${esc(l.task_id)}')"` : ''}>
+        <td style="font-family:var(--mono); font-size:11.5px;">${esc(l.task_id)}</td>
+        <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${esc(l.workflow_id || '—')}</td>
+        <td>${Object.entries(l.resources || {}).map(([k,v]) => `<span class="mini-tag">${esc(k)}:${v}</span>`).join(' ')}</td>
+        <td style="text-align:right;">${l.workflow_id ? `<span style="color:var(--accent); font-weight:500;">Inspect DAG →</span>` : ''}</td>
+      </tr>
+    `).join('');
+
+    const waiterRows = (rm.waiters || []).map(w => `
+      <tr ${w.workflow_id ? `onclick="jumpToLease('${esc(w.workflow_id)}', '${esc(w.task_id)}')"` : ''}>
+        <td style="font-family:var(--mono); font-size:11.5px;">${esc(w.task_id)}</td>
+        <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${esc(w.workflow_id || '—')}</td>
+        <td>${Object.entries(w.resources || {}).map(([k,v]) => `<span class="mini-tag wait">⏳ ${esc(k)}:${v}</span>`).join(' ')}</td>
+        <td style="text-align:right;">${w.workflow_id ? `<span style="color:var(--accent); font-weight:500;">Inspect DAG →</span>` : ''}</td>
+      </tr>
+    `).join('');
+
+    return `
+      <div class="rm-card">
+        <div class="rm-header">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <span class="dot dot-RUNNING"></span>
+            <h3 style="margin:0; font-size:15px;">${esc(rm.workflow_id)}</h3>
+            <span class="badge badge-queue">queue:${esc(rm.task_queue)}</span>
+          </div>
+          <button class="btn btn-sm" onclick="openCapModal('${esc(rm.workflow_id)}')">Edit Capacity</button>
+        </div>
+
+        ${rm.error ? `<div class="code-block error">${esc(rm.error)}</div>` : ''}
+
+        <div class="pools-grid">${poolsHtml || '<div style="color:var(--text-muted);">No resources configured.</div>'}</div>
+
+        <div>
+          <div class="section-label">Active Leases (${(rm.leases || []).length})</div>
+          ${(rm.leases || []).length ? `
+            <table class="data-table">
+              <thead><tr><th>Task</th><th>DAG Workflow</th><th>Held Resources</th><th></th></tr></thead>
+              <tbody>${leaseRows}</tbody>
+            </table>
+          ` : `<div style="color:var(--text-dim); font-size:12px;">No active leases.</div>`}
+        </div>
+
+        <div>
+          <div class="section-label">Queued Waiters (${(rm.waiters || []).length})</div>
+          ${(rm.waiters || []).length ? `
+            <table class="data-table">
+              <thead><tr><th>Task</th><th>DAG Workflow</th><th>Requested Resources</th><th></th></tr></thead>
+              <tbody>${waiterRows}</tbody>
+            </table>
+          ` : `<div style="color:var(--text-dim); font-size:12px;">No tasks waiting on resources.</div>`}
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+/* ---------------- EDIT CAPACITY MODAL ---------------- */
+function openCapModal(rmId) {
+  const rm = state.resources.find(m => m.workflow_id === rmId);
+  if (!rm) return;
+  state.editingRmId = rmId;
+  document.getElementById('capModalWfId').textContent = rmId;
+  const rows = document.getElementById('capRows');
+  rows.innerHTML = '';
+  (rm.pools || []).forEach(p => addCapRow(p.name, p.capacity));
+  if (!rm.pools || !rm.pools.length) addCapRow('db', 2);
+  document.getElementById('capModal').classList.add('open');
+}
+
+function addCapRow(name, cap) {
+  const row = document.createElement('div');
+  row.className = 'cap-row';
+  row.innerHTML = `
+    <input class="cap-input cap-name" placeholder="resource name" value="${esc(name)}" />
+    <input class="cap-input cap-val" type="number" min="0" step="1" value="${esc(cap)}" />
+    <button class="btn btn-sm" onclick="this.parentElement.remove()">✕</button>
+  `;
+  document.getElementById('capRows').appendChild(row);
+}
+
+function closeCapModal() {
+  document.getElementById('capModal').classList.remove('open');
+  state.editingRmId = null;
+}
+
+async function saveCapacity() {
+  if (!state.editingRmId) return;
+  const capacity = {};
+  document.querySelectorAll('#capRows .cap-row').forEach(row => {
+    const name = row.querySelector('.cap-name').value.trim();
+    const val = parseInt(row.querySelector('.cap-val').value, 10);
+    if (name && !Number.isNaN(val) && val >= 0) {
+      capacity[name] = val;
+    }
+  });
+  try {
+    await fetchJson(`/api/resources/${encodeURIComponent(state.editingRmId)}/capacity`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capacity }),
+    });
+    showToast('Resource capacity updated');
+    closeCapModal();
+    setTimeout(fetchResources, 250);
+  } catch (err) {
+    showToast(`Update failed: ${err.message}`);
+  }
+}
+
+/* ---------------- POLLING LOOP ---------------- */
+async function refreshAll(manual = false) {
+  const isRunningSelected = !state.runDetail || state.runDetail.status === 'RUNNING';
+  const hasRunningAny = state.runs.some(r => r.status === 'RUNNING');
+  const shouldFetchResources = manual || state.view === 'resources' || hasRunningAny || !state._resLoaded;
+  if (shouldFetchResources) state._resLoaded = true;
+
+  await Promise.all([
+    fetchHealth(),
+    fetchRuns(),
+    shouldFetchResources ? fetchResources() : Promise.resolve(),
+    state.selectedWorkflowId && (manual || isRunningSelected)
+      ? fetchSelectedRun(false, manual)
+      : Promise.resolve(),
+  ]);
+  if (manual) showToast('Refreshed');
+}
+
+function updatePollInterval({ persist = true } = {}) {
+  state.pollMs = parseInt(document.getElementById('pollInterval').value, 10);
+  if (persist) savePrefs();
+  clearInterval(state.pollTimer);
+  if (state.pollMs > 0) {
+    state.pollTimer = setInterval(() => {
+      if (!document.hidden) refreshAll(false);
+    }, state.pollMs);
+  }
+}
+
+async function applyUrlState() {
+  const params = new URLSearchParams(window.location.search);
+  const urlView = params.get('view');
+  const urlWf = params.get('wf');
+  const urlRun = params.get('run');
+  const urlTask = params.get('task');
+  const urlTab = params.get('tab');
+
+  state._suppressUrlSync = true;
+  try {
+    const targetView = urlView === 'resources' ? 'resources' : 'runs';
+    switchView(targetView, { pushUrl: false });
+
+    const targetTab = ['graph', 'table', 'ascii'].includes(urlTab) ? urlTab : state.subTab;
+    switchSubTab(targetTab, { pushUrl: false, persist: false });
+
+    setRunStatusFilter(state.runStatusFilter, { persist: false, refresh: false });
+    setRunsGroupBy(state.runsGroupBy, { persist: false });
+
+    if (urlWf) {
+      await selectRun(urlWf, urlRun || null, urlTask || null, { pushUrl: false });
+    } else if (state.selectedWorkflowId) {
+      state.selectedWorkflowId = null;
+      state.selectedRunId = null;
+      state.selectedTaskId = null;
+      state.runDetail = null;
+      document.getElementById('runDetailContainer').style.display = 'none';
+      document.getElementById('noRunSelected').style.display = 'flex';
+      renderRunsList();
+    }
+  } finally {
+    state._suppressUrlSync = false;
+  }
+}
+
+window.addEventListener('popstate', () => {
+  applyUrlState();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeTraceModal();
+    closeCapModal();
+    closeTriggerModal();
+  }
+});
+
+(async function bootstrap() {
+  loadPrefs();
+  updatePollInterval({ persist: false });
+  await applyUrlState();
+  await refreshAll(false);
+})();
+</script>
+</body>
+</html>

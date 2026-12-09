@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -107,6 +108,38 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
                     workflow_id=rm_id,
                     task_queue=args.task_queue,
                 )
+            if args.ui:
+                from temporal_luigi.ui import running_ui_server
+
+                async with running_ui_server(
+                    env.client,
+                    host=args.ui_host,
+                    port=args.ui_port,
+                    target_host="local-ephemeral",
+                ) as ui_url:
+                    print(f"Temporal-Luigi UI running at {ui_url}", flush=True)
+                    summary: ExecutionSummary | None = None
+                    try:
+                        summary = await run_task(
+                            env.client,
+                            task,
+                            task_queue=args.task_queue,
+                            resource_manager_id=rm_id,
+                            fail_workflow_on_task_error=args.fail_on_error,
+                        )
+                    except WorkflowFailureError as err:
+                        summary = extract_summary_from_error(err)
+                        if summary is None:
+                            raise
+                    print(summary.format_ascii(), flush=True)
+                    print(
+                        f"Run finished. UI stays live at {ui_url} (press Ctrl+C to exit).",
+                        flush=True,
+                    )
+                    with contextlib.suppress(KeyboardInterrupt, asyncio.CancelledError):
+                        await asyncio.Event().wait()
+                    return summary
+
             return await run_task(
                 env.client,
                 task,
@@ -132,11 +165,50 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
     )
 
 
+def build_ui_parser() -> argparse.ArgumentParser:
+    """Build the ``argparse.ArgumentParser`` for ``temporal-luigi ui``."""
+    parser = argparse.ArgumentParser(
+        prog="temporal-luigi ui",
+        description="Launch the stateless Temporal-Luigi Web UI server.",
+    )
+    parser.add_argument(
+        "--target-host",
+        default="localhost:7233",
+        help="Temporal server address (default: localhost:7233).",
+    )
+    parser.add_argument(
+        "--namespace",
+        default="default",
+        help="Temporal namespace (default: default).",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Interface to bind the UI HTTP server to (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8082,
+        help="Port for the UI HTTP server (default: 8082).",
+    )
+    parser.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        help="Open the Web UI in the default browser on startup.",
+    )
+    return parser
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the `argparse.ArgumentParser` for the `temporal-luigi` CLI."""
     parser = argparse.ArgumentParser(
         prog="temporal-luigi",
-        description="Run a Temporal-Luigi task and print the Luigi ASCII summary.",
+        description=(
+            "Run a Temporal-Luigi task and print the Luigi ASCII summary. "
+            "Use `temporal-luigi ui` to launch the Web UI server."
+        ),
     )
     parser.add_argument(
         "--version",
@@ -160,6 +232,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--local",
         action="store_true",
         help="Run against an ephemeral local Temporal dev server + embedded worker.",
+    )
+    parser.add_argument(
+        "--ui",
+        action="store_true",
+        help="With --local, launch the Web UI server and keep it open after completion.",
+    )
+    parser.add_argument(
+        "--ui-host",
+        default="127.0.0.1",
+        help="Host for embedded --ui server (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--ui-port",
+        type=int,
+        default=8082,
+        help="Port for embedded --ui server (default: 8082).",
     )
     parser.add_argument(
         "--target-host",
@@ -201,17 +289,48 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for the `temporal-luigi` CLI."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    if raw_argv and raw_argv[0] == "ui":
+        ui_args = build_ui_parser().parse_args(raw_argv[1:])
+        try:
+            from temporal_luigi.ui import run_ui_server
+        except ImportError as err:
+            print(str(err), file=sys.stderr)
+            return 1
+        try:
+            run_ui_server(
+                target_host=ui_args.target_host,
+                namespace=ui_args.namespace,
+                host=ui_args.host,
+                port=ui_args.port,
+                open_browser=ui_args.open_browser,
+            )
+        except ImportError as err:
+            print(str(err), file=sys.stderr)
+            return 1
+        return 0
+
+    if raw_argv and raw_argv[0] == "run":
+        raw_argv = raw_argv[1:]
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
+    if args.ui and not args.local:
+        parser.error("--ui requires --local (or run `temporal-luigi ui` standalone).")
     try:
         summary = asyncio.run(_run_cli(args))
+    except ImportError as err:
+        print(str(err), file=sys.stderr)
+        return 1
     except WorkflowFailureError as err:
         err_summary = extract_summary_from_error(err)
         if err_summary is not None:
             print(err_summary.format_ascii())
             return 1
         raise
-    print(summary.format_ascii())
+    if not args.ui:
+        print(summary.format_ascii())
     return 1 if summary.has_failures() else 0
 
 

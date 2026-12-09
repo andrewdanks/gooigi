@@ -38,6 +38,12 @@ dependencies = [
     "temporalio>=1.37.0",
 ]
 
+[project.optional-dependencies]
+ui = [
+    "starlette>=0.40.0",
+    "uvicorn>=0.30.0",
+]
+
 [project.urls]
 Homepage = "https://github.com/andrewdanks/temporal-luigi"
 Documentation = "https://andrewdanks.github.io/temporal-luigi/"
@@ -50,6 +56,7 @@ temporal-luigi = "temporal_luigi.cli:main"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.27.0",
     "mypy>=1.13.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",

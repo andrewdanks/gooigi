@@ -12,7 +12,14 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
-from temporal_luigi.models import ExecutionSummary, TaskOutcome, TaskStatus
+from temporal_luigi.models import (
+    DAGEdge,
+    DAGSnapshot,
+    ExecutionSummary,
+    TaskNodeSnapshot,
+    TaskOutcome,
+    TaskStatus,
+)
 from temporal_luigi.spec import TaskSpec
 
 
@@ -35,6 +42,37 @@ def _format_activity_error(err: ActivityError) -> str:
             return f"{cause.type}: {cause.message}"
         return cause.message
     return str(cause or err)
+
+
+def _format_activity_traceback(err: ActivityError) -> str | None:
+    """Extract a formatted Python stack trace from an ``ActivityError`` failure chain."""
+    cur = err.failure
+    chain = []
+    while cur is not None and (cur.message or cur.stack_trace):
+        chain.append(cur)
+        cur = cur.cause if cur.HasField("cause") else None
+    if not any(item.stack_trace for item in chain):
+        return None
+
+    sections: list[str] = []
+    for item in reversed(chain):
+        err_type = (
+            item.application_failure_info.type
+            if item.HasField("application_failure_info")
+            and item.application_failure_info.type
+            else None
+        )
+        msg = item.message or ""
+        header = (
+            f"{err_type}: {msg}"
+            if err_type and not msg.startswith(f"{err_type}:")
+            else msg
+        )
+        if item.stack_trace:
+            sections.append(
+                f"Traceback (most recent call last):\n{item.stack_trace.rstrip()}\n{header}"
+            )
+    return "\n\nCaused by:\n".join(sections) if sections else None
 
 
 @workflow.defn
@@ -60,8 +98,14 @@ class LuigiDAGWorkflow:
         self._root_task_id: str = config.root.task_id()
         self._in_flight: dict[str, asyncio.Task[bool]] = {}
         self._edges: dict[str, set[str]] = {}
+        self._dynamic_edges: set[tuple[str, str]] = set()
+        self._dynamic_tasks: set[str] = set()
+        self._specs: dict[str, TaskSpec] = {}
         self._labels: dict[str, str] = {}
         self._outcomes: dict[str, TaskOutcome] = {}
+        self._error_tracebacks: dict[str, str] = {}
+        self._started_at: dict[str, str] = {}
+        self._finished_at: dict[str, str] = {}
         self._requires_cache: dict[str, list[TaskSpec]] = {}
         self._effective_versions: dict[str, str | None] = {}
         self._resource_manager_id: str | None = config.resource_manager_id
@@ -85,8 +129,24 @@ class LuigiDAGWorkflow:
         return summary
 
     def _set_outcome(
-        self, task_id: str, status: TaskStatus, error: str | None = None
+        self,
+        task_id: str,
+        status: TaskStatus,
+        error: str | None = None,
+        traceback: str | None = None,
     ) -> None:
+        now_iso = workflow.now().isoformat()
+        if status == TaskStatus.RUNNING and task_id not in self._started_at:
+            self._started_at[task_id] = now_iso
+        elif status in (
+            TaskStatus.SUCCEEDED,
+            TaskStatus.FAILED,
+            TaskStatus.UPSTREAM_FAILED,
+            TaskStatus.ALREADY_DONE,
+        ):
+            self._finished_at[task_id] = now_iso
+        if traceback:
+            self._error_tracebacks[task_id] = traceback
         self._outcomes[task_id] = TaskOutcome(
             task_id=task_id, status=status, error=error
         )
@@ -207,6 +267,7 @@ class LuigiDAGWorkflow:
         """Schedule ``spec`` once and return its shared ``asyncio.Task`` handle."""
         task_id = spec.task_id()
         if task_id not in self._in_flight:
+            self._specs[task_id] = spec
             self._labels[task_id] = spec.display_name()
             self._set_outcome(task_id, TaskStatus.PENDING)
             self._in_flight[task_id] = asyncio.create_task(self._execute_task(spec))
@@ -248,7 +309,12 @@ class LuigiDAGWorkflow:
                     task_id,
                     error_msg,
                 )
-                self._set_outcome(task_id, TaskStatus.FAILED, error_msg)
+                self._set_outcome(
+                    task_id,
+                    TaskStatus.FAILED,
+                    error_msg,
+                    _format_activity_traceback(err),
+                )
                 return False
             except ValueError as err:
                 workflow.logger.warning("%s", err)
@@ -270,7 +336,12 @@ class LuigiDAGWorkflow:
             workflow.logger.warning(
                 "complete() check failed for %s: %s", task_id, error_msg
             )
-            self._set_outcome(task_id, TaskStatus.FAILED, error_msg)
+            self._set_outcome(
+                task_id,
+                TaskStatus.FAILED,
+                error_msg,
+                _format_activity_traceback(err),
+            )
             return False
 
         if is_complete:
@@ -284,7 +355,12 @@ class LuigiDAGWorkflow:
         except ActivityError as err:
             error_msg = _format_activity_error(err)
             workflow.logger.warning("requires() failed for %s: %s", task_id, error_msg)
-            self._set_outcome(task_id, TaskStatus.FAILED, error_msg)
+            self._set_outcome(
+                task_id,
+                TaskStatus.FAILED,
+                error_msg,
+                _format_activity_traceback(err),
+            )
             return False
 
         for dep in deps:
@@ -317,6 +393,7 @@ class LuigiDAGWorkflow:
                 await workflow.execute_activity(
                     "acquire_resources",
                     args=[self._resource_manager_id, lease_id, cfg.resources],
+                    activity_id=f"acquire:{task_id}",
                     start_to_close_timeout=timedelta(
                         seconds=self._activity_timeout_seconds
                     ),
@@ -331,6 +408,7 @@ class LuigiDAGWorkflow:
             await workflow.execute_activity(
                 "run",
                 args=[spec, effective_version],
+                activity_id=f"run:{task_id}",
                 task_queue=run_queue,
                 start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
                 heartbeat_timeout=timedelta(seconds=task_heartbeat_timeout_seconds),
@@ -344,7 +422,12 @@ class LuigiDAGWorkflow:
             else:
                 error_msg = _format_activity_error(err)
                 workflow.logger.warning("Task %s failed: %s", task_id, error_msg)
-                self._set_outcome(task_id, TaskStatus.FAILED, error_msg)
+                self._set_outcome(
+                    task_id,
+                    TaskStatus.FAILED,
+                    error_msg,
+                    _format_activity_traceback(err),
+                )
             return False
         finally:
             if acquired and self._resource_manager_id:
@@ -361,8 +444,12 @@ class LuigiDAGWorkflow:
         """Schedule dynamic dependencies yielded mid-``run()`` by ``parent_id``."""
         for dep in deps:
             dep_id = dep.task_id()
+            if dep_id not in self._in_flight:
+                self._dynamic_tasks.add(dep_id)
+            self._specs.setdefault(dep_id, dep)
             self._labels.setdefault(dep_id, dep.display_name())
             self._edges.setdefault(parent_id, set()).add(dep_id)
+            self._dynamic_edges.add((parent_id, dep_id))
 
         if not deps:
             return True
@@ -389,4 +476,67 @@ class LuigiDAGWorkflow:
                 tid: TaskOutcome(o.task_id, o.status, o.error)
                 for tid, o in self._outcomes.items()
             },
+        )
+
+    @workflow.query
+    def get_dag_snapshot(self) -> DAGSnapshot:
+        """Return the complete live DAG graph, task metadata, and outcomes."""
+        wf_queue = workflow.info().task_queue
+        nodes: dict[str, TaskNodeSnapshot] = {}
+        for tid, outcome in self._outcomes.items():
+            spec = self._specs.get(tid)
+            if spec is not None:
+                effective_queue = (
+                    spec.config.task_queue
+                    if spec.config.task_queue != "default"
+                    else wf_queue
+                )
+                nodes[tid] = TaskNodeSnapshot(
+                    task_id=tid,
+                    label=self._labels.get(tid, spec.display_name()),
+                    class_name=spec.class_name,
+                    module=spec.module,
+                    params=dict(spec.params),
+                    status=outcome.status,
+                    error=outcome.error,
+                    error_traceback=self._error_tracebacks.get(tid),
+                    task_queue=effective_queue,
+                    resources=dict(spec.config.resources),
+                    version=spec.config.version,
+                    effective_version=self._effective_versions.get(tid),
+                    started_at=self._started_at.get(tid),
+                    finished_at=self._finished_at.get(tid),
+                    is_dynamic=tid in self._dynamic_tasks,
+                )
+            else:
+                nodes[tid] = TaskNodeSnapshot(
+                    task_id=tid,
+                    label=self._labels.get(tid, tid),
+                    class_name=tid,
+                    module="",
+                    status=outcome.status,
+                    error=outcome.error,
+                    error_traceback=self._error_tracebacks.get(tid),
+                    task_queue=wf_queue,
+                    started_at=self._started_at.get(tid),
+                    finished_at=self._finished_at.get(tid),
+                    is_dynamic=tid in self._dynamic_tasks,
+                )
+
+        edges: list[DAGEdge] = []
+        for parent_id in sorted(self._edges):
+            for dep_id in sorted(self._edges[parent_id]):
+                edges.append(
+                    DAGEdge(
+                        source=parent_id,
+                        target=dep_id,
+                        dynamic=(parent_id, dep_id) in self._dynamic_edges,
+                    )
+                )
+
+        return DAGSnapshot(
+            root_task_id=self._root_task_id,
+            nodes=nodes,
+            edges=edges,
+            resource_manager_id=self._resource_manager_id,
         )
