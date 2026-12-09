@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "temporal-luigi"
+name = "gooigi"
 version = "0.1.0"
-description = "A clean, minimal re-implementation of Spotify's Luigi data orchestration engine backed by Temporal."
+description = "A modern Python re-implementation of Spotify's Luigi data orchestration engine backed by Temporal."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,6 +14,7 @@ authors = [
     { name = "Andrew Danks", email = "a.danks@gmail.com" },
 ]
 keywords = [
+    "gooigi",
     "temporal",
     "luigi",
     "dag",
@@ -45,14 +46,14 @@ ui = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/andrewdanks/temporal-luigi"
-Documentation = "https://andrewdanks.github.io/temporal-luigi/"
-Repository = "https://github.com/andrewdanks/temporal-luigi"
-Issues = "https://github.com/andrewdanks/temporal-luigi/issues"
-Changelog = "https://github.com/andrewdanks/temporal-luigi/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/andrewdanks/gooigi"
+Documentation = "https://andrewdanks.github.io/gooigi/"
+Repository = "https://github.com/andrewdanks/gooigi"
+Issues = "https://github.com/andrewdanks/gooigi/issues"
+Changelog = "https://github.com/andrewdanks/gooigi/blob/main/CHANGELOG.md"
 
 [project.scripts]
-temporal-luigi = "temporal_luigi.cli:main"
+gooigi = "gooigi.cli:main"
 
 [dependency-groups]
 dev = [
@@ -69,7 +70,7 @@ docs = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/temporal_luigi"]
+packages = ["src/gooigi"]
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -89,9 +90,9 @@ testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 
 [tool.coverage.run]
-source = ["temporal_luigi"]
+source = ["gooigi"]
 branch = true
-omit = ["src/temporal_luigi/__main__.py"]
+omit = ["src/gooigi/__main__.py"]
 
 [tool.coverage.report]
 show_missing = true
@@ -123,7 +124,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["temporal_luigi"]
+known-first-party = ["gooigi"]
 force-sort-within-sections = true
 
 [tool.ruff.lint.per-file-ignores]
@@ -136,4 +137,4 @@ warn_unreachable = true
 warn_unused_configs = true
 show_error_codes = true
 mypy_path = "src"
-packages = ["temporal_luigi"]
+packages = ["gooigi"]

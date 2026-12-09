@@ -1,4 +1,4 @@
-"""End-to-end Temporal-Luigi demo showcasing:
+"""End-to-end Gooigi demo showcasing:
 
 1. Diamond DAG execution with automatic deduplication & idempotent re-run.
 2. Dynamic ``yield`` dependencies discovered at runtime via Workflow Updates.
@@ -31,10 +31,10 @@ import time
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
-from temporal_luigi import (
+from gooigi import (
     DEFAULT_RESOURCE_MANAGER_ID,
     LocalTarget,
-    LuigiTask,
+    Task,
     TaskConfig,
     create_worker,
     ensure_resource_manager,
@@ -49,7 +49,7 @@ from temporal_luigi import (
 
 
 @dataclass(frozen=True)
-class ExtractRawData(LuigiTask):
+class ExtractRawData(Task):
     date: datetime.date
     work_dir: str
 
@@ -61,12 +61,12 @@ class ExtractRawData(LuigiTask):
 
 
 @dataclass(frozen=True)
-class EnrichOrders(LuigiTask):
+class EnrichOrders(Task):
     date: datetime.date
     work_dir: str
     config = TaskConfig(resources={"db": 1})
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return ExtractRawData(date=self.date, work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
@@ -82,12 +82,12 @@ class EnrichOrders(LuigiTask):
 
 
 @dataclass(frozen=True)
-class EnrichUsers(LuigiTask):
+class EnrichUsers(Task):
     date: datetime.date
     work_dir: str
     config = TaskConfig(resources={"db": 1})
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return ExtractRawData(date=self.date, work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
@@ -103,11 +103,11 @@ class EnrichUsers(LuigiTask):
 
 
 @dataclass(frozen=True)
-class DailyReport(LuigiTask):
+class DailyReport(Task):
     date: datetime.date
     work_dir: str
 
-    def requires(self) -> dict[str, LuigiTask]:
+    def requires(self) -> dict[str, Task]:
         return {
             "orders": EnrichOrders(date=self.date, work_dir=self.work_dir),
             "users": EnrichUsers(date=self.date, work_dir=self.work_dir),
@@ -129,7 +129,7 @@ class DailyReport(LuigiTask):
 
 
 @dataclass(frozen=True)
-class ProcessPartition(LuigiTask):
+class ProcessPartition(Task):
     partition: str
     work_dir: str
     config = TaskConfig(resources={"db": 1})
@@ -143,14 +143,14 @@ class ProcessPartition(LuigiTask):
 
 
 @dataclass(frozen=True)
-class DynamicPartitionRollup(LuigiTask):
+class DynamicPartitionRollup(Task):
     date: datetime.date
     work_dir: str
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/rollup_{self.date.isoformat()}.txt")
 
-    def run(self) -> Generator[list[LuigiTask], list[LocalTarget], None]:
+    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
         # Discover partitions dynamically at runtime and yield them to Temporal!
         discovered = ["us-east", "eu-west", "ap-south"]
         self.set_status_message(f"Waiting for {len(discovered)} dynamic partitions")
@@ -170,7 +170,7 @@ class DynamicPartitionRollup(LuigiTask):
 
 
 @dataclass(frozen=True)
-class HealthyBranch(LuigiTask):
+class HealthyBranch(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
@@ -181,7 +181,7 @@ class HealthyBranch(LuigiTask):
 
 
 @dataclass(frozen=True)
-class BrokenBranch(LuigiTask):
+class BrokenBranch(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
@@ -192,10 +192,10 @@ class BrokenBranch(LuigiTask):
 
 
 @dataclass(frozen=True)
-class FinalDashboard(LuigiTask):
+class FinalDashboard(Task):
     work_dir: str
 
-    def requires(self) -> list[LuigiTask]:
+    def requires(self) -> list[Task]:
         return [
             HealthyBranch(work_dir=self.work_dir),
             BrokenBranch(work_dir=self.work_dir),
@@ -214,7 +214,7 @@ class FinalDashboard(LuigiTask):
 
 
 @dataclass(frozen=True)
-class ResumableBatchJob(LuigiTask):
+class ResumableBatchJob(Task):
     total_items: int
     work_dir: str
     config = TaskConfig(
@@ -252,7 +252,7 @@ _SCHEMA_VERSION = "1"
 
 
 @dataclass(frozen=True)
-class VersionedExtract(LuigiTask):
+class VersionedExtract(Task):
     work_dir: str
     config: TaskConfig = field(
         default_factory=lambda: TaskConfig(version=_SCHEMA_VERSION)
@@ -266,7 +266,7 @@ class VersionedExtract(LuigiTask):
 
 
 @dataclass(frozen=True)
-class StableReference(LuigiTask):
+class StableReference(Task):
     work_dir: str
     config = TaskConfig(version="1")
 
@@ -278,11 +278,11 @@ class StableReference(LuigiTask):
 
 
 @dataclass(frozen=True)
-class VersionedSummary(LuigiTask):
+class VersionedSummary(Task):
     work_dir: str
     config = TaskConfig(version="1")
 
-    def requires(self) -> dict[str, LuigiTask]:
+    def requires(self) -> dict[str, Task]:
         return {
             "extract": VersionedExtract(work_dir=self.work_dir),
             "reference": StableReference(work_dir=self.work_dir),
@@ -382,9 +382,7 @@ async def _run_demos(
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Run the Temporal-Luigi demo pipeline."
-    )
+    parser = argparse.ArgumentParser(description="Run the Gooigi demo pipeline.")
     parser.add_argument(
         "--target-host",
         default=None,
@@ -415,7 +413,7 @@ def _parse_args() -> argparse.Namespace:
 
 async def main() -> None:
     args = _parse_args()
-    with tempfile.TemporaryDirectory(prefix="temporal_luigi_demo_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="gooigi_demo_") as tmp:
         work_dir = args.work_dir or str(Path(tmp))
         if args.target_host:
             client = await Client.connect(args.target_host, namespace=args.namespace)

@@ -1,4 +1,4 @@
-"""JSON-serializable wire format for Luigi tasks.
+"""JSON-serializable wire format for Gooigi tasks.
 
 Temporal Workflows never import or instantiate arbitrary user task classes
 directly. Instead, tasks cross the Workflow/Activity boundary as ``TaskSpec``
@@ -13,19 +13,18 @@ import importlib
 import json
 from typing import Any
 
-from temporal_luigi.codec import (
+from gooigi.codec import (
     _METADATA_FIELDS,
-    _is_pydantic_instance,
     copy_task_config,
     encode_param,
     instantiate_task_class,
 )
-from temporal_luigi.task import LuigiTask, TaskConfig
+from gooigi.task import Task, TaskConfig
 
 
 @dataclass
 class TaskSpec:
-    """Serializable description of a :class:`LuigiTask` instance."""
+    """Serializable description of a :class:`Task` instance."""
 
     module: str
     class_name: str
@@ -33,14 +32,11 @@ class TaskSpec:
     config: TaskConfig = field(default_factory=TaskConfig)
 
     @classmethod
-    def from_task(cls, task: LuigiTask) -> TaskSpec:
-        """Serialize a :class:`LuigiTask` into a JSON-safe :class:`TaskSpec`."""
+    def from_task(cls, task: Task) -> TaskSpec:
+        """Serialize a :class:`Task` into a JSON-safe :class:`TaskSpec`."""
         task_cls = type(task)
         task_obj: Any = task
-        if _is_pydantic_instance(task_obj):
-            dumped = task_obj.model_dump(mode="json")
-            params = {k: v for k, v in dumped.items() if k not in _METADATA_FIELDS}
-        elif is_dataclass(task_obj):
+        if is_dataclass(task_obj):
             params = {
                 f.name: encode_param(getattr(task, f.name))
                 for f in fields(task_obj)
@@ -67,8 +63,8 @@ class TaskSpec:
             config=config_copy,
         )
 
-    def instantiate(self) -> LuigiTask:
-        """Dynamically import and reconstruct the :class:`LuigiTask` instance."""
+    def instantiate(self) -> Task:
+        """Dynamically import and reconstruct the :class:`Task` instance."""
         mod = importlib.import_module(self.module)
         task_cls = getattr(mod, self.class_name)
         return instantiate_task_class(task_cls, self.params, config=self.config)

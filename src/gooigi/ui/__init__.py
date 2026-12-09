@@ -1,8 +1,8 @@
-"""Optional Web UI for inspecting Temporal-Luigi DAGs, live progress, and resources.
+"""Optional Web UI for inspecting Gooigi DAGs, live progress, and resources.
 
 Install with::
 
-    pip install "temporal-luigi[ui]"
+    pip install "gooigi[ui]"
 """
 
 from __future__ import annotations
@@ -16,21 +16,21 @@ if TYPE_CHECKING:
     from temporalio.client import Client
 
 _MISSING_UI_MSG = (
-    "Temporal-Luigi UI requires the optional 'ui' dependencies. "
-    "Install them with: pip install 'temporal-luigi[ui]' (or `uv sync --extra ui`)."
+    "Gooigi UI requires the optional 'ui' dependencies. "
+    "Install them with: pip install 'gooigi[ui]' (or `uv sync --extra ui`)."
 )
 
 
 def _import_app_module() -> Any:
     try:
-        from temporal_luigi.ui import app as ui_app
+        from gooigi.ui import app as ui_app
     except ImportError as err:
         raise ImportError(_MISSING_UI_MSG) from err
     return ui_app
 
 
 def create_ui_app(client: Client, *, target_host: str | None = None) -> Starlette:
-    """Create the Temporal-Luigi Starlette ASGI application."""
+    """Create the Gooigi Starlette ASGI application."""
     ui_app = _import_app_module()
     app: Starlette = ui_app.create_ui_app(client, target_host=target_host)
     return app
@@ -44,7 +44,7 @@ def run_ui_server(
     port: int = 8082,
     open_browser: bool = False,
 ) -> None:
-    """Launch the standalone Temporal-Luigi Web UI server."""
+    """Launch the standalone Gooigi Web UI server."""
     ui_app = _import_app_module()
     ui_app.run_ui_server(
         target_host=target_host,
@@ -62,7 +62,7 @@ def running_ui_server(
     port: int = 8082,
     target_host: str | None = None,
 ) -> AbstractAsyncContextManager[str]:
-    """Run the Temporal-Luigi UI server in the active asyncio event loop."""
+    """Run the Gooigi UI server in the active asyncio event loop."""
     ui_app = _import_app_module()
     ctx: AbstractAsyncContextManager[str] = ui_app.running_ui_server(
         client, host=host, port=port, target_host=target_host

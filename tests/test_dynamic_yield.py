@@ -12,9 +12,9 @@ import pytest
 from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
-from temporal_luigi import (
+from gooigi import (
     LocalTarget,
-    LuigiTask,
+    Task,
     TaskSpec,
     TaskStatus,
     create_worker,
@@ -24,7 +24,7 @@ from temporal_luigi import (
 
 
 @dataclass(frozen=True)
-class DynamicLeaf(LuigiTask):
+class DynamicLeaf(Task):
     name: str
     work_dir: str
 
@@ -36,13 +36,13 @@ class DynamicLeaf(LuigiTask):
 
 
 @dataclass(frozen=True)
-class DynamicParent(LuigiTask):
+class DynamicParent(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/dynamic_parent.txt")
 
-    def run(self) -> Generator[LuigiTask | Sequence[LuigiTask], None, None]:
+    def run(self) -> Generator[Task | Sequence[Task], None, None]:
         # First yield a single task
         first = DynamicLeaf(name="alpha", work_dir=self.work_dir)
         yield first
@@ -60,32 +60,32 @@ class DynamicParent(LuigiTask):
 
 
 @dataclass(frozen=True)
-class SelfCycleTask(LuigiTask):
+class SelfCycleTask(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/self_cycle.txt")
 
-    def run(self) -> Generator[LuigiTask, None, None]:
+    def run(self) -> Generator[Task, None, None]:
         yield self
 
 
 @dataclass(frozen=True)
-class AncestorCycleChild(LuigiTask):
+class AncestorCycleChild(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/cycle_child.txt")
 
-    def run(self) -> Generator[LuigiTask, None, None]:
+    def run(self) -> Generator[Task, None, None]:
         yield AncestorCycleRoot(work_dir=self.work_dir)
 
 
 @dataclass(frozen=True)
-class AncestorCycleRoot(LuigiTask):
+class AncestorCycleRoot(Task):
     work_dir: str
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return AncestorCycleChild(work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
@@ -96,7 +96,7 @@ class AncestorCycleRoot(LuigiTask):
 
 
 @dataclass(frozen=True)
-class FailingDynamicDep(LuigiTask):
+class FailingDynamicDep(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
@@ -107,13 +107,13 @@ class FailingDynamicDep(LuigiTask):
 
 
 @dataclass(frozen=True)
-class DynamicParentWithFailingDep(LuigiTask):
+class DynamicParentWithFailingDep(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/parent_fail.txt")
 
-    def run(self) -> Generator[LuigiTask, None, None]:
+    def run(self) -> Generator[Task, None, None]:
         yield FailingDynamicDep(work_dir=self.work_dir)
         self.output().write_text("should never be written")
 
@@ -207,7 +207,7 @@ _FIB_CALLS: dict[str, int] = {}
 
 
 @dataclass(frozen=True)
-class FibTask(LuigiTask):
+class FibTask(Task):
     n: int
     work_dir: str
     run_key: str
@@ -215,7 +215,7 @@ class FibTask(LuigiTask):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/fib_{self.n}.json")
 
-    def run(self) -> Generator[list[LuigiTask], list[LocalTarget], None]:
+    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
         with _FIB_LOCK:
             key = f"{self.run_key}:{self.n}"
             _FIB_CALLS[key] = _FIB_CALLS.get(key, 0) + 1

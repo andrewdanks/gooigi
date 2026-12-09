@@ -1,4 +1,4 @@
-"""Temporal Activities that execute user-defined LuigiTask code.
+"""Temporal Activities that execute user-defined Task code.
 
 All user I/O and Python execution happens here rather than inside Workflows so
 Temporal replay determinism is never violated.
@@ -17,10 +17,10 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowUpdateFailedError
 from temporalio.exceptions import ApplicationError
 
-from temporal_luigi.spec import TaskSpec
-from temporal_luigi.task import (
+from gooigi.spec import TaskSpec
+from gooigi.task import (
     _UNSET,
-    LuigiTask,
+    Task,
     bind_progress_context,
     resolve_task_outputs,
 )
@@ -29,10 +29,10 @@ _GENERATOR_EXHAUSTED = object()
 
 
 def _normalize_tasks(value: Any) -> list[TaskSpec]:
-    """Normalize a single LuigiTask, list/tuple, or mapping of LuigiTasks into TaskSpecs."""
+    """Normalize a single Task, list/tuple, or mapping of Tasks into TaskSpecs."""
     if value is None:
         return []
-    if isinstance(value, LuigiTask):
+    if isinstance(value, Task):
         return [TaskSpec.from_task(value)]
     if isinstance(value, Mapping):
         items = list(value.values())
@@ -40,15 +40,15 @@ def _normalize_tasks(value: Any) -> list[TaskSpec]:
         items = list(value)
     else:
         raise TypeError(
-            "Expected LuigiTask, Sequence[LuigiTask], or Mapping[str, LuigiTask], "
+            "Expected Task, Sequence[Task], or Mapping[str, Task], "
             f"got {type(value).__name__}"
         )
 
     specs: list[TaskSpec] = []
     for item in items:
-        if not isinstance(item, LuigiTask):
+        if not isinstance(item, Task):
             raise TypeError(
-                f"Expected LuigiTask in dependency collection, got {type(item).__name__}"
+                f"Expected Task in dependency collection, got {type(item).__name__}"
             )
         specs.append(TaskSpec.from_task(item))
     return specs
@@ -83,8 +83,8 @@ async def _heartbeat_loop(
             activity.heartbeat()
 
 
-class LuigiActivities:
-    """Class-based Temporal Activity bundle for executing Luigi tasks."""
+class GooigiActivities:
+    """Class-based Temporal Activity bundle for executing Gooigi tasks."""
 
     def __init__(
         self,

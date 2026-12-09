@@ -1,4 +1,4 @@
-"""Starlette + Uvicorn web server for the Temporal-Luigi UI."""
+"""Starlette + Uvicorn web server for the Gooigi UI."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 import uvicorn
 
-from temporal_luigi.ui.service import (
-    TemporalLuigiInspector,
+from gooigi.ui.service import (
+    GooigiInspector,
     inspect_task_spec,
     is_not_found_error,
 )
@@ -29,21 +29,21 @@ from temporal_luigi.ui.service import (
 
 def _package_version() -> str:
     try:
-        return version("temporal-luigi")
+        return version("gooigi")
     except PackageNotFoundError:  # pragma: no cover
         return "0.0.0"
 
 
 def _load_index_html() -> str:
     return (
-        importlib_resources.files("temporal_luigi.ui")
+        importlib_resources.files("gooigi.ui")
         .joinpath("static", "index.html")
         .read_text(encoding="utf-8")
     )
 
 
-def _get_inspector(request: Request) -> TemporalLuigiInspector:
-    inspector: TemporalLuigiInspector = request.app.state.inspector
+def _get_inspector(request: Request) -> GooigiInspector:
+    inspector: GooigiInspector = request.app.state.inspector
     return inspector
 
 
@@ -319,7 +319,7 @@ def create_ui_app(
 ) -> Starlette:
     """Create a Starlette ASGI app backed by an existing Temporal :class:`Client`."""
     app = Starlette(routes=_routes())
-    app.state.inspector = TemporalLuigiInspector(client)
+    app.state.inspector = GooigiInspector(client)
     app.state.target_host = target_host or "local"
     app.state.index_html = _load_index_html()
     return app
@@ -335,7 +335,7 @@ def create_ui_app_from_config(
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         client = await Client.connect(target_host, namespace=namespace)
-        app.state.inspector = TemporalLuigiInspector(client)
+        app.state.inspector = GooigiInspector(client)
         app.state.target_host = target_host
         app.state.index_html = _load_index_html()
         yield
@@ -378,10 +378,10 @@ def run_ui_server(
     port: int = 8082,
     open_browser: bool = False,
 ) -> None:
-    """Start the standalone Temporal-Luigi Web UI server."""
+    """Start the standalone Gooigi Web UI server."""
     app = create_ui_app_from_config(target_host=target_host, namespace=namespace)
     url = f"http://{host}:{port}"
-    print(f"Temporal-Luigi UI running at {url}")
+    print(f"Gooigi UI running at {url}")
     print(f"Connected to Temporal at {target_host} (namespace: {namespace})")
     if open_browser:
         webbrowser.open(url)

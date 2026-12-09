@@ -1,4 +1,4 @@
-"""Tests for the `temporal-luigi` CLI runner."""
+"""Tests for the `gooigi` CLI runner."""
 
 from __future__ import annotations
 
@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from temporal_luigi import LocalTarget, LuigiTask, TaskConfig, __version__
-from temporal_luigi.cli import build_parser, main
+from gooigi import LocalTarget, Task, TaskConfig, __version__
+from gooigi.cli import build_parser, main
 
 
 @dataclass(frozen=True)
-class CliOkTask(LuigiTask):
+class CliOkTask(Task):
     out_file: str
     count: int = 1
     config = TaskConfig(resources={"db": 1})
@@ -27,7 +27,7 @@ class CliOkTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class CliFailTask(LuigiTask):
+class CliFailTask(Task):
     reason: str = "boom"
 
     def run(self) -> None:
@@ -40,7 +40,7 @@ class CliEnv(StrEnum):
 
 
 @dataclass(frozen=True)
-class CliTypedDateTask(LuigiTask):
+class CliTypedDateTask(Task):
     out_file: Path
     run_date: date
     ts: datetime
@@ -66,7 +66,7 @@ class CliTypedDateTask(LuigiTask):
         )
 
 
-class NotALuigiTask:
+class NotATask:
     pass
 
 
@@ -118,8 +118,8 @@ def test_cli_rejects_malformed_arguments(argv: list[str]) -> None:
 
 
 def test_cli_rejects_non_luigi_task_class() -> None:
-    spec = f"{NotALuigiTask.__module__}:{NotALuigiTask.__name__}"
-    with pytest.raises(SystemExit, match="is not a LuigiTask subclass"):
+    spec = f"{NotATask.__module__}:{NotATask.__name__}"
+    with pytest.raises(SystemExit, match="is not a Task subclass"):
         main([spec, "--local"])
 
 
@@ -143,7 +143,7 @@ def test_cli_local_success_with_resource(
     assert code == 0
     assert out_file.read_text() == "ok:7"
     captured = capsys.readouterr()
-    assert "===== Luigi Execution Summary =====" in captured.out
+    assert "===== Execution Summary =====" in captured.out
     assert "1 SUCCEEDED" in captured.out
 
 
@@ -184,7 +184,7 @@ def test_cli_local_coerces_date_datetime_timedelta_enum_and_path(
             "--param",
             "ts=2026-01-15T10:30:00Z",
             "--param",
-            "window=PT30M",
+            "window=1800",
             "--param",
             "env=prod",
         ]

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 from temporalio import workflow
 
-DEFAULT_RESOURCE_MANAGER_ID = "luigi-resource-manager"
+DEFAULT_RESOURCE_MANAGER_ID = "resource-manager"
 
 
 @dataclass

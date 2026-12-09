@@ -1,4 +1,4 @@
-# Contributing to Temporal-Luigi
+# Contributing to Gooigi
 
 Thanks for your interest in contributing! This guide covers local setup, code quality checks, and submitting changes.
 
@@ -23,7 +23,7 @@ uv run ruff format --check .
 uv run mypy src tests examples
 
 # Full test suite with coverage (uses Temporal's embedded local server — no Docker needed)
-uv run pytest --cov=temporal_luigi --cov-report=term-missing
+uv run pytest --cov=gooigi --cov-report=term-missing
 
 # Documentation build (strict mode catches broken links/docstrings)
 uv run mkdocs build --strict

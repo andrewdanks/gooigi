@@ -2,23 +2,24 @@
 
 ## Tasks & Targets
 
-::: temporal_luigi.task
+::: gooigi.task
     options:
       members:
         - Target
         - LocalTarget
-        - LuigiTask
+        - Task
+        - TaskConfig
 
 ## Wire Format (`TaskSpec`)
 
-::: temporal_luigi.spec
+::: gooigi.spec
     options:
       members:
         - TaskSpec
 
 ## Execution Models & Summary Formatting
 
-::: temporal_luigi.models
+::: gooigi.models
     options:
       members:
         - TaskStatus
@@ -31,15 +32,15 @@
 
 ## Workflows
 
-::: temporal_luigi.workflow
+::: gooigi.workflow
     options:
       members:
         - DAGRunInput
-        - LuigiDAGWorkflow
+        - DAGWorkflow
 
 ## Global Resource Manager
 
-::: temporal_luigi.resources
+::: gooigi.resources
     options:
       members:
         - ResourceState
@@ -47,14 +48,14 @@
 
 ## Activities
 
-::: temporal_luigi.activities
+::: gooigi.activities
     options:
       members:
-        - LuigiActivities
+        - GooigiActivities
 
 ## Worker & Client Helpers
 
-::: temporal_luigi.worker
+::: gooigi.worker
     options:
       members:
         - create_worker

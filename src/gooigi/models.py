@@ -1,4 +1,4 @@
-"""Execution status models and nostalgic Luigi ASCII summary formatter."""
+"""Execution status models and Luigi-style ASCII summary formatter."""
 
 from __future__ import annotations
 
@@ -116,8 +116,8 @@ class ExecutionSummary:
 
 
 def format_execution_summary(summary: ExecutionSummary) -> str:
-    """Format an `ExecutionSummary` in Luigi's classic ASCII summary box."""
-    header = "===== Luigi Execution Summary ====="
+    """Format an `ExecutionSummary` in a Luigi-style ASCII summary box."""
+    header = "===== Execution Summary ====="
     total = len(summary.outcomes)
 
     already_done = summary.tasks_by_status(TaskStatus.ALREADY_DONE)

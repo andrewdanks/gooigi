@@ -41,7 +41,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
       - run: uv sync --group dev --extra ui
-      - run: uv run pytest --cov=temporal_luigi --cov-report=term-missing --cov-report=xml
+      - run: uv run pytest --cov=gooigi --cov-report=term-missing --cov-report=xml
 
   build:
     name: Build & Smoke-Test Wheel
@@ -56,8 +56,8 @@ jobs:
         run: |
           uv venv .smoke
           uv pip install --python .smoke/bin/python dist/*.whl
-          .smoke/bin/temporal-luigi --version
-          .smoke/bin/python -c "import pathlib, temporal_luigi; assert (pathlib.Path(temporal_luigi.__file__).parent / 'py.typed').exists()"
+          .smoke/bin/gooigi --version
+          .smoke/bin/python -c "import pathlib, gooigi; assert (pathlib.Path(gooigi.__file__).parent / 'py.typed').exists()"
 
   docs:
     name: Docs Build

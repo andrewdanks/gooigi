@@ -9,9 +9,9 @@ import uuid
 
 from temporalio.testing import WorkflowEnvironment
 
-from temporal_luigi import (
+from gooigi import (
     LocalTarget,
-    LuigiTask,
+    Task,
     TaskConfig,
     TaskSpec,
     TaskStatus,
@@ -30,7 +30,7 @@ def _bump_run(key: str) -> None:
 
 
 @dataclass(frozen=True)
-class VersionedExtract(LuigiTask):
+class VersionedExtract(Task):
     work_dir: str
     run_key: str
     config: TaskConfig = field(default_factory=lambda: TaskConfig(version="1"))
@@ -44,12 +44,12 @@ class VersionedExtract(LuigiTask):
 
 
 @dataclass(frozen=True)
-class VersionedTransform(LuigiTask):
+class VersionedTransform(Task):
     work_dir: str
     run_key: str
     config = TaskConfig(version="1")
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return VersionedExtract(
             work_dir=self.work_dir,
             run_key=self.run_key,
@@ -66,7 +66,7 @@ class VersionedTransform(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UntouchedReference(LuigiTask):
+class UntouchedReference(Task):
     work_dir: str
     run_key: str
     config = TaskConfig(version="1")
@@ -80,12 +80,12 @@ class UntouchedReference(LuigiTask):
 
 
 @dataclass(frozen=True)
-class VersionedReport(LuigiTask):
+class VersionedReport(Task):
     work_dir: str
     run_key: str
     config = TaskConfig(version="1")
 
-    def requires(self) -> dict[str, LuigiTask]:
+    def requires(self) -> dict[str, Task]:
         return {
             "transform": VersionedTransform(
                 work_dir=self.work_dir, run_key=self.run_key

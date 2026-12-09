@@ -1,4 +1,4 @@
-"""CLI runner for executing a `LuigiTask` on Temporal."""
+"""CLI runner for executing a `Task` on Temporal."""
 
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ from typing import Any
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
-from temporal_luigi.codec import instantiate_task_class
-from temporal_luigi.models import ExecutionSummary
-from temporal_luigi.resources import DEFAULT_RESOURCE_MANAGER_ID
-from temporal_luigi.task import LuigiTask
-from temporal_luigi.worker import (
+from gooigi.codec import instantiate_task_class
+from gooigi.models import ExecutionSummary
+from gooigi.resources import DEFAULT_RESOURCE_MANAGER_ID
+from gooigi.task import Task
+from gooigi.worker import (
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
@@ -29,7 +29,7 @@ from temporal_luigi.worker import (
 
 def _package_version() -> str:
     try:
-        return version("temporal-luigi")
+        return version("gooigi")
     except PackageNotFoundError:  # pragma: no cover
         return "0.0.0"
 
@@ -90,8 +90,8 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
     params = dict(args.param)
     mod = importlib.import_module(module_name)
     task_cls = getattr(mod, class_name)
-    if not isinstance(task_cls, type) or not issubclass(task_cls, LuigiTask):
-        raise SystemExit(f"{module_name}.{class_name} is not a LuigiTask subclass.")
+    if not isinstance(task_cls, type) or not issubclass(task_cls, Task):
+        raise SystemExit(f"{module_name}.{class_name} is not a Task subclass.")
     try:
         task = instantiate_task_class(task_cls, params)
     except (TypeError, ValueError) as err:
@@ -115,7 +115,7 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
                     task_queue=args.task_queue,
                 )
             if args.ui:
-                from temporal_luigi.ui import running_ui_server
+                from gooigi.ui import running_ui_server
 
                 async with running_ui_server(
                     env.client,
@@ -123,7 +123,7 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
                     port=args.ui_port,
                     target_host="local-ephemeral",
                 ) as ui_url:
-                    print(f"Temporal-Luigi UI running at {ui_url}", flush=True)
+                    print(f"Gooigi UI running at {ui_url}", flush=True)
                     summary: ExecutionSummary | None = None
                     try:
                         summary = await run_task(
@@ -172,10 +172,10 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
 
 
 def build_ui_parser() -> argparse.ArgumentParser:
-    """Build the ``argparse.ArgumentParser`` for ``temporal-luigi ui``."""
+    """Build the ``argparse.ArgumentParser`` for ``gooigi ui``."""
     parser = argparse.ArgumentParser(
-        prog="temporal-luigi ui",
-        description="Launch the stateless Temporal-Luigi Web UI server.",
+        prog="gooigi ui",
+        description="Launch the stateless Gooigi Web UI server.",
     )
     parser.add_argument(
         "--target-host",
@@ -208,12 +208,12 @@ def build_ui_parser() -> argparse.ArgumentParser:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the `argparse.ArgumentParser` for the `temporal-luigi` CLI."""
+    """Build the `argparse.ArgumentParser` for the `gooigi` CLI."""
     parser = argparse.ArgumentParser(
-        prog="temporal-luigi",
+        prog="gooigi",
         description=(
-            "Run a Temporal-Luigi task and print the Luigi ASCII summary. "
-            "Use `temporal-luigi ui` to launch the Web UI server."
+            "Run a Gooigi task and print the execution summary. "
+            "Use `gooigi ui` to launch the Web UI server."
         ),
     )
     parser.add_argument(
@@ -294,13 +294,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Entry point for the `temporal-luigi` CLI."""
+    """Entry point for the `gooigi` CLI."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
     if raw_argv and raw_argv[0] == "ui":
         ui_args = build_ui_parser().parse_args(raw_argv[1:])
         try:
-            from temporal_luigi.ui import run_ui_server
+            from gooigi.ui import run_ui_server
         except ImportError as err:
             print(str(err), file=sys.stderr)
             return 1
@@ -323,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     if args.ui and not args.local:
-        parser.error("--ui requires --local (or run `temporal-luigi ui` standalone).")
+        parser.error("--ui requires --local (or run `gooigi ui` standalone).")
     try:
         summary = asyncio.run(_run_cli(args))
     except ImportError as err:

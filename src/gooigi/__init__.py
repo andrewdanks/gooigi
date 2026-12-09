@@ -1,11 +1,11 @@
-"""Temporal-Luigi: A durable execution re-implementation of Luigi backed by Temporal."""
+"""Gooigi: A modern Python re-implementation of Luigi backed by Temporal."""
 
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 
-from temporal_luigi.activities import LuigiActivities
-from temporal_luigi.models import (
+from gooigi.activities import GooigiActivities
+from gooigi.models import (
     DAGEdge,
     DAGSnapshot,
     ExecutionSummary,
@@ -14,23 +14,23 @@ from temporal_luigi.models import (
     TaskStatus,
     format_execution_summary,
 )
-from temporal_luigi.resources import (
+from gooigi.resources import (
     DEFAULT_RESOURCE_MANAGER_ID,
     ResourceManagerWorkflow,
     ResourceState,
 )
-from temporal_luigi.spec import TaskSpec
-from temporal_luigi.task import LocalTarget, LuigiTask, Target, TaskConfig
-from temporal_luigi.worker import (
+from gooigi.spec import TaskSpec
+from gooigi.task import LocalTarget, Target, Task, TaskConfig
+from gooigi.worker import (
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
     run_task,
 )
-from temporal_luigi.workflow import DAGRunInput, LuigiDAGWorkflow
+from gooigi.workflow import DAGRunInput, DAGWorkflow
 
 try:
-    __version__ = version("temporal-luigi")
+    __version__ = version("gooigi")
 except PackageNotFoundError:  # pragma: no cover
     __version__ = "0.0.0"
 
@@ -39,14 +39,14 @@ __all__ = [
     "DAGEdge",
     "DAGRunInput",
     "DAGSnapshot",
+    "DAGWorkflow",
     "ExecutionSummary",
+    "GooigiActivities",
     "LocalTarget",
-    "LuigiActivities",
-    "LuigiDAGWorkflow",
-    "LuigiTask",
     "ResourceManagerWorkflow",
     "ResourceState",
     "Target",
+    "Task",
     "TaskConfig",
     "TaskNodeSnapshot",
     "TaskOutcome",

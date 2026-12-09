@@ -13,11 +13,11 @@ import pytest
 from temporalio.client import WorkflowFailureError, WorkflowUpdateFailedError
 from temporalio.testing import WorkflowEnvironment
 
-from temporal_luigi import (
+from gooigi import (
     LocalTarget,
-    LuigiTask,
     ResourceManagerWorkflow,
     ResourceState,
+    Task,
     TaskConfig,
     TaskSpec,
     TaskStatus,
@@ -45,7 +45,7 @@ def _exit_db(run_key: str, units: int) -> None:
 
 
 @dataclass(frozen=True)
-class DbTask(LuigiTask):
+class DbTask(Task):
     slot_id: int
     work_dir: str
     run_key: str
@@ -69,13 +69,13 @@ class DbTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class ParallelDbRoot(LuigiTask):
+class ParallelDbRoot(Task):
     work_dir: str
     run_key: str
     count: int = 3
     fail_slot: int = -1
 
-    def requires(self) -> list[LuigiTask]:
+    def requires(self) -> list[Task]:
         return [
             DbTask(
                 slot_id=i,

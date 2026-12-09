@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Temporal-Luigi UI</title>
+<title>Gooigi UI</title>
 <style>
   :root {
     --bg: #0b0e14;
@@ -1176,7 +1176,7 @@
 <header class="topbar">
   <div class="brand">
     <div class="brand-icon">TL</div>
-    <span>Temporal-Luigi</span>
+    <span>Gooigi</span>
     <span class="version-tag" id="versionTag">v0.1.0</span>
   </div>
 
@@ -1190,7 +1190,7 @@
   </nav>
 
   <div class="topbar-right">
-    <button class="btn btn-primary" onclick="openTriggerModal()" title="Trigger a Luigi task ad-hoc">+ Trigger Task</button>
+    <button class="btn btn-primary" onclick="openTriggerModal()" title="Trigger a Gooigi task ad-hoc">+ Trigger Task</button>
     <div class="conn-pill" id="connPill" title="Temporal connection">
       <span class="conn-dot" id="connDot"></span>
       <span id="connText">connecting…</span>
@@ -1233,8 +1233,8 @@
     <main class="workspace" id="workspace">
       <div class="empty-state" id="noRunSelected">
         <h3>No DAG run selected</h3>
-        <p>Run a Temporal-Luigi task to watch its task tree, progress heartbeats, and resources live.</p>
-        <code>temporal-luigi examples.demo_pipeline:DailyReport --target-host localhost:7233</code>
+        <p>Run a Gooigi task to watch its task tree, progress heartbeats, and resources live.</p>
+        <code>gooigi examples.demo_pipeline:DailyReport --target-host localhost:7233</code>
       </div>
 
       <div id="runDetailContainer" style="display:none; flex-direction:column; height:100%;">
@@ -1324,7 +1324,7 @@
           <!-- ASCII SUBTAB -->
           <div class="ascii-pane" id="sub-ascii" style="display:none;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-              <span style="color:var(--text-muted); font-size:12px;">Classic Luigi execution summary box</span>
+              <span style="color:var(--text-muted); font-size:12px;">ASCII execution summary box</span>
               <button class="btn btn-sm" onclick="copyText(state.runDetail?.summary_ascii || '', 'ASCII summary copied')">Copy Summary</button>
             </div>
             <div class="ascii-box" id="asciiBox"></div>
@@ -1378,7 +1378,7 @@
 <div class="modal-backdrop" id="triggerModal" onclick="if(event.target===this) closeTriggerModal()">
   <div class="modal modal-trigger">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
-      <h3>Trigger Luigi Task</h3>
+      <h3>Trigger Task</h3>
       <button class="btn btn-sm" onclick="closeTriggerModal()">✕</button>
     </div>
 
@@ -2003,7 +2003,7 @@ function readTriggerFormValues() {
       const n = parseInt(raw, 10);
       if (Number.isNaN(n)) throw new Error(`Field '${f.name}' must be an integer.`);
       out[f.name] = n;
-    } else if (f.input_type === 'float') {
+    } else if (f.input_type === 'float' || f.input_type === 'timedelta') {
       const raw = el.value.trim();
       if (raw === '') {
         if (f.nullable) out[f.name] = null;
@@ -2012,17 +2012,6 @@ function readTriggerFormValues() {
       const n = parseFloat(raw);
       if (Number.isNaN(n)) throw new Error(`Field '${f.name}' must be a number.`);
       out[f.name] = n;
-    } else if (f.input_type === 'timedelta') {
-      const raw = el.value.trim();
-      if (raw === '') {
-        if (f.nullable) out[f.name] = null;
-        return;
-      }
-      if (/^[+-]?\d+(?:\.\d+)?$/.test(raw)) {
-        out[f.name] = parseFloat(raw);
-      } else {
-        out[f.name] = raw;
-      }
     } else if (f.input_type === 'json') {
       const raw = el.value.trim();
       if (raw === '') {
@@ -2114,15 +2103,12 @@ function renderTriggerForm() {
     } else if (f.input_type === 'date') {
       const disp = val === null || val === undefined ? '' : String(val);
       inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" type="date" style="font-family:var(--mono);" value="${esc(disp)}" />`;
-    } else if (f.input_type === 'time') {
-      const disp = val === null || val === undefined ? '' : String(val);
-      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" type="time" step="1" style="font-family:var(--mono);" value="${esc(disp)}" />`;
     } else if (f.input_type === 'datetime') {
       const disp = val === null || val === undefined ? '' : String(val);
       inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="${f.has_default ? esc(String(f.default)) : 'YYYY-MM-DDTHH:MM:SSZ'}" />`;
     } else if (f.input_type === 'timedelta') {
       const disp = val === null || val === undefined ? '' : String(val);
-      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="${f.has_default ? esc(String(f.default)) : 'seconds or PT1H30M'}" />`;
+      inputHtml = `<input class="form-input" id="trig-f-${esc(f.name)}" type="number" step="any" style="font-family:var(--mono);" value="${esc(disp)}" placeholder="${f.has_default ? esc(String(f.default)) : 'seconds'}" />`;
     } else if (f.input_type === 'int' || f.input_type === 'float') {
       const step = f.input_type === 'int' ? '1' : 'any';
       const disp = val === null || val === undefined ? '' : String(val);
@@ -2946,7 +2932,7 @@ function renderResources() {
       <div class="empty-state">
         <h3>No active Resource Managers</h3>
         <p>Start a task with logical resources (or call <code>ensure_resource_manager()</code>) to monitor cluster-wide semaphores here.</p>
-        <code>temporal-luigi examples.demo_pipeline:DailyReport --resource db=2</code>
+        <code>gooigi examples.demo_pipeline:DailyReport --resource db=2</code>
       </div>
     `;
     return;

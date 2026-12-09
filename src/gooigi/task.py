@@ -1,4 +1,4 @@
-"""User-facing Luigi task and target abstractions.
+"""User-facing Gooigi task and target abstractions.
 
 This module intentionally has ZERO imports from ``temporalio``. Pipeline authors
 write ordinary Python dataclasses without worrying about Temporal determinism,
@@ -24,10 +24,10 @@ ProgressReaderCallback = Callable[[], dict[str, Any] | None]
 _UNSET = object()
 
 _PROGRESS_UPDATE: ContextVar[ProgressUpdateCallback | None] = ContextVar(
-    "_temporal_luigi_progress_update", default=None
+    "_gooigi_progress_update", default=None
 )
 _PROGRESS_READER: ContextVar[ProgressReaderCallback | None] = ContextVar(
-    "_temporal_luigi_progress_reader", default=None
+    "_gooigi_progress_reader", default=None
 )
 
 
@@ -47,7 +47,7 @@ def bind_progress_context(
 
 
 class Target(ABC):
-    """Represents a materialized output produced by a :class:`LuigiTask`."""
+    """Represents a materialized output produced by a :class:`Task`."""
 
     @abstractmethod
     def exists(self) -> bool:
@@ -80,7 +80,7 @@ class LocalTarget(Target):
     def meta_path(self) -> Path:
         """Return the hidden sibling path used to store cascading version metadata."""
         dest = Path(self.path)
-        return dest.with_name(f".{dest.name}.luigi-meta.json")
+        return dest.with_name(f".{dest.name}.gooigi-meta.json")
 
     def version_matches(self, expected_version: str) -> bool:
         if not self.exists():
@@ -142,14 +142,14 @@ class LocalTarget(Target):
 
 
 TaskOutput = Target | Sequence[Target] | Mapping[str, Target] | None
-TaskDependency = "LuigiTask | Sequence[LuigiTask] | Mapping[str, LuigiTask]"
+TaskDependency = "Task | Sequence[Task] | Mapping[str, Task]"
 
 
 def resolve_task_outputs(value: Any) -> Any:
-    """Mirror a ``LuigiTask`` (or list/dict of tasks) with their ``output()`` values."""
+    """Mirror a ``Task`` (or list/dict of tasks) with their ``output()`` values."""
     if value is None:
         return None
-    if isinstance(value, LuigiTask):
+    if isinstance(value, Task):
         return value.output()
     if isinstance(value, list):
         return [t.output() for t in value]
@@ -158,7 +158,7 @@ def resolve_task_outputs(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {k: t.output() for k, t in value.items()}
     raise TypeError(
-        "Expected LuigiTask, Sequence[LuigiTask], or Mapping[str, LuigiTask], "
+        "Expected Task, Sequence[Task], or Mapping[str, Task], "
         f"got {type(value).__name__}"
     )
 
@@ -196,7 +196,7 @@ def _targets_complete(target: Any, expected_version: str | None = None) -> bool:
 
 @dataclass(frozen=True)
 class TaskConfig:
-    """Scheduling, retry, timeout, and versioning policy for a :class:`LuigiTask`."""
+    """Scheduling, retry, timeout, and versioning policy for a :class:`Task`."""
 
     task_queue: str = "default"
     resources: dict[str, int] = field(default_factory=dict)
@@ -208,21 +208,20 @@ class TaskConfig:
     retry_backoff_coefficient: float = 2.0
 
 
-class LuigiTask:
-    """Base class for user-defined Luigi tasks.
+class Task:
+    """Base class for user-defined Gooigi tasks.
 
     Subclasses should be decorated with ``@dataclass(frozen=True)`` and declare
     typed task parameters as dataclass fields (primitives, ``date``, ``datetime``,
-    ``time``, ``timedelta``, ``Path``, ``Enum``, ``UUID``, ``Decimal``, ``Literal``,
-    typed collections, nested dataclasses, or duck-typed Pydantic v2 models).
-    Override ``config`` with a :class:`TaskConfig` instance to customize
-    ``task_queue``, ``resources``, ``version``, retries, or timeouts without
-    polluting task parameter names.
+    ``timedelta``, ``Path``, ``Enum``, ``list``, ``tuple``, ``dict``, ``T | None``,
+    or nested dataclasses). Override ``config`` with a :class:`TaskConfig`
+    instance to customize ``task_queue``, ``resources``, ``version``, retries,
+    or timeouts without polluting task parameter names.
     """
 
     config: TaskConfig = TaskConfig()
 
-    def requires(self) -> LuigiTask | Sequence[LuigiTask] | Mapping[str, LuigiTask]:
+    def requires(self) -> Task | Sequence[Task] | Mapping[str, Task]:
         """Return upstream task(s) that must complete before this task runs."""
         return []
 
@@ -283,10 +282,7 @@ class LuigiTask:
 
     def run(
         self,
-    ) -> (
-        Generator[LuigiTask | Sequence[LuigiTask] | Mapping[str, LuigiTask], Any, None]
-        | None
-    ):
+    ) -> Generator[Task | Sequence[Task] | Mapping[str, Task], Any, None] | None:
         """Execute the task, optionally yielding dynamic upstream dependencies.
 
         Yielded dependencies send back their ``output()`` targets matching the

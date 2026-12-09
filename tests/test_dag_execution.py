@@ -11,10 +11,10 @@ import uuid
 
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
-from temporal_luigi import (
+from gooigi import (
+    GooigiActivities,
     LocalTarget,
-    LuigiActivities,
-    LuigiTask,
+    Task,
     TaskConfig,
     TaskSpec,
     TaskStatus,
@@ -32,7 +32,7 @@ def _record_run(name: str) -> None:
 
 
 @dataclass(frozen=True)
-class TaskA(LuigiTask):
+class TaskA(Task):
     work_dir: str
     run_key: str
 
@@ -45,11 +45,11 @@ class TaskA(LuigiTask):
 
 
 @dataclass(frozen=True)
-class TaskB(LuigiTask):
+class TaskB(Task):
     work_dir: str
     run_key: str
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return TaskA(work_dir=self.work_dir, run_key=self.run_key)
 
     def output(self) -> LocalTarget:
@@ -62,11 +62,11 @@ class TaskB(LuigiTask):
 
 
 @dataclass(frozen=True)
-class TaskC(LuigiTask):
+class TaskC(Task):
     work_dir: str
     run_key: str
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return TaskA(work_dir=self.work_dir, run_key=self.run_key)
 
     def output(self) -> LocalTarget:
@@ -79,11 +79,11 @@ class TaskC(LuigiTask):
 
 
 @dataclass(frozen=True)
-class DiamondRoot(LuigiTask):
+class DiamondRoot(Task):
     work_dir: str
     run_key: str
 
-    def requires(self) -> list[LuigiTask]:
+    def requires(self) -> list[Task]:
         return [
             TaskB(work_dir=self.work_dir, run_key=self.run_key),
             TaskC(work_dir=self.work_dir, run_key=self.run_key),
@@ -100,7 +100,7 @@ class DiamondRoot(LuigiTask):
 
 
 @dataclass(frozen=True)
-class GpuWorkerTask(LuigiTask):
+class GpuWorkerTask(Task):
     work_dir: str
     config = TaskConfig(task_queue="gpu-pool")
 
@@ -112,10 +112,10 @@ class GpuWorkerTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class CpuConsumerTask(LuigiTask):
+class CpuConsumerTask(Task):
     work_dir: str
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return GpuWorkerTask(work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
@@ -185,7 +185,7 @@ async def test_run_activity_idempotency_guard_skips_when_already_complete(
     # Simulate output already materialized by a prior crashed attempt or concurrent DAG
     task.output().write_text("already-materialized")
 
-    activities = LuigiActivities(temporal_env.client)
+    activities = GooigiActivities(temporal_env.client)
     act_env = ActivityEnvironment()
     await act_env.run(activities.run, TaskSpec.from_task(task))
 
@@ -194,7 +194,7 @@ async def test_run_activity_idempotency_guard_skips_when_already_complete(
 
 
 @dataclass(frozen=True)
-class MultiOutputProducer(LuigiTask):
+class MultiOutputProducer(Task):
     work_dir: str
 
     def output(self) -> dict[str, LocalTarget]:
@@ -210,10 +210,10 @@ class MultiOutputProducer(LuigiTask):
 
 
 @dataclass(frozen=True)
-class DictRequiresConsumer(LuigiTask):
+class DictRequiresConsumer(Task):
     work_dir: str
 
-    def requires(self) -> dict[str, LuigiTask]:
+    def requires(self) -> dict[str, Task]:
         return {"upstream": MultiOutputProducer(work_dir=self.work_dir)}
 
     def output(self) -> LocalTarget:
@@ -229,7 +229,7 @@ class DictRequiresConsumer(LuigiTask):
 
 
 @dataclass(frozen=True)
-class FlakyRetryingTask(LuigiTask):
+class FlakyRetryingTask(Task):
     work_dir: str
     run_key: str
     config = TaskConfig(
@@ -290,7 +290,7 @@ class DateWindow:
 
 
 @dataclass(frozen=True)
-class TypedExtractTask(LuigiTask):
+class TypedExtractTask(Task):
     work_dir: Path
     window: DateWindow
     as_of: datetime
@@ -314,13 +314,13 @@ class TypedExtractTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class TypedRollupTask(LuigiTask):
+class TypedRollupTask(Task):
     work_dir: Path
     run_date: date
     as_of: datetime
     env: DagEnv = DagEnv.PROD
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return TypedExtractTask(
             work_dir=self.work_dir,
             window=DateWindow(start=self.run_date, span=timedelta(days=3)),

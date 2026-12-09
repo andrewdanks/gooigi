@@ -5,43 +5,45 @@
 Requires Python **3.12+**.
 
 ```bash
-uv add temporal-luigi
+uv add gooigi
 # or
-pip install temporal-luigi
+pip install gooigi
 ```
 
 ## Your First Pipeline
 
-Define tasks as frozen dataclasses inheriting from `LuigiTask`. Standard typed fields (`date`, `datetime`, `timedelta`, `Path`, `Enum`, `UUID`, `Decimal`, nested dataclasses, etc.) are automatically encoded and decoded across Temporal, the CLI, and the Web UI — and user task modules never import `temporalio`:
+Define tasks as frozen dataclasses inheriting from `gooigi.Task` (or `from gooigi import Task`). Standard typed fields (`date`, `datetime`, `timedelta`, `Path`, `Enum`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded and decoded across Temporal, the CLI, and the Web UI — and user task modules never import `temporalio`:
 
 ```python
 from dataclasses import dataclass
 import datetime
-from temporal_luigi import LocalTarget, LuigiTask
+import gooigi
 
 
 @dataclass(frozen=True)
-class Extract(LuigiTask):
+class Extract(gooigi.Task):
     date: datetime.date
     work_dir: str
 
-    def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/raw_{self.date.isoformat()}.txt")
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(f"{self.work_dir}/raw_{self.date.isoformat()}.txt")
 
     def run(self) -> None:
         self.output().write_text(f"events:{self.date.isoformat()}\n")
 
 
 @dataclass(frozen=True)
-class Summarize(LuigiTask):
+class Summarize(gooigi.Task):
     date: datetime.date
     work_dir: str
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> gooigi.Task:
         return Extract(date=self.date, work_dir=self.work_dir)
 
-    def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/summary_{self.date.isoformat()}.txt")
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(
+            f"{self.work_dir}/summary_{self.date.isoformat()}.txt"
+        )
 
     def run(self) -> None:
         raw = self.input().read_text()
@@ -54,7 +56,7 @@ Run the pipeline against an ephemeral local Temporal server (zero external infra
 import asyncio
 import datetime
 from temporalio.testing import WorkflowEnvironment
-from temporal_luigi import create_worker, run_task
+from gooigi import create_worker, run_task
 
 
 async def main() -> None:
@@ -64,7 +66,7 @@ async def main() -> None:
     ):
         summary = await run_task(
             env.client,
-            Summarize(date=datetime.date(2026, 1, 15), work_dir="/tmp/luigi_demo"),
+            Summarize(date=datetime.date(2026, 1, 15), work_dir="/tmp/gooigi_demo"),
         )
         print(summary.format_ascii())
 
@@ -74,16 +76,16 @@ asyncio.run(main())
 
 ## Dynamic `yield` Dependencies
 
-If dependencies are only known at runtime, make `run()` a generator and `yield` a `LuigiTask` or `list[LuigiTask]`:
+If dependencies are only known at runtime, make `run()` a generator and `yield` a `Task` or `list[Task]`:
 
 ```python
 from collections.abc import Generator
 from dataclasses import dataclass
-from temporal_luigi import LocalTarget, LuigiTask
+from gooigi import LocalTarget, Task
 
 
 @dataclass(frozen=True)
-class ProcessPartition(LuigiTask):
+class ProcessPartition(Task):
     partition: str
     work_dir: str
 
@@ -95,13 +97,13 @@ class ProcessPartition(LuigiTask):
 
 
 @dataclass(frozen=True)
-class DynamicRollup(LuigiTask):
+class DynamicRollup(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/rollup.txt")
 
-    def run(self) -> Generator[list[LuigiTask], list[LocalTarget], None]:
+    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
         outputs = yield [
             ProcessPartition(partition=p, work_dir=self.work_dir)
             for p in ("us-east", "eu-west", "ap-south")
@@ -116,9 +118,9 @@ Limit concurrency against shared external systems (databases, GPUs, rate-limited
 
 ```python
 from dataclasses import dataclass
-from temporal_luigi import (
+from gooigi import (
     DEFAULT_RESOURCE_MANAGER_ID,
-    LuigiTask,
+    Task,
     TaskConfig,
     ensure_resource_manager,
     run_task,
@@ -126,7 +128,7 @@ from temporal_luigi import (
 
 
 @dataclass(frozen=True)
-class DbQueryTask(LuigiTask):
+class DbQueryTask(Task):
     query_id: int
     config = TaskConfig(resources={"db": 1})
 
@@ -141,11 +143,11 @@ Long-running tasks can persist incremental progress into Temporal Activity Heart
 
 ```python
 from dataclasses import dataclass
-from temporal_luigi import LocalTarget, LuigiTask, TaskConfig
+from gooigi import LocalTarget, Task, TaskConfig
 
 
 @dataclass(frozen=True)
-class ResumableBatchJob(LuigiTask):
+class ResumableBatchJob(Task):
     total_items: int
     work_dir: str
     config = TaskConfig(
@@ -184,11 +186,11 @@ Opt into Merkle-hashed cascading invalidation by setting `TaskConfig(version=...
 
 ```python
 from dataclasses import dataclass
-from temporal_luigi import LocalTarget, LuigiTask, TaskConfig
+from gooigi import LocalTarget, Task, TaskConfig
 
 
 @dataclass(frozen=True)
-class ExtractUsers(LuigiTask):
+class ExtractUsers(Task):
     work_dir: str
     config = TaskConfig(version="2")  # Bumping from "1" invalidates downstream!
 
@@ -200,11 +202,11 @@ class ExtractUsers(LuigiTask):
 
 
 @dataclass(frozen=True)
-class BuildReport(LuigiTask):
+class BuildReport(Task):
     work_dir: str
     config = TaskConfig(version="1")
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return ExtractUsers(work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:

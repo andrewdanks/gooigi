@@ -1,4 +1,4 @@
-"""Core Luigi DAG interpreter implemented as a Temporal Workflow."""
+"""Core Gooigi DAG interpreter implemented as a Temporal Workflow."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
-from temporal_luigi.models import (
+from gooigi.models import (
     DAGEdge,
     DAGSnapshot,
     ExecutionSummary,
@@ -20,12 +20,12 @@ from temporal_luigi.models import (
     TaskOutcome,
     TaskStatus,
 )
-from temporal_luigi.spec import TaskSpec
+from gooigi.spec import TaskSpec
 
 
 @dataclass
 class DAGRunInput:
-    """Input configuration for :class:`LuigiDAGWorkflow`."""
+    """Input configuration for :class:`DAGWorkflow`."""
 
     root: TaskSpec
     resource_manager_id: str | None = None
@@ -76,7 +76,7 @@ def _format_activity_traceback(err: ActivityError) -> str | None:
 
 
 @workflow.defn
-class LuigiDAGWorkflow:
+class DAGWorkflow:
     """Durable DAG interpreter mirroring Luigi's backward traversal semantics.
 
     Key properties:
@@ -122,7 +122,7 @@ class LuigiDAGWorkflow:
             raise ApplicationError(
                 summary.format_ascii(),
                 summary,
-                type="LuigiDAGFailed",
+                type="DAGFailed",
                 non_retryable=True,
             )
 
@@ -163,7 +163,7 @@ class LuigiDAGWorkflow:
         )
 
         lines = [
-            f"### Luigi DAG ({len(self._outcomes)} tasks)",
+            f"### Gooigi DAG ({len(self._outcomes)} tasks)",
             "",
             pills or "_Initializing..._",
             "",

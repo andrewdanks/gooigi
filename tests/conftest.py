@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for Temporal-Luigi tests."""
+"""Shared pytest fixtures for Gooigi tests."""
 
 from __future__ import annotations
 

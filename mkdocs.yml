@@ -1,8 +1,8 @@
-site_name: Temporal-Luigi
-site_description: A clean, minimal re-implementation of Spotify's Luigi data orchestration engine backed by Temporal.
-site_url: https://andrewdanks.github.io/temporal-luigi/
-repo_url: https://github.com/andrewdanks/temporal-luigi
-repo_name: andrewdanks/temporal-luigi
+site_name: Gooigi
+site_description: A modern Python re-implementation of Spotify's Luigi data orchestration engine backed by Temporal.
+site_url: https://andrewdanks.github.io/gooigi/
+repo_url: https://github.com/andrewdanks/gooigi
+repo_name: andrewdanks/gooigi
 
 theme:
   name: material

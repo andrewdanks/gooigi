@@ -1,4 +1,4 @@
-"""Tests for failure propagation, live Query inspection, and Luigi ASCII summaries."""
+"""Tests for failure propagation, live Query inspection, and ASCII summaries."""
 
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
-from temporal_luigi import (
+from gooigi import (
     DAGRunInput,
+    DAGWorkflow,
     ExecutionSummary,
+    GooigiActivities,
     LocalTarget,
-    LuigiActivities,
-    LuigiDAGWorkflow,
-    LuigiTask,
+    Task,
     TaskConfig,
     TaskSpec,
     TaskStatus,
@@ -32,7 +32,7 @@ _GATES: dict[str, tuple[threading.Event, threading.Event]] = {}
 
 
 @dataclass(frozen=True)
-class PreCompletedTask(LuigiTask):
+class PreCompletedTask(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
@@ -43,10 +43,10 @@ class PreCompletedTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class GoodSiblingTask(LuigiTask):
+class GoodSiblingTask(Task):
     work_dir: str
 
-    def requires(self) -> LuigiTask:
+    def requires(self) -> Task:
         return PreCompletedTask(work_dir=self.work_dir)
 
     def output(self) -> LocalTarget:
@@ -57,7 +57,7 @@ class GoodSiblingTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class BadSiblingTask(LuigiTask):
+class BadSiblingTask(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
@@ -68,10 +68,10 @@ class BadSiblingTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class SummaryRootTask(LuigiTask):
+class SummaryRootTask(Task):
     work_dir: str
 
-    def requires(self) -> list[LuigiTask]:
+    def requires(self) -> list[Task]:
         return [
             GoodSiblingTask(work_dir=self.work_dir),
             BadSiblingTask(work_dir=self.work_dir),
@@ -85,7 +85,7 @@ class SummaryRootTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class GatedTask(LuigiTask):
+class GatedTask(Task):
     gate_key: str
     work_dir: str
 
@@ -153,7 +153,7 @@ async def test_partial_failure_isolation_and_exact_summary_counts(
         assert not root.output().exists()
 
         ascii_box = summary.format_ascii()
-        assert "===== Luigi Execution Summary =====" in ascii_box
+        assert "===== Execution Summary =====" in ascii_box
         assert "Scheduled 4 tasks of which:" in ascii_box
         assert "1 ALREADY_DONE" in ascii_box
         assert "1 SUCCEEDED" in ascii_box
@@ -177,7 +177,7 @@ async def test_live_workflow_query_reports_running_state(
 
     async with create_worker(temporal_env.client, task_queue=queue):
         handle = await temporal_env.client.start_workflow(
-            LuigiDAGWorkflow.run,
+            DAGWorkflow.run,
             DAGRunInput(root=spec),
             id=f"live-query-{gate_key}",
             task_queue=queue,
@@ -186,9 +186,7 @@ async def test_live_workflow_query_reports_running_state(
         # Wait until the task has entered run()
         assert await asyncio.to_thread(started.wait, 10.0)
 
-        live_summary: ExecutionSummary = await handle.query(
-            LuigiDAGWorkflow.get_summary
-        )
+        live_summary: ExecutionSummary = await handle.query(DAGWorkflow.get_summary)
         assert live_summary.root_task_id == spec.task_id()
         assert live_summary.outcomes[spec.task_id()].status == TaskStatus.RUNNING
         assert "in flight" in live_summary.format_ascii()
@@ -218,8 +216,8 @@ async def test_fail_workflow_on_task_error_by_default_attaches_summary(
         cause = exc_info.value.cause
         assert isinstance(cause, ApplicationError)
         assert cause.non_retryable is True
-        assert cause.type == "LuigiDAGFailed"
-        assert "===== Luigi Execution Summary =====" in cause.message
+        assert cause.type == "DAGFailed"
+        assert "===== Execution Summary =====" in cause.message
         assert "FAILED" in cause.message
         assert len(cause.details) == 1
 
@@ -231,7 +229,7 @@ async def test_fail_workflow_on_task_error_by_default_attaches_summary(
 
 
 @dataclass(frozen=True)
-class ProgressReportingTask(LuigiTask):
+class ProgressReportingTask(Task):
     work_dir: str
 
     def output(self) -> LocalTarget:
@@ -249,7 +247,7 @@ async def test_status_message_and_progress_percentage_heartbeats(
     temporal_env: WorkflowEnvironment, tmp_path: Path
 ) -> None:
     task = ProgressReportingTask(work_dir=str(tmp_path))
-    activities = LuigiActivities(temporal_env.client)
+    activities = GooigiActivities(temporal_env.client)
     act_env = ActivityEnvironment()
 
     heartbeats: list[tuple[object, ...]] = []
@@ -275,7 +273,7 @@ async def test_status_message_and_progress_percentage_heartbeats(
 
 
 @dataclass(frozen=True)
-class ResumableCheckpointTask(LuigiTask):
+class ResumableCheckpointTask(Task):
     total_items: int
     work_dir: str
     config = TaskConfig(

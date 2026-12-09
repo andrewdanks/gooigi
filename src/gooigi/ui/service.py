@@ -1,4 +1,4 @@
-"""Stateless Temporal inspection service backing the Temporal-Luigi Web UI.
+"""Stateless Temporal inspection service backing the Gooigi Web UI.
 
 Reads all DAG runs, task trees, live activity heartbeat progress, and global
 resource manager state directly from Temporal via :class:`temporalio.client.Client`.
@@ -11,8 +11,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 import contextlib
 from dataclasses import MISSING, fields, is_dataclass
-from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 import importlib
 import inspect
@@ -22,7 +21,7 @@ from pathlib import PurePath
 import re
 import sys
 from types import UnionType
-from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Any, Union, get_args, get_origin, get_type_hints
 import uuid
 
 from temporalio.client import (
@@ -34,12 +33,12 @@ from temporalio.client import (
 )
 from temporalio.service import RPCError
 
-from temporal_luigi.codec import (
+from gooigi.codec import (
     encode_default_value,
     encode_param,
     instantiate_task_class,
 )
-from temporal_luigi.models import (
+from gooigi.models import (
     DAGEdge,
     DAGSnapshot,
     ExecutionSummary,
@@ -47,11 +46,11 @@ from temporal_luigi.models import (
     TaskOutcome,
     TaskStatus,
 )
-from temporal_luigi.resources import ResourceManagerWorkflow, ResourceState
-from temporal_luigi.spec import TaskSpec
-from temporal_luigi.task import LuigiTask, TaskConfig
-from temporal_luigi.worker import extract_summary_from_error
-from temporal_luigi.workflow import DAGRunInput, LuigiDAGWorkflow
+from gooigi.resources import ResourceManagerWorkflow, ResourceState
+from gooigi.spec import TaskSpec
+from gooigi.task import Task, TaskConfig
+from gooigi.worker import extract_summary_from_error
+from gooigi.workflow import DAGRunInput, DAGWorkflow
 
 _STATUS_QUERY_MAP: dict[str, str] = {
     "RUNNING": "Running",
@@ -71,11 +70,11 @@ _PENDING_ACTIVITY_STATES: dict[int, str] = {
     5: "PAUSE_REQUESTED",
 }
 
-_REQUIRES_ACTIVITY_TYPES = frozenset({"requires", "luigi_requires"})
-_COMPLETE_ACTIVITY_TYPES = frozenset({"is_complete", "luigi_is_complete"})
-_RUN_ACTIVITY_TYPES = frozenset({"run", "luigi_run"})
+_REQUIRES_ACTIVITY_TYPES = frozenset({"requires"})
+_COMPLETE_ACTIVITY_TYPES = frozenset({"is_complete"})
+_RUN_ACTIVITY_TYPES = frozenset({"run"})
 
-_DEFAULT_WF_ID_RE = re.compile(r"^luigi-(.+)-[0-9a-f]{8}$")
+_DEFAULT_WF_ID_RE = re.compile(r"^gooigi-(.+)-[0-9a-f]{8}$")
 _CLOSED_CACHE_MAX = 128
 
 
@@ -116,7 +115,7 @@ def _friendly_title_from_wf_id(wf_id: str) -> str:
 
 
 def _extract_task_family(display_title: str, wf_id: str) -> str:
-    """Extract the Luigi task class / family name for sidebar grouping."""
+    """Extract the Gooigi task class / family name for sidebar grouping."""
     if "(" in display_title:
         head = display_title.split("(", 1)[0].strip()
         if head:
@@ -327,8 +326,8 @@ def _coerce_resource_state(raw: Any) -> ResourceState:
     raise TypeError(f"Unexpected ResourceState payload type: {type(raw).__name__}")
 
 
-class TemporalLuigiInspector:
-    """Reads live and historical Temporal-Luigi state directly from Temporal."""
+class GooigiInspector:
+    """Reads live and historical Gooigi state directly from Temporal."""
 
     def __init__(self, client: Client) -> None:
         self.client = client
@@ -360,7 +359,7 @@ class TemporalLuigiInspector:
             memo = await wf.memo()
         except Exception:
             return None
-        for key in ("luigi_root", "__temporal_static_summary"):
+        for key in ("gooigi_root", "__temporal_static_summary"):
             val = memo.get(key)
             if isinstance(val, str) and val:
                 return val
@@ -369,8 +368,8 @@ class TemporalLuigiInspector:
     async def list_runs(
         self, *, limit: int = 50, status: str | None = None
     ) -> list[dict[str, Any]]:
-        """List recent :class:`LuigiDAGWorkflow` executions from Temporal Visibility."""
-        clauses = ['WorkflowType = "LuigiDAGWorkflow"']
+        """List recent :class:`DAGWorkflow` executions from Temporal Visibility."""
+        clauses = ['WorkflowType = "DAGWorkflow"']
         if status:
             mapped = _STATUS_QUERY_MAP.get(status.upper())
             if mapped is None:
@@ -383,8 +382,8 @@ class TemporalLuigiInspector:
         async for wf in self.client.list_workflows(query=query):
             static_summary = await self._extract_workflow_summary(wf)
             display_title = static_summary or _friendly_title_from_wf_id(wf.id)
-            if display_title.startswith("Luigi DAG: "):
-                display_title = display_title[len("Luigi DAG: ") :]
+            if display_title.startswith("Gooigi DAG: "):
+                display_title = display_title[len("Gooigi DAG: ") :]
 
             runs.append(
                 {
@@ -589,7 +588,7 @@ class TemporalLuigiInspector:
                     wf_fail_attr.HasField("failure")
                     and wf_fail_attr.failure.HasField("application_failure_info")
                     and wf_fail_attr.failure.application_failure_info.type
-                    == "LuigiDAGFailed"
+                    == "DAGFailed"
                 ):
                     details = await self._decode_payloads(
                         wf_fail_attr.failure.application_failure_info.details.payloads
@@ -796,7 +795,7 @@ class TemporalLuigiInspector:
         # Running workflow: live query first, fallback to event history
         try:
             raw_snap = await handle.query(
-                LuigiDAGWorkflow.get_dag_snapshot,
+                DAGWorkflow.get_dag_snapshot,
                 rpc_timeout=timedelta(seconds=2),
             )
             return _coerce_snapshot(raw_snap), "snapshot"
@@ -815,7 +814,7 @@ class TemporalLuigiInspector:
     async def get_run_detail(
         self, workflow_id: str, run_id: str | None = None
     ) -> dict[str, Any]:
-        """Return full DAG graph, live task progress, and Luigi summary for a workflow."""
+        """Return full DAG graph, live task progress, and execution summary for a workflow."""
         handle: WorkflowHandle[Any, Any] = self.client.get_workflow_handle(
             workflow_id, run_id=run_id
         )
@@ -863,8 +862,8 @@ class TemporalLuigiInspector:
         ]
 
         title = static_summary or _friendly_title_from_wf_id(desc.id)
-        if title.startswith("Luigi DAG: "):
-            title = title[len("Luigi DAG: ") :]
+        if title.startswith("Gooigi DAG: "):
+            title = title[len("Gooigi DAG: ") :]
 
         return {
             "workflow_id": desc.id,
@@ -981,7 +980,7 @@ class TemporalLuigiInspector:
         )
 
     async def cancel_run(self, workflow_id: str, run_id: str | None = None) -> None:
-        """Request cancellation of a running :class:`LuigiDAGWorkflow`."""
+        """Request cancellation of a running :class:`DAGWorkflow`."""
         handle = self.client.get_workflow_handle(workflow_id, run_id=run_id)
         await handle.cancel()
 
@@ -993,14 +992,14 @@ class TemporalLuigiInspector:
         workflow_id: str | None = None,
     ) -> tuple[str, str | None]:
         spec = dag_input.root
-        wf_id = workflow_id or f"luigi-{spec.class_name}-{uuid.uuid4().hex[:8]}"
+        wf_id = workflow_id or f"gooigi-{spec.class_name}-{uuid.uuid4().hex[:8]}"
         handle = await self.client.start_workflow(
-            LuigiDAGWorkflow.run,
+            DAGWorkflow.run,
             dag_input,
             id=wf_id,
             task_queue=task_queue,
-            memo={"luigi_root": spec.display_name()},
-            static_summary=f"Luigi DAG: {spec.display_name()}",
+            memo={"gooigi_root": spec.display_name()},
+            static_summary=f"Gooigi DAG: {spec.display_name()}",
             static_details=(
                 f"**Root task:** `{spec.task_id()}`\n\n"
                 f"**Resource manager:** `{dag_input.resource_manager_id or 'none'}`"
@@ -1018,9 +1017,9 @@ class TemporalLuigiInspector:
         resource_manager_id_override: str | None = None,
         max_attempts_override: int | None = None,
     ) -> dict[str, Any]:
-        """Re-execute a previous :class:`LuigiDAGWorkflow` using its original input.
+        """Re-execute a previous :class:`DAGWorkflow` using its original input.
 
-        Luigi's backward pruning automatically skips already-complete branches
+        Gooigi's backward pruning automatically skips already-complete branches
         (``ALREADY_DONE``) and only re-runs failed or missing tasks.
         """
         handle: WorkflowHandle[Any, Any] = self.client.get_workflow_handle(
@@ -1120,7 +1119,7 @@ class TemporalLuigiInspector:
         fail_workflow_on_task_error: bool = True,
         config_override: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Start a new :class:`LuigiDAGWorkflow` from an ad-hoc ``module:Class`` spec."""
+        """Start a new :class:`DAGWorkflow` from an ad-hoc ``module:Class`` spec."""
         module_name, class_name = _parse_task_spec_str(task)
         clean_params = dict(params or {})
         if not _is_json_safe(clean_params):
@@ -1146,10 +1145,8 @@ class TemporalLuigiInspector:
                 config=cfg,
             )
         else:
-            if not isinstance(task_cls, type) or not issubclass(task_cls, LuigiTask):
-                raise ValueError(
-                    f"{module_name}.{class_name} is not a LuigiTask subclass."
-                )
+            if not isinstance(task_cls, type) or not issubclass(task_cls, Task):
+                raise ValueError(f"{module_name}.{class_name} is not a Task subclass.")
             try:
                 instance = instantiate_task_class(task_cls, clean_params)
             except (TypeError, ValueError) as err:
@@ -1235,18 +1232,13 @@ def _classify_type(annotation: Any) -> tuple[str, str, bool, list[Any] | None]:
             return "date", norm, nullable, None
         if base in ("datetime", "datetime.datetime"):
             return "datetime", norm, nullable, None
-        if base in ("time", "datetime.time"):
-            return "time", norm, nullable, None
         if base in ("timedelta", "datetime.timedelta"):
             return "timedelta", norm, nullable, None
-        if base in ("Path", "PurePath", "UUID", "Decimal"):
+        if base in ("Path", "PurePath"):
             return "str", norm, nullable, None
         return "json", norm, nullable, None
 
     origin = get_origin(annotation)
-    if origin is Annotated:
-        return _classify_type(get_args(annotation)[0])
-
     if origin in (Union, UnionType):
         args = [a for a in get_args(annotation) if a is not type(None)]
         nullable = len(args) < len(get_args(annotation))
@@ -1255,11 +1247,6 @@ def _classify_type(annotation: Any) -> tuple[str, str, bool, list[Any] | None]:
             label = f"{inner_label} | None" if nullable else inner_label
             return kind, label, nullable, choices
         return "json", str(annotation), nullable, None
-
-    if origin is Literal:
-        choices = [encode_param(v) for v in get_args(annotation)]
-        label = f"Literal[{', '.join(repr(v) for v in choices)}]"
-        return "enum", label, False, choices
 
     if annotation is bool:
         return "bool", "bool", False, None
@@ -1273,8 +1260,6 @@ def _classify_type(annotation: Any) -> tuple[str, str, bool, list[Any] | None]:
         return "datetime", "datetime", False, None
     if annotation is date:
         return "date", "date", False, None
-    if annotation is time:
-        return "time", "time", False, None
     if annotation is timedelta:
         return "timedelta", "timedelta", False, None
     if isinstance(annotation, type) and issubclass(annotation, Enum):
@@ -1282,10 +1267,6 @@ def _classify_type(annotation: Any) -> tuple[str, str, bool, list[Any] | None]:
         return "enum", annotation.__name__, False, choices
     if isinstance(annotation, type) and issubclass(annotation, PurePath):
         return "str", annotation.__name__, False, None
-    if annotation is uuid.UUID:
-        return "str", "UUID", False, None
-    if annotation is Decimal:
-        return "str", "Decimal", False, None
 
     type_name = getattr(annotation, "__name__", None) or str(annotation)
     return "json", type_name, False, None
@@ -1299,7 +1280,7 @@ def _is_json_safe(value: Any) -> bool:
     return True
 
 
-def _extract_default_task_config(task_cls: type[LuigiTask]) -> dict[str, Any]:
+def _extract_default_task_config(task_cls: type[Task]) -> dict[str, Any]:
     cfg: TaskConfig | None = None
     cls_obj: Any = task_cls
     if is_dataclass(cls_obj):
@@ -1358,8 +1339,8 @@ def inspect_task_spec(spec_str: str) -> dict[str, Any]:
             "default_config": None,
         }
 
-    if not isinstance(task_cls, type) or not issubclass(task_cls, LuigiTask):
-        raise ValueError(f"{module_name}.{class_name} is not a LuigiTask subclass.")
+    if not isinstance(task_cls, type) or not issubclass(task_cls, Task):
+        raise ValueError(f"{module_name}.{class_name} is not a Task subclass.")
 
     try:
         type_hints = get_type_hints(task_cls)
@@ -1391,48 +1372,13 @@ def inspect_task_spec(spec_str: str) -> dict[str, Any]:
             entry["choices"] = choices
         extracted_fields.append(entry)
 
-    model_fields = getattr(cls_obj, "model_fields", None)
-    if isinstance(model_fields, Mapping) and callable(
-        getattr(cls_obj, "model_validate", None)
-    ):
-        for fname, field_info in model_fields.items():
-            if fname == "config":
-                continue
-            ann = type_hints.get(fname, getattr(field_info, "annotation", Any))
-            is_req = bool(
-                field_info.is_required()
-                if callable(getattr(field_info, "is_required", None))
-                else False
-            )
-            has_default = False
-            default_val: Any = None
-            if not is_req:
-                raw_default = getattr(field_info, "default", MISSING)
-                default_factory = getattr(field_info, "default_factory", None)
-                if callable(default_factory):
-                    with contextlib.suppress(Exception):
-                        has_default, default_val = encode_default_value(
-                            default_factory()
-                        )
-                elif (
-                    raw_default is not MISSING
-                    and type(raw_default).__name__ != "PydanticUndefinedType"
-                ):
-                    has_default, default_val = encode_default_value(raw_default)
-            _append_field(
-                fname,
-                ann,
-                required=is_req,
-                has_default=has_default,
-                default_val=default_val,
-            )
-    elif is_dataclass(cls_obj):
+    if is_dataclass(cls_obj):
         for f in fields(cls_obj):
             if f.name == "config" or not f.init:
                 continue
             ann = type_hints.get(f.name, f.type)
             has_default = False
-            default_val = None
+            default_val: Any = None
             has_declared_default = (
                 f.default is not MISSING or f.default_factory is not MISSING
             )

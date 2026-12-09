@@ -1,20 +1,20 @@
 # CLI Reference
 
-Temporal-Luigi ships with both a `temporal-luigi` console script and `python -m temporal_luigi`.
+Gooigi ships with both a `gooigi` console script and `python -m gooigi`.
 
 ## Usage
 
 ```bash
-temporal-luigi MODULE:CLASS [OPTIONS]
+gooigi MODULE:CLASS [OPTIONS]
 # or
-python -m temporal_luigi MODULE:CLASS [OPTIONS]
+python -m gooigi MODULE:CLASS [OPTIONS]
 ```
 
 ## Options
 
 | Flag | Default | Description |
 |---|---|---|
-| `--version` | — | Show the installed `temporal-luigi` version and exit. |
+| `--version` | — | Show the installed `gooigi` version and exit. |
 | `--param KEY=VALUE` | `[]` | Task parameter (JSON-parsed if valid JSON, otherwise kept as a string, then decoded against the task's type annotations such as `date`, `datetime`, `timedelta`, `Enum`, `Path`, etc.). Repeatable. |
 | `--local` | `False` | Run against an ephemeral local Temporal dev server and embedded worker. |
 | `--ui` | `False` | With `--local`, launch the optional Web UI server and keep it open after completion. |
@@ -24,7 +24,7 @@ python -m temporal_luigi MODULE:CLASS [OPTIONS]
 | `--namespace NS` | `default` | Temporal namespace. |
 | `--task-queue QUEUE` | `default` | Temporal task queue. |
 | `--resource NAME=CAPACITY` | `[]` | Configure global logical resource capacity (non-negative integer). Repeatable. |
-| `--resource-manager-id ID` | `luigi-resource-manager` | Workflow ID for `ResourceManagerWorkflow`. |
+| `--resource-manager-id ID` | `resource-manager` | Workflow ID for `ResourceManagerWorkflow`. |
 | `--no-fail-on-error` | `False` | Complete the Temporal workflow even if tasks fail (returns summary instead of failing the workflow). |
 
 ## Exit Codes
@@ -38,28 +38,28 @@ python -m temporal_luigi MODULE:CLASS [OPTIONS]
 Run the demo `DailyReport` task locally with no external server:
 
 ```bash
-uv run temporal-luigi examples.demo_pipeline:DailyReport --local \
+uv run gooigi examples.demo_pipeline:DailyReport --local \
   --param date=2026-01-15 \
-  --param work_dir=/tmp/temporal_luigi_cli \
+  --param work_dir=/tmp/gooigi_cli \
   --resource db=2
 ```
 
 Run against a running Temporal server (`temporal server start-dev`):
 
 ```bash
-uv run temporal-luigi examples.demo_pipeline:DailyReport \
+uv run gooigi examples.demo_pipeline:DailyReport \
   --target-host localhost:7233 \
   --param date=2026-01-15 \
-  --param work_dir=/tmp/temporal_luigi_cli \
+  --param work_dir=/tmp/gooigi_cli \
   --resource db=2
 ```
 
-## Web UI Server (`temporal-luigi[ui]`)
+## Web UI Server (`gooigi[ui]`)
 
-Install the optional UI dependencies (`pip install "temporal-luigi[ui]"` or `uv sync --extra ui`) and launch the stateless Web UI against any Temporal server:
+Install the optional UI dependencies (`pip install "gooigi[ui]"` or `uv sync --extra ui`) and launch the stateless Web UI against any Temporal server:
 
 ```bash
-temporal-luigi ui --target-host localhost:7233 --namespace default --port 8082
+gooigi ui --target-host localhost:7233 --namespace default --port 8082
 ```
 
 | Flag | Default | Description |
@@ -73,8 +73,8 @@ temporal-luigi ui --target-host localhost:7233 --namespace default --port 8082
 You can also inspect an ephemeral local run directly in the browser using `--local --ui`:
 
 ```bash
-temporal-luigi examples.demo_pipeline:DailyReport --local --ui \
+gooigi examples.demo_pipeline:DailyReport --local --ui \
   --param date=2026-01-15 \
-  --param work_dir=/tmp/temporal_luigi_cli \
+  --param work_dir=/tmp/gooigi_cli \
   --resource db=2
 ```

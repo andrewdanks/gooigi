@@ -1,15 +1,14 @@
-"""End-to-end and API tests for the optional Temporal-Luigi Web UI."""
+"""End-to-end and API tests for the optional Gooigi Web UI."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 import threading
-from typing import Literal
 import uuid
 
 import httpx
@@ -17,19 +16,19 @@ import pytest
 from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
-from temporal_luigi import (
+from gooigi import (
     DAGRunInput,
+    DAGWorkflow,
     LocalTarget,
-    LuigiDAGWorkflow,
-    LuigiTask,
+    Task,
     TaskConfig,
     TaskSpec,
     create_worker,
     ensure_resource_manager,
     run_task,
 )
-from temporal_luigi.cli import build_ui_parser, main
-from temporal_luigi.ui import create_ui_app
+from gooigi.cli import build_ui_parser, main
+from gooigi.ui import create_ui_app
 
 _GATES: dict[str, threading.Event] = {}
 _REACHED: dict[str, threading.Event] = {}
@@ -44,7 +43,7 @@ def _reached(key: str) -> threading.Event:
 
 
 @dataclass(frozen=True)
-class UiLeafTask(LuigiTask):
+class UiLeafTask(Task):
     name: str
     work_dir: str
     config: TaskConfig = field(default_factory=lambda: TaskConfig(version="1"))
@@ -57,7 +56,7 @@ class UiLeafTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiDynamicChild(LuigiTask):
+class UiDynamicChild(Task):
     shard: str
     work_dir: str
 
@@ -69,11 +68,11 @@ class UiDynamicChild(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiRootTask(LuigiTask):
+class UiRootTask(Task):
     work_dir: str
     config: TaskConfig = field(default_factory=lambda: TaskConfig(version="1"))
 
-    def requires(self) -> list[LuigiTask]:
+    def requires(self) -> list[Task]:
         return [
             UiLeafTask(name="a", work_dir=self.work_dir),
             UiLeafTask(name="b", work_dir=self.work_dir),
@@ -82,13 +81,13 @@ class UiRootTask(LuigiTask):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/root.txt")
 
-    def run(self) -> Generator[LuigiTask, LocalTarget, None]:
+    def run(self) -> Generator[Task, LocalTarget, None]:
         dyn_out = yield UiDynamicChild(shard="s1", work_dir=self.work_dir)
         self.output().write_text(dyn_out.read_text())
 
 
 @dataclass(frozen=True)
-class UiProgressTask(LuigiTask):
+class UiProgressTask(Task):
     gate_key: str
     work_dir: str
     config: TaskConfig = field(
@@ -108,7 +107,7 @@ class UiProgressTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiGpuWorkerTask(LuigiTask):
+class UiGpuWorkerTask(Task):
     slot: int
     gate_key: str
     work_dir: str
@@ -124,11 +123,11 @@ class UiGpuWorkerTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiParallelGpuRoot(LuigiTask):
+class UiParallelGpuRoot(Task):
     gate_key: str
     work_dir: str
 
-    def requires(self) -> list[LuigiTask]:
+    def requires(self) -> list[Task]:
         return [
             UiGpuWorkerTask(slot=0, gate_key=self.gate_key, work_dir=self.work_dir),
             UiGpuWorkerTask(slot=1, gate_key=self.gate_key, work_dir=self.work_dir),
@@ -142,7 +141,7 @@ class UiParallelGpuRoot(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiFailTask(LuigiTask):
+class UiFailTask(Task):
     reason: str = "ui-failure"
 
     def run(self) -> None:
@@ -150,7 +149,7 @@ class UiFailTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiTypedInspectTask(LuigiTask):
+class UiTypedInspectTask(Task):
     """Typed sample task for verifying dataclass field introspection."""
 
     work_dir: str
@@ -184,7 +183,7 @@ class UiTypedInspectTask(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiFlakyLeaf(LuigiTask):
+class UiFlakyLeaf(Task):
     work_dir: str
     marker_file: str
 
@@ -198,11 +197,11 @@ class UiFlakyLeaf(LuigiTask):
 
 
 @dataclass(frozen=True)
-class UiRerunRoot(LuigiTask):
+class UiRerunRoot(Task):
     work_dir: str
     marker_file: str
 
-    def requires(self) -> list[LuigiTask]:
+    def requires(self) -> list[Task]:
         return [
             UiLeafTask(name="stable", work_dir=self.work_dir),
             UiFlakyLeaf(work_dir=self.work_dir, marker_file=self.marker_file),
@@ -221,16 +220,14 @@ class UiEnv(StrEnum):
 
 
 @dataclass(frozen=True)
-class UiRichTypedTask(LuigiTask):
-    """Richly typed sample task with date, datetime, time, timedelta, enum, and Path."""
+class UiRichTypedTask(Task):
+    """Richly typed sample task with date, datetime, timedelta, enum, and Path."""
 
     work_dir: Path
     run_date: date = date(2026, 1, 15)
     started_at: datetime | None = None
-    cutoff: time = time(9, 30, 0)
     window: timedelta = timedelta(minutes=45)
     env: UiEnv = UiEnv.DEV
-    mode: Literal["fast", "safe"] = "fast"
 
     def output(self) -> LocalTarget:
         return LocalTarget(
@@ -244,7 +241,6 @@ class UiRichTypedTask(LuigiTask):
         assert isinstance(self.work_dir, Path)
         assert type(self.run_date) is date
         assert self.started_at is None or isinstance(self.started_at, datetime)
-        assert isinstance(self.cutoff, time)
         assert isinstance(self.window, timedelta)
         assert isinstance(self.env, UiEnv)
         self.output().write_json(
@@ -253,10 +249,8 @@ class UiRichTypedTask(LuigiTask):
                 "started_at": self.started_at.astimezone(UTC).isoformat()
                 if self.started_at
                 else None,
-                "cutoff": self.cutoff.isoformat(),
                 "window_seconds": self.window.total_seconds(),
                 "env": self.env.value,
-                "mode": self.mode,
             }
         )
 
@@ -270,7 +264,7 @@ async def test_ui_health_index_and_completed_dag_snapshot(
 ) -> None:
     run_key = uuid.uuid4().hex[:8]
     queue = f"ui-dag-q-{run_key}"
-    wf_id = f"luigi-ui-dag-{run_key}"
+    wf_id = f"gooigi-ui-dag-{run_key}"
 
     app = create_ui_app(temporal_env.client, target_host="local-test")
     transport = httpx.ASGITransport(app=app)
@@ -282,7 +276,7 @@ async def test_ui_health_index_and_completed_dag_snapshot(
         # Root HTML & health endpoints
         idx = await http.get("/")
         assert idx.status_code == 200
-        assert "Temporal-Luigi" in idx.text
+        assert "Gooigi" in idx.text
 
         health = await http.get("/api/health")
         assert health.status_code == 200
@@ -323,7 +317,7 @@ async def test_ui_health_index_and_completed_dag_snapshot(
         assert detail["query_source"] == "history"
         assert detail["total_tasks"] == 4
         assert detail["counts"]["SUCCEEDED"] == 4
-        assert "===== Luigi Execution Summary =====" in detail["summary_ascii"]
+        assert "===== Execution Summary =====" in detail["summary_ascii"]
 
         root_id = TaskSpec.from_task(root).task_id()
         dyn_id = TaskSpec.from_task(
@@ -344,7 +338,7 @@ async def test_ui_live_progress_heartbeats_and_cancel(
 ) -> None:
     run_key = uuid.uuid4().hex[:8]
     queue = f"ui-live-q-{run_key}"
-    wf_id = f"luigi-ui-live-{run_key}"
+    wf_id = f"gooigi-ui-live-{run_key}"
     gate_key = f"prog-{run_key}"
 
     app = create_ui_app(temporal_env.client)
@@ -363,7 +357,7 @@ async def test_ui_live_progress_heartbeats_and_cancel(
             task = UiProgressTask(gate_key=gate_key, work_dir=str(tmp_path))
             task_id = TaskSpec.from_task(task).task_id()
             handle = await temporal_env.client.start_workflow(
-                LuigiDAGWorkflow.run,
+                DAGWorkflow.run,
                 DAGRunInput(root=TaskSpec.from_task(task)),
                 id=wf_id,
                 task_queue=queue,
@@ -403,10 +397,10 @@ async def test_ui_live_progress_heartbeats_and_cancel(
             assert summary.succeeded()
 
             # Verify cancel endpoint on a second blocked workflow
-            wf_cancel = f"luigi-ui-cancel-{run_key}"
+            wf_cancel = f"gooigi-ui-cancel-{run_key}"
             cancel_task = UiProgressTask(gate_key=gate_cancel, work_dir=str(tmp_path))
             cancel_handle = await temporal_env.client.start_workflow(
-                LuigiDAGWorkflow.run,
+                DAGWorkflow.run,
                 DAGRunInput(root=TaskSpec.from_task(cancel_task)),
                 id=wf_cancel,
                 task_queue=queue,
@@ -429,7 +423,7 @@ async def test_ui_resources_leases_waiters_and_live_capacity_update(
     run_key = uuid.uuid4().hex[:8]
     queue = f"ui-res-q-{run_key}"
     rm_id = f"rm-ui-{run_key}"
-    wf_id = f"luigi-ui-gpu-{run_key}"
+    wf_id = f"gooigi-ui-gpu-{run_key}"
     gate_key = f"gpu-{run_key}"
 
     app = create_ui_app(temporal_env.client)
@@ -453,7 +447,7 @@ async def test_ui_resources_leases_waiters_and_live_capacity_update(
 
             root = UiParallelGpuRoot(gate_key=gate_key, work_dir=str(tmp_path))
             handle = await temporal_env.client.start_workflow(
-                LuigiDAGWorkflow.run,
+                DAGWorkflow.run,
                 DAGRunInput(
                     root=TaskSpec.from_task(root),
                     resource_manager_id=rm_id,
@@ -528,7 +522,7 @@ async def test_ui_error_responses_and_failed_workflow_fallback(
 ) -> None:
     run_key = uuid.uuid4().hex[:8]
     queue = f"ui-err-q-{run_key}"
-    wf_id = f"luigi-ui-fail-{run_key}"
+    wf_id = f"gooigi-ui-fail-{run_key}"
 
     # Run a failing workflow, then stop the worker so UI must fall back to error details
     async with create_worker(temporal_env.client, task_queue=queue):
@@ -624,7 +618,7 @@ async def test_ui_inspect_dataclass_fields_and_adhoc_trigger(
         assert remote.json()["importable"] is False
         assert remote.json()["fields"] == []
 
-        # 3. Inspect non-LuigiTask or malformed spec returns 400
+        # 3. Inspect non-Task or malformed spec returns 400
         bad_cls = f"{_NotATask.__module__}:{_NotATask.__name__}"
         assert (
             await http.get("/api/tasks/inspect", params={"spec": bad_cls})
@@ -653,7 +647,7 @@ async def test_ui_inspect_dataclass_fields_and_adhoc_trigger(
         assert trig.status_code == 201
         trig_data = trig.json()
         assert trig_data["instantiated_locally"] is True
-        assert trig_data["workflow_id"].startswith("luigi-UiTypedInspectTask-")
+        assert trig_data["workflow_id"].startswith("gooigi-UiTypedInspectTask-")
 
         # Note: UiTypedInspectTask.config.task_queue is "analytics", so start an
         # activity worker on "analytics" or test with a default-queue task too:
@@ -661,7 +655,7 @@ async def test_ui_inspect_dataclass_fields_and_adhoc_trigger(
             temporal_env.client, task_queue="analytics", include_workflows=False
         ):
             handle = temporal_env.client.get_workflow_handle_for(
-                LuigiDAGWorkflow.run, trig_data["workflow_id"]
+                DAGWorkflow.run, trig_data["workflow_id"]
             )
             summary = await handle.result()
             assert summary.succeeded()
@@ -677,7 +671,7 @@ async def test_ui_one_click_rerun_prunes_completed_branches(
 ) -> None:
     run_key = uuid.uuid4().hex[:8]
     queue = f"ui-rerun-q-{run_key}"
-    wf_id = f"luigi-ui-rerun-{run_key}"
+    wf_id = f"gooigi-ui-rerun-{run_key}"
     marker = tmp_path / "ready.flag"
 
     app = create_ui_app(temporal_env.client)
@@ -706,7 +700,7 @@ async def test_ui_one_click_rerun_prunes_completed_branches(
         assert rerun_data["source_workflow_id"] == wf_id
 
         new_handle = temporal_env.client.get_workflow_handle_for(
-            LuigiDAGWorkflow.run, new_wf_id
+            DAGWorkflow.run, new_wf_id
         )
         summary = await new_handle.result()
         assert summary.succeeded()
@@ -778,19 +772,12 @@ async def test_ui_inspect_and_trigger_rich_typed_task(
         assert by_name["started_at"]["input_type"] == "datetime"
         assert by_name["started_at"]["nullable"] is True
 
-        assert by_name["cutoff"]["input_type"] == "time"
-        assert by_name["cutoff"]["default"] == "09:30:00"
-
         assert by_name["window"]["input_type"] == "timedelta"
         assert by_name["window"]["default"] == 2700.0
 
         assert by_name["env"]["input_type"] == "enum"
         assert by_name["env"]["choices"] == ["dev", "prod"]
         assert by_name["env"]["default"] == "dev"
-
-        assert by_name["mode"]["input_type"] == "enum"
-        assert by_name["mode"]["choices"] == ["fast", "safe"]
-        assert by_name["mode"]["default"] == "fast"
 
         # Invalid date / enum rejected with 400 before scheduling
         bad_date = await http.post(
@@ -822,9 +809,8 @@ async def test_ui_inspect_and_trigger_rich_typed_task(
                     "work_dir": str(tmp_path),
                     "run_date": "2026-02-20",
                     "started_at": "2026-02-20T14:00:00Z",
-                    "window": "PT1H",
+                    "window": 3600,
                     "env": "prod",
-                    "mode": "safe",
                 },
                 "task_queue": queue,
             },
@@ -832,9 +818,7 @@ async def test_ui_inspect_and_trigger_rich_typed_task(
         assert trig.status_code == 201
         wf_id = trig.json()["workflow_id"]
 
-        handle = temporal_env.client.get_workflow_handle_for(
-            LuigiDAGWorkflow.run, wf_id
-        )
+        handle = temporal_env.client.get_workflow_handle_for(DAGWorkflow.run, wf_id)
         summary = await handle.result()
         assert summary.succeeded()
 
@@ -845,4 +829,3 @@ async def test_ui_inspect_and_trigger_rich_typed_task(
         assert '"started_at": "2026-02-20T14:00:00+00:00"' in text
         assert '"window_seconds": 3600.0' in text
         assert '"env": "prod"' in text
-        assert '"mode": "safe"' in text
