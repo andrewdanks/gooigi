@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 import uuid
 
 import pytest
@@ -199,3 +200,54 @@ async def test_dynamic_yield_dependency_failure_propagates(
             == TaskStatus.UPSTREAM_FAILED
         )
         assert not parent.output().exists()
+
+
+_FIB_LOCK = threading.Lock()
+_FIB_CALLS: dict[str, int] = {}
+
+
+@dataclass(frozen=True)
+class FibTask(LuigiTask):
+    n: int
+    work_dir: str
+    run_key: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/fib_{self.n}.json")
+
+    def run(self) -> Generator[list[LuigiTask], list[LocalTarget], None]:
+        with _FIB_LOCK:
+            key = f"{self.run_key}:{self.n}"
+            _FIB_CALLS[key] = _FIB_CALLS.get(key, 0) + 1
+
+        if self.n <= 1:
+            self.output().write_json(self.n)
+            return
+
+        # Yield dynamic upstream tasks and directly unpack their output Targets!
+        a_out, b_out = yield [
+            FibTask(n=self.n - 1, work_dir=self.work_dir, run_key=self.run_key),
+            FibTask(n=self.n - 2, work_dir=self.work_dir, run_key=self.run_key),
+        ]
+        self.output().write_json(a_out.read_json() + b_out.read_json())
+
+
+async def test_recursive_fibonacci_dynamic_yield_dedup_and_target_reading(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"fib-q-{run_key}"
+    root = FibTask(n=6, work_dir=str(tmp_path), run_key=run_key)
+
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        heartbeat_interval_seconds=0.2,
+    ):
+        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        assert summary.succeeded()
+        # fib(6) = 8, and diamond dedup ensures fib(0)..fib(6) each run ONCE (7 tasks, not 25!)
+        assert root.output().read_json() == 8
+        assert len(summary.outcomes) == 7
+        for i in range(7):
+            assert _FIB_CALLS[f"{run_key}:{i}"] == 1

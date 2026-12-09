@@ -42,9 +42,9 @@ def create_worker(
         task_queue=task_queue,
         workflows=workflows,
         activities=[
-            activities.luigi_is_complete,
-            activities.luigi_requires,
-            activities.luigi_run,
+            activities.is_complete,
+            activities.requires,
+            activities.run,
             activities.acquire_resources,
         ],
     )

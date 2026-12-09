@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -11,6 +11,7 @@ from temporal_luigi import (
     ExecutionSummary,
     LocalTarget,
     LuigiTask,
+    TaskConfig,
     TaskOutcome,
     TaskSpec,
     TaskStatus,
@@ -29,8 +30,13 @@ class PlainTask(LuigiTask):
 @dataclass(frozen=True)
 class MetadataTask(LuigiTask):
     name: str
-    task_queue: str = "gpu"
-    resources: dict[str, int] = field(default_factory=lambda: {"gpu": 1})
+    version: str = "user-param-v99"  # User param no longer collides with TaskConfig!
+    config = TaskConfig(
+        task_queue="gpu",
+        resources={"gpu": 1},
+        version="2",
+        max_attempts=4,
+    )
 
 
 class NotATask:
@@ -57,8 +63,10 @@ def test_local_target_open_read_write_creates_parents(tmp_path: Path) -> None:
 
 def test_luigi_task_defaults() -> None:
     task = LuigiTask()
-    assert task.task_queue == "default"
-    assert task.resources == {}
+    assert task.config == TaskConfig()
+    assert task.config.task_queue == "default"
+    assert task.config.resources == {}
+    assert task.config.version is None
     assert task.requires() == []
     assert task.output() is None
     assert task.complete() is False
@@ -68,9 +76,11 @@ def test_luigi_task_defaults() -> None:
 def test_task_spec_roundtrip_dataclass_and_metadata() -> None:
     task = MetadataTask(name="train")
     spec = TaskSpec.from_task(task)
-    assert spec.params == {"name": "train"}
-    assert spec.task_queue == "gpu"
-    assert spec.resources == {"gpu": 1}
+    assert spec.params == {"name": "train", "version": "user-param-v99"}
+    assert spec.config.task_queue == "gpu"
+    assert spec.config.resources == {"gpu": 1}
+    assert spec.config.version == "2"
+    assert spec.config.max_attempts == 4
 
     reconstructed = spec.instantiate()
     assert reconstructed == task

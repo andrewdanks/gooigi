@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
+import hashlib
+import json
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -16,7 +18,7 @@ from temporal_luigi.spec import TaskSpec
 
 @dataclass
 class DAGRunInput:
-    """Input configuration for `LuigiDAGWorkflow`."""
+    """Input configuration for :class:`LuigiDAGWorkflow`."""
 
     root: TaskSpec
     resource_manager_id: str | None = None
@@ -40,13 +42,16 @@ class LuigiDAGWorkflow:
     """Durable DAG interpreter mirroring Luigi's backward traversal semantics.
 
     Key properties:
-
-    - **Backward traversal with pruning**: skips upstream work if `complete()` is `True`.
-    - **Diamond deduplication**: shared upstream tasks run at most once per DAG run.
-    - **Dynamic dependencies**: tasks may `yield` new dependencies mid-`run()`
-      via the `add_dynamic_deps` Workflow Update (with cycle validation).
-    - **Fault isolation**: independent branches continue even when a sibling fails.
-    - **Live observability**: `get_summary` Query + live Temporal UI Current Details.
+    * Backward traversal with pruning: skips upstream work if ``complete()`` is True.
+    * Cascading target versioning: when a task sets ``version``, computes a
+      deterministic Merkle hash over ``(task_id, version, upstream_versions)``
+      so bumping an upstream task's version automatically invalidates downstream
+      outputs while leaving untouched branches ``ALREADY_DONE``.
+    * Diamond deduplication: shared upstream tasks run at most once per DAG run.
+    * Dynamic dependencies: tasks may ``yield`` new dependencies mid-``run()``
+      via the ``add_dynamic_deps`` Workflow Update (with cycle validation).
+    * Fault isolation: independent branches continue even when a sibling fails.
+    * Live observability: ``get_summary`` Query + live Temporal UI Current Details.
     """
 
     @workflow.init
@@ -57,6 +62,8 @@ class LuigiDAGWorkflow:
         self._edges: dict[str, set[str]] = {}
         self._labels: dict[str, str] = {}
         self._outcomes: dict[str, TaskOutcome] = {}
+        self._requires_cache: dict[str, list[TaskSpec]] = {}
+        self._effective_versions: dict[str, str | None] = {}
         self._resource_manager_id: str | None = config.resource_manager_id
         self._max_attempts: int = config.max_attempts
         self._activity_timeout_seconds: int = config.activity_timeout_seconds
@@ -64,7 +71,6 @@ class LuigiDAGWorkflow:
 
     @workflow.run
     async def run(self, config: DAGRunInput) -> ExecutionSummary:
-        """Execute the DAG rooted at `config.root` and return its `ExecutionSummary`."""
         await self._ensure(config.root)
         summary = self.get_summary()
 
@@ -123,7 +129,7 @@ class LuigiDAGWorkflow:
         workflow.set_current_details("\n".join(lines))
 
     def _would_create_cycle(self, parent_id: str, dep_id: str) -> bool:
-        """Return `True` if adding edge `parent_id -> dep_id` forms a cycle."""
+        """Return ``True`` if adding edge ``parent_id -> dep_id`` forms a cycle."""
         if parent_id == dep_id:
             return True
         visited: set[str] = set()
@@ -138,8 +144,67 @@ class LuigiDAGWorkflow:
             stack.extend(self._edges.get(node, ()))
         return False
 
+    async def _fetch_requires(self, spec: TaskSpec) -> list[TaskSpec]:
+        """Fetch and cache ``requires()`` for ``spec``."""
+        task_id = spec.task_id()
+        if task_id in self._requires_cache:
+            return self._requires_cache[task_id]
+
+        deps: list[TaskSpec] = await workflow.execute_activity(
+            "requires",
+            spec,
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=RetryPolicy(maximum_attempts=self._max_attempts),
+            result_type=list[TaskSpec],
+            summary=f"requires {spec.display_name()}",
+        )
+        self._requires_cache[task_id] = deps
+        return deps
+
+    async def _resolve_effective_version(
+        self, spec: TaskSpec, visiting: set[str] | None = None
+    ) -> str | None:
+        """Compute deterministic Merkle version hash across static upstream deps.
+
+        Returns ``None`` if neither ``spec`` nor any static dependency sets
+        ``version`` (preserving classic unversioned Luigi semantics).
+        """
+        task_id = spec.task_id()
+        if task_id in self._effective_versions:
+            return self._effective_versions[task_id]
+
+        if spec.config.version is None:
+            self._effective_versions[task_id] = None
+            return None
+
+        active = set(visiting or ())
+        if task_id in active:
+            raise ValueError(f"Cycle detected while resolving version for {task_id}")
+        active.add(task_id)
+
+        deps = await self._fetch_requires(spec)
+        dep_versions: list[tuple[str, str | None]] = []
+        if deps:
+            resolved = await asyncio.gather(
+                *(self._resolve_effective_version(d, active) for d in deps)
+            )
+            dep_versions = [
+                (d.task_id(), v) for d, v in zip(deps, resolved, strict=True)
+            ]
+
+        payload = {
+            "task_id": task_id,
+            "version": spec.config.version,
+            "deps": sorted(dep_versions),
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+        self._effective_versions[task_id] = digest
+        return digest
+
     def _ensure(self, spec: TaskSpec) -> asyncio.Task[bool]:
-        """Schedule `spec` once and return its shared `asyncio.Task` handle."""
+        """Schedule ``spec`` once and return its shared ``asyncio.Task`` handle."""
         task_id = spec.task_id()
         if task_id not in self._in_flight:
             self._labels[task_id] = spec.display_name()
@@ -150,15 +215,53 @@ class LuigiDAGWorkflow:
     async def _execute_task(self, spec: TaskSpec) -> bool:
         task_id = spec.task_id()
         label = spec.display_name()
-        retry_policy = RetryPolicy(maximum_attempts=self._max_attempts)
+        cfg = spec.config
+        check_retry_policy = RetryPolicy(maximum_attempts=self._max_attempts)
+        task_max_attempts = (
+            cfg.max_attempts if cfg.max_attempts is not None else self._max_attempts
+        )
+        task_timeout_seconds = (
+            cfg.timeout_seconds
+            if cfg.timeout_seconds is not None
+            else self._activity_timeout_seconds
+        )
+        task_heartbeat_timeout_seconds = (
+            cfg.heartbeat_timeout_seconds
+            if cfg.heartbeat_timeout_seconds is not None
+            else self._heartbeat_timeout_seconds
+        )
+        run_retry_policy = RetryPolicy(
+            maximum_attempts=task_max_attempts,
+            initial_interval=timedelta(seconds=cfg.retry_initial_interval_seconds),
+            backoff_coefficient=cfg.retry_backoff_coefficient,
+        )
+
+        # 0. Compute cascading Merkle version hash when versioned.
+        effective_version: str | None = None
+        if cfg.version is not None:
+            try:
+                effective_version = await self._resolve_effective_version(spec)
+            except ActivityError as err:
+                error_msg = _format_activity_error(err)
+                workflow.logger.warning(
+                    "requires() failed while resolving version for %s: %s",
+                    task_id,
+                    error_msg,
+                )
+                self._set_outcome(task_id, TaskStatus.FAILED, error_msg)
+                return False
+            except ValueError as err:
+                workflow.logger.warning("%s", err)
+                self._set_outcome(task_id, TaskStatus.FAILED, str(err))
+                return False
 
         # 1. Backward pruning: skip upstream traversal if already complete.
         try:
             is_complete: bool = await workflow.execute_activity(
-                "luigi_is_complete",
-                spec,
+                "is_complete",
+                args=[spec, effective_version],
                 start_to_close_timeout=timedelta(seconds=60),
-                retry_policy=retry_policy,
+                retry_policy=check_retry_policy,
                 result_type=bool,
                 summary=f"complete? {label}",
             )
@@ -175,16 +278,9 @@ class LuigiDAGWorkflow:
             self._set_outcome(task_id, TaskStatus.ALREADY_DONE)
             return True
 
-        # 2. Discover static dependencies and fan out concurrently.
+        # 2. Discover static dependencies (using cache if version resolution ran) and fan out.
         try:
-            deps: list[TaskSpec] = await workflow.execute_activity(
-                "luigi_requires",
-                spec,
-                start_to_close_timeout=timedelta(seconds=60),
-                retry_policy=retry_policy,
-                result_type=list[TaskSpec],
-                summary=f"requires {label}",
-            )
+            deps = await self._fetch_requires(spec)
         except ActivityError as err:
             error_msg = _format_activity_error(err)
             workflow.logger.warning("requires() failed for %s: %s", task_id, error_msg)
@@ -206,21 +302,21 @@ class LuigiDAGWorkflow:
                 self._set_outcome(task_id, TaskStatus.UPSTREAM_FAILED)
                 return False
 
-        # 3. Acquire optional logical resources and execute luigi_run.
+        # 3. Acquire optional logical resources and execute run().
         self._set_outcome(task_id, TaskStatus.RUNNING)
         run_queue = (
-            spec.task_queue
-            if spec.task_queue != "default"
+            cfg.task_queue
+            if cfg.task_queue != "default"
             else workflow.info().task_queue
         )
         lease_id = f"{workflow.info().workflow_id}:{task_id}"
         acquired = False
 
         try:
-            if spec.resources and self._resource_manager_id:
+            if cfg.resources and self._resource_manager_id:
                 await workflow.execute_activity(
                     "acquire_resources",
-                    args=[self._resource_manager_id, lease_id, spec.resources],
+                    args=[self._resource_manager_id, lease_id, cfg.resources],
                     start_to_close_timeout=timedelta(
                         seconds=self._activity_timeout_seconds
                     ),
@@ -228,19 +324,17 @@ class LuigiDAGWorkflow:
                         seconds=self._heartbeat_timeout_seconds
                     ),
                     retry_policy=RetryPolicy(maximum_attempts=3),
-                    summary=f"acquire {spec.resources} for {label}",
+                    summary=f"acquire {cfg.resources} for {label}",
                 )
                 acquired = True
 
             await workflow.execute_activity(
-                "luigi_run",
-                spec,
+                "run",
+                args=[spec, effective_version],
                 task_queue=run_queue,
-                start_to_close_timeout=timedelta(
-                    seconds=self._activity_timeout_seconds
-                ),
-                heartbeat_timeout=timedelta(seconds=self._heartbeat_timeout_seconds),
-                retry_policy=retry_policy,
+                start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
+                heartbeat_timeout=timedelta(seconds=task_heartbeat_timeout_seconds),
+                retry_policy=run_retry_policy,
                 summary=f"run {label}",
             )
         except ActivityError as err:
@@ -264,7 +358,7 @@ class LuigiDAGWorkflow:
 
     @workflow.update
     async def add_dynamic_deps(self, parent_id: str, deps: list[TaskSpec]) -> bool:
-        """Schedule dynamic dependencies yielded mid-`run()` by `parent_id`."""
+        """Schedule dynamic dependencies yielded mid-``run()`` by ``parent_id``."""
         for dep in deps:
             dep_id = dep.task_id()
             self._labels.setdefault(dep_id, dep.display_name())
@@ -273,16 +367,12 @@ class LuigiDAGWorkflow:
         if not deps:
             return True
 
-        workflow.logger.debug(
-            "Scheduling %d dynamic dependency(ies) for %s", len(deps), parent_id
-        )
         self._update_current_details()
         results = await asyncio.gather(*(self._ensure(d) for d in deps))
         return all(results)
 
     @add_dynamic_deps.validator
     def validate_dynamic_deps(self, parent_id: str, deps: list[TaskSpec]) -> None:
-        """Reject dynamic dependencies that would introduce a cycle in the DAG."""
         for dep in deps:
             dep_id = dep.task_id()
             if self._would_create_cycle(parent_id, dep_id):

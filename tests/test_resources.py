@@ -18,6 +18,7 @@ from temporal_luigi import (
     LuigiTask,
     ResourceManagerWorkflow,
     ResourceState,
+    TaskConfig,
     TaskSpec,
     TaskStatus,
     create_worker,
@@ -50,13 +51,13 @@ class DbTask(LuigiTask):
     run_key: str
     fail: bool = False
     sleep_seconds: float = 0.15
-    resources: dict[str, int] = field(default_factory=lambda: {"db": 1})
+    config: TaskConfig = field(default_factory=lambda: TaskConfig(resources={"db": 1}))
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/db_{self.slot_id}.txt")
 
     def run(self) -> None:
-        units = self.resources.get("db", 1)
+        units = self.config.resources.get("db", 1)
         _enter_db(self.run_key, units)
         try:
             time.sleep(self.sleep_seconds)
@@ -189,7 +190,7 @@ async def test_resource_released_when_task_raises_exception(
             work_dir=str(tmp_path),
             run_key=run_key,
             sleep_seconds=0.02,
-            resources={"db": 2},
+            config=TaskConfig(resources={"db": 2}),
         )
         summary2 = await run_task(
             temporal_env.client,

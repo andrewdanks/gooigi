@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-from temporal_luigi import LocalTarget, LuigiTask, __version__
+from temporal_luigi import LocalTarget, LuigiTask, TaskConfig, __version__
 from temporal_luigi.cli import build_parser, main
 
 
@@ -15,7 +15,7 @@ from temporal_luigi.cli import build_parser, main
 class CliOkTask(LuigiTask):
     out_file: str
     count: int = 1
-    resources: dict[str, int] = field(default_factory=lambda: {"db": 1})
+    config = TaskConfig(resources={"db": 1})
 
     def output(self) -> LocalTarget:
         return LocalTarget(self.out_file)

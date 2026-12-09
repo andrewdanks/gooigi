@@ -17,7 +17,7 @@ from temporal_luigi.resources import (
     ResourceState,
 )
 from temporal_luigi.spec import TaskSpec
-from temporal_luigi.task import LocalTarget, LuigiTask, Target
+from temporal_luigi.task import LocalTarget, LuigiTask, Target, TaskConfig
 from temporal_luigi.worker import (
     create_worker,
     ensure_resource_manager,
@@ -42,6 +42,7 @@ __all__ = [
     "ResourceManagerWorkflow",
     "ResourceState",
     "Target",
+    "TaskConfig",
     "TaskOutcome",
     "TaskSpec",
     "TaskStatus",

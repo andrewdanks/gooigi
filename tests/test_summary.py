@@ -11,14 +11,16 @@ import uuid
 import pytest
 from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import ApplicationError
-from temporalio.testing import WorkflowEnvironment
+from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
 from temporal_luigi import (
     DAGRunInput,
     ExecutionSummary,
     LocalTarget,
+    LuigiActivities,
     LuigiDAGWorkflow,
     LuigiTask,
+    TaskConfig,
     TaskSpec,
     TaskStatus,
     create_worker,
@@ -226,3 +228,97 @@ async def test_fail_workflow_on_task_error_by_default_attaches_summary(
         assert summary.has_failures()
         assert summary.counts()[TaskStatus.FAILED] == 1
         assert summary.counts()[TaskStatus.UPSTREAM_FAILED] == 1
+
+
+@dataclass(frozen=True)
+class ProgressReportingTask(LuigiTask):
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/progress.txt")
+
+    def run(self) -> None:
+        self.set_status_message("Loading batch 1/2")
+        self.set_progress_percentage(50.0)
+        self.set_status_message("Finalizing")
+        self.set_progress_percentage(100.0)
+        self.output().write_text("done")
+
+
+async def test_status_message_and_progress_percentage_heartbeats(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    task = ProgressReportingTask(work_dir=str(tmp_path))
+    activities = LuigiActivities(temporal_env.client)
+    act_env = ActivityEnvironment()
+
+    heartbeats: list[tuple[object, ...]] = []
+    act_env.on_heartbeat = lambda *details: heartbeats.append(details)
+
+    await act_env.run(activities.run, TaskSpec.from_task(task))
+    # Drain any pending call_soon_threadsafe callbacks
+    await asyncio.sleep(0)
+
+    assert task.output().read_text() == "done"
+    assert len(heartbeats) >= 2
+    payloads = [h[0] for h in heartbeats if h]
+    assert any(
+        isinstance(p, dict) and p.get("status_message") == "Loading batch 1/2"
+        for p in payloads
+    )
+    assert any(
+        isinstance(p, dict)
+        and p.get("status_message") == "Finalizing"
+        and p.get("progress_percentage") == 100.0
+        for p in payloads
+    )
+
+
+@dataclass(frozen=True)
+class ResumableCheckpointTask(LuigiTask):
+    total_items: int
+    work_dir: str
+    config = TaskConfig(
+        max_attempts=3,
+        retry_initial_interval_seconds=0.05,
+        heartbeat_timeout_seconds=2,
+    )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/checkpoint_out.json")
+
+    def run(self) -> None:
+        done: list[int] = list(self.get_last_checkpoint(default=[]))
+        resumed_from = len(done)
+
+        for idx in range(resumed_from, self.total_items):
+            done.append(idx)
+            self.set_status_message(f"Processed {len(done)}/{self.total_items}")
+            self.set_progress_percentage((len(done) / self.total_items) * 100.0)
+            self.set_checkpoint(list(done))
+            if resumed_from == 0 and len(done) == 2:
+                # Allow heartbeat to flush to Temporal before simulating crash
+                import time
+
+                time.sleep(0.15)
+                raise RuntimeError("Simulated mid-batch crash after item 2")
+
+        self.output().write_json({"processed": done, "resumed_from": resumed_from})
+
+
+async def test_resumable_task_reads_last_checkpoint_across_retry(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    queue = f"ckpt-q-{uuid.uuid4().hex[:8]}"
+    task = ResumableCheckpointTask(total_items=5, work_dir=str(tmp_path))
+
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        heartbeat_interval_seconds=0.1,
+    ):
+        summary = await run_task(temporal_env.client, task, task_queue=queue)
+        assert summary.succeeded()
+        data = task.output().read_json()
+        assert data["processed"] == [0, 1, 2, 3, 4]
+        assert data["resumed_from"] >= 1

@@ -4,6 +4,8 @@
 2. Dynamic ``yield`` dependencies discovered at runtime via Workflow Updates.
 3. Global logical resources (``{"db": 2}``) enforced by ``ResourceManagerWorkflow``.
 4. Fault isolation & Luigi's nostalgic ASCII execution summary box.
+5. Per-task retries + checkpoint resumption from Temporal Heartbeat details.
+6. Cascading Merkle-hashed target versioning (invalidating only affected branches).
 
 Run directly with zero external infrastructure (ephemeral local server)::
 
@@ -19,7 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 import tempfile
@@ -32,6 +34,7 @@ from temporal_luigi import (
     DEFAULT_RESOURCE_MANAGER_ID,
     LocalTarget,
     LuigiTask,
+    TaskConfig,
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
@@ -60,7 +63,7 @@ class ExtractRawData(LuigiTask):
 class EnrichOrders(LuigiTask):
     date: str
     work_dir: str
-    resources: dict[str, int] = field(default_factory=lambda: {"db": 1})
+    config = TaskConfig(resources={"db": 1})
 
     def requires(self) -> LuigiTask:
         return ExtractRawData(date=self.date, work_dir=self.work_dir)
@@ -69,18 +72,19 @@ class EnrichOrders(LuigiTask):
         return LocalTarget(f"{self.work_dir}/orders_{self.date}.txt")
 
     def run(self) -> None:
-        raw = (
-            ExtractRawData(date=self.date, work_dir=self.work_dir).output().read_text()
-        )
+        raw = self.input().read_text()
+        self.set_status_message("Enriching orders")
+        self.set_progress_percentage(50.0)
         time.sleep(0.05)
         self.output().write_text(f"orders({raw.strip()})\n")
+        self.set_progress_percentage(100.0)
 
 
 @dataclass(frozen=True)
 class EnrichUsers(LuigiTask):
     date: str
     work_dir: str
-    resources: dict[str, int] = field(default_factory=lambda: {"db": 1})
+    config = TaskConfig(resources={"db": 1})
 
     def requires(self) -> LuigiTask:
         return ExtractRawData(date=self.date, work_dir=self.work_dir)
@@ -89,11 +93,12 @@ class EnrichUsers(LuigiTask):
         return LocalTarget(f"{self.work_dir}/users_{self.date}.txt")
 
     def run(self) -> None:
-        raw = (
-            ExtractRawData(date=self.date, work_dir=self.work_dir).output().read_text()
-        )
+        raw = self.input().read_text()
+        self.set_status_message("Enriching users")
+        self.set_progress_percentage(50.0)
         time.sleep(0.05)
         self.output().write_text(f"users({raw.strip()})\n")
+        self.set_progress_percentage(100.0)
 
 
 @dataclass(frozen=True)
@@ -101,20 +106,19 @@ class DailyReport(LuigiTask):
     date: str
     work_dir: str
 
-    def requires(self) -> list[LuigiTask]:
-        return [
-            EnrichOrders(date=self.date, work_dir=self.work_dir),
-            EnrichUsers(date=self.date, work_dir=self.work_dir),
-        ]
+    def requires(self) -> dict[str, LuigiTask]:
+        return {
+            "orders": EnrichOrders(date=self.date, work_dir=self.work_dir),
+            "users": EnrichUsers(date=self.date, work_dir=self.work_dir),
+        }
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/daily_report_{self.date}.txt")
 
     def run(self) -> None:
-        orders = (
-            EnrichOrders(date=self.date, work_dir=self.work_dir).output().read_text()
-        )
-        users = EnrichUsers(date=self.date, work_dir=self.work_dir).output().read_text()
+        inputs = self.input()
+        orders = inputs["orders"].read_text()
+        users = inputs["users"].read_text()
         self.output().write_text(f"report:\n{orders}{users}")
 
 
@@ -127,7 +131,7 @@ class DailyReport(LuigiTask):
 class ProcessPartition(LuigiTask):
     partition: str
     work_dir: str
-    resources: dict[str, int] = field(default_factory=lambda: {"db": 1})
+    config = TaskConfig(resources={"db": 1})
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/partition_{self.partition}.txt")
@@ -145,16 +149,18 @@ class DynamicPartitionRollup(LuigiTask):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/rollup_{self.date}.txt")
 
-    def run(self) -> Generator[Sequence[LuigiTask], None, None]:
+    def run(self) -> Generator[list[LuigiTask], list[LocalTarget], None]:
         # Discover partitions dynamically at runtime and yield them to Temporal!
         discovered = ["us-east", "eu-west", "ap-south"]
-        partition_tasks = [
+        self.set_status_message(f"Waiting for {len(discovered)} dynamic partitions")
+        partition_outputs = yield [
             ProcessPartition(partition=p, work_dir=self.work_dir) for p in discovered
         ]
-        yield partition_tasks
 
-        combined = "".join(t.output().read_text() for t in partition_tasks)
+        self.set_status_message("Combining partition outputs")
+        combined = "".join(target.read_text() for target in partition_outputs)
         self.output().write_text(combined)
+        self.set_progress_percentage(100.0)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +205,99 @@ class FinalDashboard(LuigiTask):
 
     def run(self) -> None:
         self.output().write_text("dashboard\n")
+
+
+# ---------------------------------------------------------------------------
+# 4. Per-Task Retries + Checkpoint / Resume from Temporal Heartbeats
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ResumableBatchJob(LuigiTask):
+    total_items: int
+    work_dir: str
+    config = TaskConfig(
+        max_attempts=3,
+        retry_initial_interval_seconds=0.05,
+        heartbeat_timeout_seconds=2,
+    )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/resumable_batch.json")
+
+    def run(self) -> None:
+        processed: list[int] = list(self.get_last_checkpoint(default=[]))
+        resumed_from = len(processed)
+
+        for idx in range(resumed_from, self.total_items):
+            processed.append(idx)
+            self.set_status_message(
+                f"Processed item {len(processed)}/{self.total_items}"
+            )
+            self.set_progress_percentage((len(processed) / self.total_items) * 100.0)
+            self.set_checkpoint(list(processed))
+            if resumed_from == 0 and len(processed) == 2:
+                time.sleep(0.15)
+                raise RuntimeError("Transient worker crash after item 2!")
+
+        self.output().write_json({"processed": processed, "resumed_from": resumed_from})
+
+
+# ---------------------------------------------------------------------------
+# 5. Cascading Merkle-Hashed Target Versioning
+# ---------------------------------------------------------------------------
+
+_SCHEMA_VERSION = "1"
+
+
+@dataclass(frozen=True)
+class VersionedExtract(LuigiTask):
+    work_dir: str
+    config: TaskConfig = field(
+        default_factory=lambda: TaskConfig(version=_SCHEMA_VERSION)
+    )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/ver_extract.json")
+
+    def run(self) -> None:
+        self.output().write_json({"schema": self.config.version})
+
+
+@dataclass(frozen=True)
+class StableReference(LuigiTask):
+    work_dir: str
+    config = TaskConfig(version="1")
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/ver_reference.json")
+
+    def run(self) -> None:
+        self.output().write_json({"ref": "v1"})
+
+
+@dataclass(frozen=True)
+class VersionedSummary(LuigiTask):
+    work_dir: str
+    config = TaskConfig(version="1")
+
+    def requires(self) -> dict[str, LuigiTask]:
+        return {
+            "extract": VersionedExtract(work_dir=self.work_dir),
+            "reference": StableReference(work_dir=self.work_dir),
+        }
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/ver_summary.json")
+
+    def run(self) -> None:
+        inputs = self.input()
+        self.output().write_json(
+            {
+                "extract_schema": inputs["extract"].read_json()["schema"],
+                "ref": inputs["reference"].read_json()["ref"],
+            }
+        )
 
 
 async def _run_demos(
@@ -255,6 +354,30 @@ async def _run_demos(
             summary3 = extract_summary_from_error(err)
             assert summary3 is not None
             print(summary3.format_ascii())
+
+        print("\n--- Demo 4: Per-task retries + checkpoint resume ---")
+        batch_task = ResumableBatchJob(total_items=5, work_dir=work_dir)
+        summary4 = await run_task(client, batch_task, task_queue=task_queue)
+        print(summary4.format_ascii())
+        print(f"Batch output: {batch_task.output().read_json()}")
+
+        print(
+            "\n--- Demo 5: Cascading target versioning (v1 -> bump extract to v2) ---"
+        )
+        global _SCHEMA_VERSION
+        _SCHEMA_VERSION = "1"
+        ver_root = VersionedSummary(work_dir=work_dir)
+        summary5a = await run_task(client, ver_root, task_queue=task_queue)
+        print("Initial v1 run:")
+        print(summary5a.format_ascii())
+
+        _SCHEMA_VERSION = "2"
+        summary5b = await run_task(client, ver_root, task_queue=task_queue)
+        print(
+            "After bumping VersionedExtract to v2 (StableReference stays ALREADY_DONE):"
+        )
+        print(summary5b.format_ascii())
+        print(f"Versioned output: {ver_root.output().read_json()}")
 
 
 def _parse_args() -> argparse.Namespace:
