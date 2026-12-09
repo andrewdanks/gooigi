@@ -58,6 +58,7 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Getting Started: getting-started.md
+  - Migrating from Luigi: migration-from-luigi.md
   - Architecture: architecture.md
   - CLI Reference: cli.md
   - API Reference: reference.md
