@@ -1,4 +1,10 @@
-# Gooigi
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/logo-light.svg" />
+    <img alt="Gooigi" src="docs/images/logo-light.svg" height="84" />
+  </picture>
+</p>
 
 A modern Python re-implementation of Spotify's **[Luigi](https://github.com/spotify/luigi)** backed by **[Temporal](https://github.com/temporalio/temporal)**.
 

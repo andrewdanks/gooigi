@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="goo-grad" x1="28" y1="14" x2="100" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#86efac" />
+      <stop offset="45%" stop-color="#22c55e" />
+      <stop offset="100%" stop-color="#047857" />
+    </linearGradient>
+  </defs>
+
+  <!-- Liquid metaball bridges connecting the 3 DAG nodes -->
+  <path
+    d="M 44 39
+       C 48 54, 41 66, 24 74
+       L 48 98
+       C 53 80, 57 74, 64 74
+       C 71 74, 75 80, 80 98
+       L 104 74
+       C 87 66, 80 54, 84 39 Z"
+    fill="url(#goo-grad)"
+  />
+  <circle cx="64" cy="34" r="22" fill="url(#goo-grad)" />
+  <circle cx="34" cy="90" r="20" fill="url(#goo-grad)" />
+  <circle cx="94" cy="90" r="20" fill="url(#goo-grad)" />
+
+  <!-- Subtle specular gel highlight -->
+  <path
+    d="M 50 26 A 15 15 0 0 1 65 18"
+    stroke="#ffffff"
+    stroke-width="4"
+    stroke-linecap="round"
+    opacity="0.45"
+  />
+
+  <!-- Inner node cores -->
+  <circle cx="64" cy="34" r="6.5" fill="#ecfdf5" opacity="0.92" />
+  <circle cx="34" cy="90" r="5.5" fill="#ecfdf5" opacity="0.88" />
+  <circle cx="94" cy="90" r="5.5" fill="#ecfdf5" opacity="0.88" />
+</svg>

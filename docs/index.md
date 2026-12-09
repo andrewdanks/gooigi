@@ -1,4 +1,5 @@
-# Gooigi
+![Gooigi](images/logo-light.svg#only-light){ width="340" }
+![Gooigi](images/logo-dark.svg#only-dark){ width="340" }
 
 A modern Python re-implementation of Spotify's **[Luigi](https://github.com/spotify/luigi)** backed by **[Temporal](https://github.com/temporalio/temporal)**.
 

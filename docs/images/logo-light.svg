@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 128" fill="none">
+  <defs>
+    <linearGradient id="goo-grad" x1="28" y1="14" x2="100" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#86efac" />
+      <stop offset="45%" stop-color="#22c55e" />
+      <stop offset="100%" stop-color="#047857" />
+    </linearGradient>
+    <linearGradient id="wordmark-green" x1="140" y1="24" x2="275" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22c55e" />
+      <stop offset="100%" stop-color="#047857" />
+    </linearGradient>
+  </defs>
+
+  <!-- Gooigi Metaball DAG mark -->
+  <g>
+    <path
+      d="M 44 39 C 48 54, 41 66, 24 74 L 48 98 C 53 80, 57 74, 64 74 C 71 74, 75 80, 80 98 L 104 74 C 87 66, 80 54, 84 39 Z"
+      fill="url(#goo-grad)"
+    />
+    <circle cx="64" cy="34" r="22" fill="url(#goo-grad)" />
+    <circle cx="34" cy="90" r="20" fill="url(#goo-grad)" />
+    <circle cx="94" cy="90" r="20" fill="url(#goo-grad)" />
+    <path d="M 50 26 A 15 15 0 0 1 65 18" stroke="#ffffff" stroke-width="4" stroke-linecap="round" opacity="0.45" />
+    <circle cx="64" cy="34" r="6.5" fill="#ecfdf5" opacity="0.92" />
+    <circle cx="34" cy="90" r="5.5" fill="#ecfdf5" opacity="0.88" />
+    <circle cx="94" cy="90" r="5.5" fill="#ecfdf5" opacity="0.88" />
+  </g>
+
+  <!-- Wordmark + Tagline (Light theme) -->
+  <text
+    x="138"
+    y="76"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif"
+    font-size="62"
+    font-weight="800"
+    letter-spacing="-2"
+  >
+    <tspan fill="url(#wordmark-green)">Goo</tspan><tspan fill="#0f172a">igi</tspan>
+  </text>
+  <text
+    x="141"
+    y="104"
+    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif"
+    font-size="16.5"
+    font-weight="500"
+    letter-spacing="0.1"
+    fill="#475569"
+  >Durable, Dynamic Python DAGs</text>
+</svg>
