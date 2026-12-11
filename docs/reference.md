@@ -23,6 +23,7 @@
     options:
       members:
         - TaskStatus
+        - RunResult
         - TaskOutcome
         - TaskNodeSnapshot
         - DAGEdge

@@ -74,12 +74,12 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-## Dynamic `yield` Dependencies
+## Dynamic `yield` Dependencies & `async def` Tasks
 
-If dependencies are only known at runtime, make `run()` a generator and `yield` a `Task` or `list[Task]`:
+If dependencies are only known at runtime, make `run()` a sync or `async def` generator and `yield` a `Task` or `list[Task]`. Just like classic Luigi, yielding unmet dependencies releases both the worker activity slot and any held logical resource leases (marking the task `PENDING_DYNAMIC`) while the yielded tasks execute, then resumes and fast-forwards already-resolved yields:
 
 ```python
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from gooigi import LocalTarget, Task
 
@@ -92,7 +92,7 @@ class ProcessPartition(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/part_{self.partition}.txt")
 
-    def run(self) -> None:
+    async def run(self) -> None:
         self.output().write_text(f"done:{self.partition}\n")
 
 
@@ -103,7 +103,7 @@ class DynamicRollup(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/rollup.txt")
 
-    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
+    async def run(self) -> AsyncGenerator[list[Task], list[LocalTarget]]:
         outputs = yield [
             ProcessPartition(partition=p, work_dir=self.work_dir)
             for p in ("us-east", "eu-west", "ap-south")
@@ -111,6 +111,8 @@ class DynamicRollup(Task):
         combined = "".join(target.read_text() for target in outputs)
         self.output().write_text(combined)
 ```
+
+`requires()` (paired with `await self.ainput()`), `complete()`, and custom `Target` methods (`exists()`, `version_matches()`, `record_version()`) also support `async def`.
 
 ## Global Logical Resources
 

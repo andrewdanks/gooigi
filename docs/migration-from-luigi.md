@@ -206,8 +206,10 @@ One of the biggest behavioral shifts when moving off classic Luigi is **how and 
    - Note that Gooigi's automatic background heartbeat loop keeps heartbeating while the worker process is alive — it detects worker crashes/OOMs, not deadlocked threads inside user code.
    - For tasks that use non-thread-safe native libraries, spawn external CLI tools (`dbt`, `spark-submit`, `ffmpeg`), or require hard `SIGKILL` termination on timeout, run them via `subprocess.run(..., timeout=...)` inside `run()`.
 
-4. **Separate queues for heavy dynamic `yield` fan-ins**
-   - A generator task holds an activity slot while awaiting `yield [...]`. For deep recursive or high fan-in pipelines, route parent generator tasks and leaf tasks to separate `task_queue`s (e.g., `"orchestration"` vs. `"compute"`) so waiting parents cannot starve leaf work on a small worker pool.
+4. **Dynamic `yield` releases slots automatically (matching Luigi)**
+   - Just like classic Luigi, yielding unmet dynamic dependencies closes the generator, releases both the worker activity slot and any held `ResourceManagerWorkflow` lease (marking the parent `PENDING_DYNAMIC`), and re-enters `run()` once the yielded dependencies finish.
+   - Keep pre-`yield` logic idempotent and deterministic (or save intermediate state with `set_checkpoint()` / `get_last_checkpoint()`, which Gooigi carries durably across yield waves).
+   - You can also write `async def run(self)` (including `async def` + `yield` async generators), `async def requires(self)` (with `await self.ainput()`), and `async def complete(self)` / async `Target.exists()` to run async I/O directly on the worker event loop.
 
 ## Production Pain Points Solved Along the Way
 

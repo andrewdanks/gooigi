@@ -6,16 +6,35 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from gooigi.spec import TaskSpec
+
 
 class TaskStatus(StrEnum):
     """Lifecycle status of a single task in a DAG execution."""
 
     PENDING = "PENDING"
+    PENDING_DYNAMIC = "PENDING_DYNAMIC"
     RUNNING = "RUNNING"
     ALREADY_DONE = "ALREADY_DONE"
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
     UPSTREAM_FAILED = "UPSTREAM_FAILED"
+
+
+@dataclass
+class RunResult:
+    """Result returned by the ``run`` activity.
+
+    When a task dynamically yields dependencies that have not yet been resolved,
+    the activity closes the generator and returns ``done=False`` with
+    ``yielded_deps`` so both the Temporal worker activity slot and any logical
+    resource lease are released while ``DAGWorkflow`` executes the yielded
+    dependencies.
+    """
+
+    done: bool = True
+    yielded_deps: list[TaskSpec] = field(default_factory=list)
+    progress: dict[str, Any] | None = None
 
 
 @dataclass
@@ -125,6 +144,7 @@ def format_execution_summary(summary: ExecutionSummary) -> str:
     failed = summary.tasks_by_status(TaskStatus.FAILED)
     upstream_failed = summary.tasks_by_status(TaskStatus.UPSTREAM_FAILED)
     running = summary.tasks_by_status(TaskStatus.RUNNING)
+    pending_dynamic = summary.tasks_by_status(TaskStatus.PENDING_DYNAMIC)
     pending = summary.tasks_by_status(TaskStatus.PENDING)
 
     lines: list[str] = [header, ""]
@@ -143,6 +163,11 @@ def format_execution_summary(summary: ExecutionSummary) -> str:
     if running:
         lines.append(f"* {len(running)} RUNNING:")
         for outcome in running:
+            lines.append(f"    - {outcome.task_id}")
+
+    if pending_dynamic:
+        lines.append(f"* {len(pending_dynamic)} PENDING_DYNAMIC:")
+        for outcome in pending_dynamic:
             lines.append(f"    - {outcome.task_id}")
 
     if pending:
@@ -164,7 +189,7 @@ def format_execution_summary(summary: ExecutionSummary) -> str:
     lines.append("")
     if failed or upstream_failed:
         lines.append("This progress looks :( because there were failed tasks")
-    elif running or pending:
+    elif running or pending or pending_dynamic:
         lines.append("This progress is still in flight...")
     else:
         lines.append(

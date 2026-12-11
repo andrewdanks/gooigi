@@ -441,6 +441,7 @@
     flex-shrink: 0;
   }
   .dot-RUNNING { background: var(--status-running); box-shadow: 0 0 0 3px var(--status-running-bg); animation: pulse 1.6s infinite; }
+  .dot-PENDING_DYNAMIC { background: var(--dynamic); box-shadow: 0 0 0 3px var(--dynamic-bg); animation: pulse 1.6s infinite; }
   .dot-COMPLETED, .dot-SUCCEEDED { background: var(--status-succeeded); }
   .dot-ALREADY_DONE { background: var(--status-already); }
   .dot-PENDING { background: var(--status-pending); }
@@ -464,6 +465,7 @@
     white-space: nowrap;
   }
   .badge-RUNNING { background: var(--status-running-bg); color: var(--status-running); }
+  .badge-PENDING_DYNAMIC { background: var(--dynamic-bg); color: var(--dynamic); }
   .badge-COMPLETED, .badge-SUCCEEDED { background: var(--status-succeeded-bg); color: var(--status-succeeded); }
   .badge-ALREADY_DONE { background: var(--status-already-bg); color: var(--status-already); }
   .badge-PENDING { background: var(--status-pending-bg); color: var(--status-pending); }
@@ -649,6 +651,7 @@
     width: 4px;
   }
   .stripe-RUNNING { background: var(--status-running); }
+  .stripe-PENDING_DYNAMIC { background: var(--dynamic); }
   .stripe-SUCCEEDED { background: var(--status-succeeded); }
   .stripe-ALREADY_DONE { background: var(--status-already); }
   .stripe-PENDING { background: var(--status-pending); }
@@ -1897,7 +1900,7 @@ function renderRunDetail(autoFit = false) {
   }
   document.getElementById('cancelRunBtn').style.display = d.status === 'RUNNING' ? 'inline-flex' : 'none';
 
-  const statusOrder = ['RUNNING', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
+  const statusOrder = ['RUNNING', 'PENDING_DYNAMIC', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
   const pillsHtml = statusOrder
     .filter(st => (d.counts?.[st] || 0) > 0)
     .map(st => `<span class="badge badge-${st}">${st}: ${d.counts[st]}</span>`)
@@ -2637,7 +2640,7 @@ function renderTaskTable() {
   const d = state.runDetail;
   if (!d) return;
 
-  const statuses = ['', 'RUNNING', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
+  const statuses = ['', 'RUNNING', 'PENDING_DYNAMIC', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
   document.getElementById('taskStatusFilters').innerHTML = statuses
     .filter(st => !st || (d.counts?.[st] || 0) > 0)
     .map(st => `<button class="chip ${state.taskStatusFilter === st ? 'active' : ''}" onclick="setTaskStatusFilter('${st}')">${st || 'All'}</button>`)

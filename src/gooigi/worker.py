@@ -27,6 +27,7 @@ def create_worker(
     *,
     include_workflows: bool = True,
     heartbeat_interval_seconds: float = 5.0,
+    max_concurrent_activities: int | None = None,
 ) -> Worker:
     """Create a Temporal `Worker` configured for Gooigi.
 
@@ -47,6 +48,7 @@ def create_worker(
             activities.run,
             activities.acquire_resources,
         ],
+        max_concurrent_activities=max_concurrent_activities,
     )
 
 
@@ -121,6 +123,7 @@ async def run_task(
     max_attempts: int = 1,
     activity_timeout_seconds: int = 3600,
     heartbeat_timeout_seconds: int = 30,
+    max_dynamic_waves: int = 100,
 ) -> ExecutionSummary:
     """Execute a `Task` DAG via `DAGWorkflow`.
 
@@ -139,6 +142,7 @@ async def run_task(
             max_attempts=max_attempts,
             activity_timeout_seconds=activity_timeout_seconds,
             heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+            max_dynamic_waves=max_dynamic_waves,
         ),
         id=wf_id,
         task_queue=task_queue,

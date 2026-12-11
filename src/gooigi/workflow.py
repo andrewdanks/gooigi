@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 import hashlib
 import json
+from typing import Any
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -16,6 +17,7 @@ from gooigi.models import (
     DAGEdge,
     DAGSnapshot,
     ExecutionSummary,
+    RunResult,
     TaskNodeSnapshot,
     TaskOutcome,
     TaskStatus,
@@ -33,6 +35,7 @@ class DAGRunInput:
     max_attempts: int = 1
     activity_timeout_seconds: int = 3600
     heartbeat_timeout_seconds: int = 30
+    max_dynamic_waves: int = 100
 
 
 def _format_activity_error(err: ActivityError) -> str:
@@ -86,8 +89,11 @@ class DAGWorkflow:
       so bumping an upstream task's version automatically invalidates downstream
       outputs while leaving untouched branches ``ALREADY_DONE``.
     * Diamond deduplication: shared upstream tasks run at most once per DAG run.
-    * Dynamic dependencies: tasks may ``yield`` new dependencies mid-``run()``
-      via the ``add_dynamic_deps`` Workflow Update (with cycle validation).
+    * Dynamic dependencies: tasks may ``yield`` new dependencies mid-``run()``;
+      the activity returns ``RunResult(done=False, yielded_deps=...)`` so both
+      the worker activity slot and any held logical resources are released
+      (marking the parent ``PENDING_DYNAMIC``) while yielded dependencies run
+      with cycle validation, then resumes the parent on completion.
     * Fault isolation: independent branches continue even when a sibling fails.
     * Live observability: ``get_summary`` Query + live Temporal UI Current Details.
     """
@@ -112,6 +118,7 @@ class DAGWorkflow:
         self._max_attempts: int = config.max_attempts
         self._activity_timeout_seconds: int = config.activity_timeout_seconds
         self._heartbeat_timeout_seconds: int = config.heartbeat_timeout_seconds
+        self._max_dynamic_waves: int = config.max_dynamic_waves
 
     @workflow.run
     async def run(self, config: DAGRunInput) -> ExecutionSummary:
@@ -378,48 +385,58 @@ class DAGWorkflow:
                 self._set_outcome(task_id, TaskStatus.UPSTREAM_FAILED)
                 return False
 
-        # 3. Acquire optional logical resources and execute run().
-        self._set_outcome(task_id, TaskStatus.RUNNING)
+        # 3. Execute run() across dynamic yield waves, releasing both Temporal
+        #    worker activity slots and logical resource leases whenever the task
+        #    suspends on newly yielded dependencies.
         run_queue = (
             cfg.task_queue
             if cfg.task_queue != "default"
             else workflow.info().task_queue
         )
-        lease_id = f"{workflow.info().workflow_id}:{task_id}"
-        acquired = False
+        resolved_dep_ids: list[str] = []
+        resolved_dep_set: set[str] = set()
+        prior_progress: dict[str, Any] | None = None
+        wave = 0
 
-        try:
-            if cfg.resources and self._resource_manager_id:
-                await workflow.execute_activity(
-                    "acquire_resources",
-                    args=[self._resource_manager_id, lease_id, cfg.resources],
-                    activity_id=f"acquire:{task_id}",
-                    start_to_close_timeout=timedelta(
-                        seconds=self._activity_timeout_seconds
+        while True:
+            self._set_outcome(task_id, TaskStatus.RUNNING)
+            wave_suffix = "" if wave == 0 else f"#w{wave}"
+            lease_id = f"{workflow.info().workflow_id}:{task_id}#w{wave}"
+            acquired = False
+
+            try:
+                if cfg.resources and self._resource_manager_id:
+                    await workflow.execute_activity(
+                        "acquire_resources",
+                        args=[self._resource_manager_id, lease_id, cfg.resources],
+                        activity_id=f"acquire:{task_id}{wave_suffix}",
+                        start_to_close_timeout=timedelta(
+                            seconds=self._activity_timeout_seconds
+                        ),
+                        heartbeat_timeout=timedelta(
+                            seconds=self._heartbeat_timeout_seconds
+                        ),
+                        retry_policy=RetryPolicy(maximum_attempts=3),
+                        summary=f"acquire {cfg.resources} for {label}",
+                    )
+                    acquired = True
+
+                run_result: RunResult = await workflow.execute_activity(
+                    "run",
+                    args=[spec, effective_version, resolved_dep_ids, prior_progress],
+                    activity_id=f"run:{task_id}{wave_suffix}",
+                    task_queue=run_queue,
+                    start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
+                    heartbeat_timeout=timedelta(seconds=task_heartbeat_timeout_seconds),
+                    retry_policy=run_retry_policy,
+                    result_type=RunResult,
+                    summary=(
+                        f"run {label}"
+                        if wave == 0
+                        else f"run {label} (wave {wave + 1})"
                     ),
-                    heartbeat_timeout=timedelta(
-                        seconds=self._heartbeat_timeout_seconds
-                    ),
-                    retry_policy=RetryPolicy(maximum_attempts=3),
-                    summary=f"acquire {cfg.resources} for {label}",
                 )
-                acquired = True
-
-            await workflow.execute_activity(
-                "run",
-                args=[spec, effective_version],
-                activity_id=f"run:{task_id}",
-                task_queue=run_queue,
-                start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
-                heartbeat_timeout=timedelta(seconds=task_heartbeat_timeout_seconds),
-                retry_policy=run_retry_policy,
-                summary=f"run {label}",
-            )
-        except ActivityError as err:
-            cause = err.cause
-            if isinstance(cause, ApplicationError) and cause.type == "UpstreamFailed":
-                self._set_outcome(task_id, TaskStatus.UPSTREAM_FAILED, cause.message)
-            else:
+            except ActivityError as err:
                 error_msg = _format_activity_error(err)
                 workflow.logger.warning("Task %s failed: %s", task_id, error_msg)
                 self._set_outcome(
@@ -428,44 +445,69 @@ class DAGWorkflow:
                     error_msg,
                     _format_activity_traceback(err),
                 )
-            return False
-        finally:
-            if acquired and self._resource_manager_id:
-                rm_handle = workflow.get_external_workflow_handle(
-                    self._resource_manager_id
+                return False
+            finally:
+                if acquired and self._resource_manager_id:
+                    rm_handle = workflow.get_external_workflow_handle(
+                        self._resource_manager_id
+                    )
+                    await rm_handle.signal("release", lease_id)
+
+            if run_result.done:
+                break
+
+            if run_result.progress is not None:
+                prior_progress = run_result.progress
+
+            yielded_deps = run_result.yielded_deps
+            for dep in yielded_deps:
+                dep_id = dep.task_id()
+                if self._would_create_cycle(task_id, dep_id):
+                    msg = (
+                        "Cycle detected while adding dynamic dependency: "
+                        f"{task_id} -> {dep_id}"
+                    )
+                    workflow.logger.warning(msg)
+                    self._set_outcome(task_id, TaskStatus.FAILED, msg)
+                    return False
+
+            for dep in yielded_deps:
+                dep_id = dep.task_id()
+                if dep_id not in self._in_flight:
+                    self._dynamic_tasks.add(dep_id)
+                self._specs.setdefault(dep_id, dep)
+                self._labels.setdefault(dep_id, dep.display_name())
+                self._edges.setdefault(task_id, set()).add(dep_id)
+                self._dynamic_edges.add((task_id, dep_id))
+
+            wave += 1
+            if wave > self._max_dynamic_waves:
+                msg = (
+                    f"Task {task_id} exceeded max_dynamic_waves "
+                    f"({self._max_dynamic_waves}); check for non-deterministic dynamic yields"
                 )
-                await rm_handle.signal("release", lease_id)
+                workflow.logger.warning(msg)
+                self._set_outcome(task_id, TaskStatus.FAILED, msg)
+                return False
+
+            self._set_outcome(task_id, TaskStatus.PENDING_DYNAMIC)
+            dep_results = await asyncio.gather(*(self._ensure(d) for d in yielded_deps))
+            if not all(dep_results):
+                self._set_outcome(
+                    task_id,
+                    TaskStatus.UPSTREAM_FAILED,
+                    f"Dynamic dependency failed for {task_id}",
+                )
+                return False
+
+            for dep in yielded_deps:
+                dep_id = dep.task_id()
+                if dep_id not in resolved_dep_set:
+                    resolved_dep_set.add(dep_id)
+                    resolved_dep_ids.append(dep_id)
 
         self._set_outcome(task_id, TaskStatus.SUCCEEDED)
         return True
-
-    @workflow.update
-    async def add_dynamic_deps(self, parent_id: str, deps: list[TaskSpec]) -> bool:
-        """Schedule dynamic dependencies yielded mid-``run()`` by ``parent_id``."""
-        for dep in deps:
-            dep_id = dep.task_id()
-            if dep_id not in self._in_flight:
-                self._dynamic_tasks.add(dep_id)
-            self._specs.setdefault(dep_id, dep)
-            self._labels.setdefault(dep_id, dep.display_name())
-            self._edges.setdefault(parent_id, set()).add(dep_id)
-            self._dynamic_edges.add((parent_id, dep_id))
-
-        if not deps:
-            return True
-
-        self._update_current_details()
-        results = await asyncio.gather(*(self._ensure(d) for d in deps))
-        return all(results)
-
-    @add_dynamic_deps.validator
-    def validate_dynamic_deps(self, parent_id: str, deps: list[TaskSpec]) -> None:
-        for dep in deps:
-            dep_id = dep.task_id()
-            if self._would_create_cycle(parent_id, dep_id):
-                raise ValueError(
-                    f"Cycle detected while adding dynamic dependency: {parent_id} -> {dep_id}"
-                )
 
     @workflow.query
     def get_summary(self) -> ExecutionSummary:

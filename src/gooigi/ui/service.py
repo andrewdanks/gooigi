@@ -100,11 +100,12 @@ def _status_name(status: WorkflowExecutionStatus | None) -> str:
 
 
 def _parse_lease_id(lease_id: str) -> tuple[str | None, str]:
-    """Split ``<workflow_id>:<module.Class:hash>`` into ``(workflow_id, task_id)``."""
-    if lease_id.count(":") >= 2:
-        wf_id, task_id = lease_id.split(":", 1)
+    """Split ``<workflow_id>:<module.Class:hash>[#wN]`` into ``(workflow_id, task_id)``."""
+    base = lease_id.split("#", 1)[0]
+    if base.count(":") >= 2:
+        wf_id, task_id = base.split(":", 1)
         return wf_id, task_id
-    return None, lease_id
+    return None, base
 
 
 def _friendly_title_from_wf_id(wf_id: str) -> str:
@@ -486,7 +487,7 @@ class GooigiInspector:
                 act_started_attr = ev.activity_task_started_event_attributes
                 tid_opt = scheduled_run.get(act_started_attr.scheduled_event_id)
                 if tid_opt is not None:
-                    if ev_time:
+                    if ev_time and tid_opt not in started_at:
                         started_at[tid_opt] = ev_time
                     statuses[tid_opt] = TaskStatus.RUNNING
 
@@ -511,9 +512,27 @@ class GooigiInspector:
                             finished_at[tid] = ev_time
                 elif sched_id in scheduled_run:
                     tid = scheduled_run[sched_id]
-                    statuses[tid] = TaskStatus.SUCCEEDED
-                    if ev_time:
-                        finished_at[tid] = ev_time
+                    res = await self._decode_payloads(comp_attr.result.payloads)
+                    if (
+                        res
+                        and isinstance(res[0], Mapping)
+                        and res[0].get("done") is False
+                    ):
+                        statuses[tid] = TaskStatus.PENDING_DYNAMIC
+                        raw_deps = res[0].get("yielded_deps")
+                        if isinstance(raw_deps, list):
+                            for raw_dep in raw_deps:
+                                dep_spec = _parse_spec_dict(raw_dep)
+                                if dep_spec is not None:
+                                    dep_id = dep_spec.task_id()
+                                    if dep_id not in specs:
+                                        dynamic_tasks.add(dep_id)
+                                    _register_spec(dep_spec)
+                                    edge_flags[(tid, dep_id)] = True
+                    else:
+                        statuses[tid] = TaskStatus.SUCCEEDED
+                        if ev_time:
+                            finished_at[tid] = ev_time
 
             elif ev_type == "activity_task_failed_event_attributes":
                 fail_attr = ev.activity_task_failed_event_attributes
@@ -553,27 +572,6 @@ class GooigiInspector:
                         error_tracebacks[tid_opt] = tb
                     if ev_time:
                         finished_at[tid_opt] = ev_time
-
-            elif ev_type == "workflow_execution_update_accepted_event_attributes":
-                upd_attr = ev.workflow_execution_update_accepted_event_attributes
-                if upd_attr.accepted_request.input.name == "add_dynamic_deps":
-                    args = await self._decode_payloads(
-                        upd_attr.accepted_request.input.args.payloads
-                    )
-                    if (
-                        len(args) >= 2
-                        and isinstance(args[0], str)
-                        and isinstance(args[1], list)
-                    ):
-                        parent_id = args[0]
-                        for raw_dep in args[1]:
-                            dep_spec = _parse_spec_dict(raw_dep)
-                            if dep_spec is not None:
-                                dep_id = dep_spec.task_id()
-                                if dep_id not in specs:
-                                    dynamic_tasks.add(dep_id)
-                                _register_spec(dep_spec)
-                                edge_flags[(parent_id, dep_id)] = True
 
             elif ev_type == "workflow_execution_completed_event_attributes":
                 wf_comp_attr = ev.workflow_execution_completed_event_attributes
@@ -678,10 +676,10 @@ class GooigiInspector:
             act_id: str = pa.activity_id
             act_type: str = pa.activity_type.name
             if act_id.startswith("run:"):
-                task_id = act_id[len("run:") :]
+                task_id = act_id[len("run:") :].split("#", 1)[0]
                 phase = "running"
             elif act_id.startswith("acquire:"):
-                task_id = act_id[len("acquire:") :]
+                task_id = act_id[len("acquire:") :].split("#", 1)[0]
                 phase = "acquiring_resources"
             else:
                 continue

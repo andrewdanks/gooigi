@@ -8,10 +8,20 @@ serialization, or replay semantics.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import inspect
 import json
 import os
 from pathlib import Path
@@ -50,15 +60,27 @@ class Target(ABC):
     """Represents a materialized output produced by a :class:`Task`."""
 
     @abstractmethod
-    def exists(self) -> bool:
-        """Return ``True`` if the target already exists and the task can be skipped."""
+    def exists(self) -> bool | Awaitable[bool]:
+        """Return ``True`` if the target already exists and the task can be skipped.
 
-    def version_matches(self, expected_version: str) -> bool:
-        """Return ``True`` if this target exists and matches ``expected_version``."""
+        Subclasses may implement this as either a regular ``def`` or an
+        ``async def`` method.
+        """
+
+    def version_matches(self, expected_version: str) -> bool | Awaitable[bool]:
+        """Return ``True`` if this target exists and matches ``expected_version``.
+
+        Subclasses may implement this as either a regular ``def`` or an
+        ``async def`` method.
+        """
         return self.exists()
 
-    def record_version(self, version: str) -> None:  # noqa: B027
-        """Persist ``version`` metadata for this target (optional no-op by default)."""
+    def record_version(self, version: str) -> Awaitable[None] | None:  # noqa: B027
+        """Persist ``version`` metadata for this target (optional no-op by default).
+
+        Subclasses may implement this as either a regular ``def`` or an
+        ``async def`` method.
+        """
 
 
 @dataclass(frozen=True)
@@ -183,15 +205,64 @@ def _iter_targets(target: Any) -> Iterator[Target]:
     )
 
 
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
 def _targets_complete(target: Any, expected_version: str | None = None) -> bool:
     if target is None:
         return False
     targets = list(_iter_targets(target))
     if not targets:
         return False
-    if expected_version is None:
-        return all(t.exists() for t in targets)
-    return all(t.version_matches(expected_version) for t in targets)
+    for t in targets:
+        res = (
+            t.exists()
+            if expected_version is None
+            else t.version_matches(expected_version)
+        )
+        if inspect.isawaitable(res):
+            if inspect.iscoroutine(res):
+                res.close()
+            raise TypeError(
+                f"{type(t).__name__} has an async completion check; "
+                "await it via Gooigi's async execution path"
+            )
+        if not res:
+            return False
+    return True
+
+
+async def _targets_complete_async(
+    target: Any, expected_version: str | None = None
+) -> bool:
+    if target is None:
+        return False
+    targets = list(_iter_targets(target))
+    if not targets:
+        return False
+    for t in targets:
+        res = (
+            t.exists()
+            if expected_version is None
+            else t.version_matches(expected_version)
+        )
+        if not bool(await _maybe_await(res)):
+            return False
+    return True
+
+
+def _targets_have_async_check(target: Any, expected_version: str | None = None) -> bool:
+    for t in _iter_targets(target):
+        if inspect.iscoroutinefunction(t.exists):
+            return True
+        if expected_version is not None and inspect.iscoroutinefunction(
+            t.version_matches
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -221,8 +292,18 @@ class Task:
 
     config: TaskConfig = TaskConfig()
 
-    def requires(self) -> Task | Sequence[Task] | Mapping[str, Task]:
-        """Return upstream task(s) that must complete before this task runs."""
+    def requires(
+        self,
+    ) -> (
+        Task
+        | Sequence[Task]
+        | Mapping[str, Task]
+        | Awaitable[Task | Sequence[Task] | Mapping[str, Task]]
+    ):
+        """Return upstream task(s) that must complete before this task runs.
+
+        May be overridden as either a synchronous ``def`` or an ``async def`` method.
+        """
         return []
 
     def output(self) -> TaskOutput:
@@ -231,22 +312,48 @@ class Task:
 
     def input(self) -> Any:
         """Return the ``output()``(s) of ``self.requires()``, preserving structure."""
-        return resolve_task_outputs(self.requires())
+        deps = self.requires()
+        if inspect.isawaitable(deps):
+            if inspect.iscoroutine(deps):
+                deps.close()
+            raise TypeError(
+                f"{type(self).__name__}.requires() is async; "
+                "use `await self.ainput()` instead of `self.input()`"
+            )
+        return resolve_task_outputs(deps)
 
-    def complete(self) -> bool:
-        """Return ``True`` if all declared outputs already exist."""
+    async def ainput(self) -> Any:
+        """Async variant of :meth:`input`, supporting both sync and ``async def requires()``."""
+        deps = await _maybe_await(self.requires())
+        return resolve_task_outputs(deps)
+
+    def complete(self) -> bool | Awaitable[bool]:
+        """Return ``True`` if all declared outputs already exist.
+
+        May be overridden as either a synchronous ``def`` or an ``async def`` method.
+        """
         return _targets_complete(self.output())
 
-    def complete_for_version(self, expected_version: str | None) -> bool:
+    def complete_for_version(
+        self, expected_version: str | None
+    ) -> bool | Awaitable[bool]:
         """Return ``True`` if outputs exist and match ``expected_version``."""
         if expected_version is None:
             return self.complete()
         return _targets_complete(self.output(), expected_version=expected_version)
 
-    def record_output_version(self, version: str) -> None:
+    def record_output_version(self, version: str) -> Awaitable[None] | None:
         """Stamp ``version`` metadata onto all declared output targets."""
         for target in _iter_targets(self.output()):
-            target.record_version(version)
+            res = target.record_version(version)
+            if inspect.isawaitable(res):
+                if inspect.iscoroutine(res):
+                    res.close()
+                raise TypeError(
+                    f"{type(target).__name__}.record_version() is async; "
+                    "await it via Gooigi's async execution path"
+                )
+        return None
 
     def set_status_message(self, message: str) -> None:
         """Report a live status message (surfaced via Temporal Activity Heartbeats)."""
@@ -282,10 +389,20 @@ class Task:
 
     def run(
         self,
-    ) -> Generator[Task | Sequence[Task] | Mapping[str, Task], Any, None] | None:
+    ) -> (
+        Generator[Task | Sequence[Task] | Mapping[str, Task], Any, None]
+        | AsyncGenerator[Task | Sequence[Task] | Mapping[str, Task], Any]
+        | Coroutine[Any, Any, None]
+        | None
+    ):
         """Execute the task, optionally yielding dynamic upstream dependencies.
 
-        Yielded dependencies send back their ``output()`` targets matching the
-        structure yielded (e.g. ``a_out, b_out = yield [TaskA(...), TaskB(...)]``).
+        May be overridden as a synchronous function, synchronous generator,
+        ``async def`` coroutine, or ``async def`` async generator.
+
+        Yielded dependencies release the worker activity slot and any held
+        logical resources while ``DAGWorkflow`` runs them, then resume the task
+        and send back their ``output()`` targets matching the yielded structure
+        (e.g. ``a_out, b_out = yield [TaskA(...), TaskB(...)]``).
         """
         return None

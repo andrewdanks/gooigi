@@ -10,7 +10,7 @@ Gooigi maps each classic Luigi concept onto an idiomatic Temporal durable execut
 | Task identity & wire format | `TaskSpec` + deterministic SHA-256 `task_id()` | `gooigi.spec` |
 | User I/O & code execution | `GooigiActivities` (`is_complete`, `requires`, `run`) | `gooigi.activities` |
 | DAG interpreter & diamond dedup | `DAGWorkflow` (`_in_flight` deduplication + backward pruning) | `gooigi.workflow` |
-| Dynamic `yield` dependencies | `@workflow.update` (`add_dynamic_deps`) + cycle-detecting validator | `gooigi.workflow` |
+| Dynamic `yield` dependencies | Slot-releasing yield waves (`RunResult` + `PENDING_DYNAMIC` + cycle validation) | `gooigi.workflow` |
 | Live progress & ASCII summary | `@workflow.query` (`get_summary`, `get_dag_snapshot`) + `format_execution_summary()` | `gooigi.models` |
 | Global `resources = {"db": 2}` | `ResourceManagerWorkflow` Entity Workflow + Continue-As-New | `gooigi.resources` |
 | Worker routing (`task_queue="gpu"`) | Activity `task_queue` routing across worker pools | `gooigi.worker` |
@@ -28,8 +28,8 @@ flowchart TD
     FanOut --> Acquire["Activity: acquire_resources (optional)"]
     Acquire --> RM["ResourceManagerWorkflow (Entity Workflow)"]
     Acquire --> Run["Activity: run"]
-    Run -->|yield deps| Update["Update: add_dynamic_deps (cycle validator)"]
-    Update --> WF
+    Run -->|RunResult(done=False, deps)| ReleaseYield["Release slot & resource lease (PENDING_DYNAMIC)"]
+    ReleaseYield --> WF
     Run -->|finally| Release["Signal: release(lease_id)"]
     Release --> RM
 ```
@@ -57,10 +57,10 @@ Understanding **what Gooigi guarantees** — and where its deliberate simplifica
 !!! warning "Best-effort bookmarks, not transactional commits"
     `activity.heartbeat()` is **asynchronous and throttled** by Temporal SDK Core (up to `min(heartbeat_timeout * 0.8, 60s)`). If a worker crashes or raises before the next throttled flush lands on the server, progress since the previous flush is lost. Only use heartbeat checkpoints with **idempotent** chunked work and **small cursors** (a few KB, well below Temporal's 2 MB payload limit) — never accumulating full datasets or non-idempotent side effects. If you need strict per-step durability, split steps into separate Activities or a Child Workflow with Continue-As-New.
 
-### Dynamic `yield` Dependencies
-- **Purpose**: Support runtime-discovered fan-outs and recursive graphs (e.g., dynamic partitions or `Fib(n)`) without static DAG parsing limitations.
-- **Guarantees**: `@add_dynamic_deps.validator` rejects cycles read-only before mutating workflow state; yielded tasks share `_in_flight` deduplication and send their `output()` targets directly back into the generator (`a, b = yield [...]`).
-- **Caveats**: The parent `run` activity stays open while awaiting yielded dependencies. If the worker restarts mid-yield, `run()` restarts from the top (so pre-`yield` logic must be idempotent). Route parent generator tasks and leaf tasks to separate `task_queue`s if deep fan-ins could exhaust a small worker pool's concurrent activity slots.
+### Dynamic `yield` Dependencies & `async def` Tasks
+- **Purpose**: Support runtime-discovered fan-outs and recursive graphs (e.g., dynamic partitions or `Fib(n)`) without static DAG parsing limitations, with both synchronous (`def`) and asynchronous (`async def`) task methods (`run`, `requires`, `complete`, and `Target` checks).
+- **Guarantees**: When a sync or async generator `run()` yields unmet dependencies, the activity closes the generator and returns `RunResult(done=False, yielded_deps=..., progress=...)` immediately — releasing **both** the Temporal worker activity slot and any held `ResourceManagerWorkflow` lease while marking the parent `PENDING_DYNAMIC`. `DAGWorkflow` validates against cycles before scheduling, deduplicates yielded tasks via `_in_flight`, carries `set_checkpoint()` / progress durably across yield waves, and fast-forwards already-resolved yields on resume (sending back their `output()` targets via `a, b = yield [...]`).
+- **Caveats**: Matching classic Luigi, code before a `yield` re-executes on resume after newly yielded dependencies finish (so pre-`yield` logic should be idempotent, deterministic, or guarded via `get_last_checkpoint()` / an upstream task). `DAGRunInput.max_dynamic_waves` (default `100`) bounds yield waves to catch accidental non-deterministic infinite yields.
 
 ### Global Logical Resources (`ResourceManagerWorkflow`)
 - **Purpose**: Enforce cluster-wide concurrency limits (`TaskConfig(resources={"postgres": 2, "gpu": 1})`) across independent DAG runs using Temporal's Entity Workflow pattern.
@@ -73,6 +73,6 @@ Understanding **what Gooigi guarantees** — and where its deliberate simplifica
 - **Caveats**: Versioned tasks must evaluate static `requires()` down the DAG before deciding what to prune, and dynamic `yield` dependencies are not included in the pre-run static Merkle hash.
 
 ### Execution Model, Retries & Worker Pools
-- **Thread-based activities (`asyncio.to_thread`)**: Activities are `async def` so `run` and `acquire_resources` can call Temporal's async `Client.execute_update()`. Blocking user code runs in worker threads to avoid freezing heartbeats or gRPC polling — unlike classic Luigi's multi-process workers, threads share the GIL, cannot be `SIGKILL`ed on timeout/cancellation, and the automatic background heartbeat loop detects worker crashes/OOMs rather than deadlocks inside user `task.run()` code.
+- **Sync & `async def` activity execution**: `GooigiActivities` are `async def` activities. `async def` task methods (`run`, `requires`, `complete`, and async `Target` checks) run natively on the worker's `asyncio` event loop; blocking synchronous user code runs in worker threads via `asyncio.to_thread` to avoid freezing heartbeats or gRPC polling. Unlike classic Luigi's multi-process workers, threads share the GIL, cannot be `SIGKILL`ed on timeout/cancellation, and the automatic background heartbeat loop detects worker crashes/OOMs rather than deadlocks inside user `task.run()` code.
 - **Typed parameters & canonical JSON wire format**: `TaskSpec` encodes dataclass fields into canonical JSON primitives to cross the Workflow/Activity boundary and compute deterministic SHA-256 `task_id()` hashes, then decodes them back into typed Python values inside Activities, CLI runs, and Web UI triggers. Supported types include JSON primitives (`str`, `int`, `float`, `bool`, `None`), `datetime.date`, `datetime.datetime`, `datetime.timedelta`, `Path`, `Enum`, `list`, `tuple`, `dict`, `T | None`, and nested `@dataclass` values.
 - **Task retries & worker routing**: `run_task(..., max_attempts=1)` defaults to a single attempt so deterministic errors fail fast. Override retries, timeouts, and worker queues per task via `config = TaskConfig(task_queue="gpu", max_attempts=3, ...)` and spin up specialized activity-only workers with `create_worker(client, task_queue="gpu", include_workflows=False)`.

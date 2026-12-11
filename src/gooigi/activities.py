@@ -7,7 +7,7 @@ Temporal replay determinism is never violated.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator, Mapping
+from collections.abc import AsyncGenerator, Generator, Mapping
 import contextlib
 import contextvars
 import inspect
@@ -17,10 +17,16 @@ from temporalio import activity
 from temporalio.client import Client, WorkflowUpdateFailedError
 from temporalio.exceptions import ApplicationError
 
+from gooigi.models import RunResult
 from gooigi.spec import TaskSpec
 from gooigi.task import (
     _UNSET,
     Task,
+    _iter_targets,
+    _maybe_await,
+    _targets_complete,
+    _targets_complete_async,
+    _targets_have_async_check,
     bind_progress_context,
     resolve_task_outputs,
 )
@@ -54,14 +60,45 @@ def _normalize_tasks(value: Any) -> list[TaskSpec]:
     return specs
 
 
-def _check_complete(spec: TaskSpec, effective_version: str | None = None) -> bool:
-    task = spec.instantiate()
-    return bool(task.complete_for_version(effective_version))
+async def _check_task_complete(
+    task: Task, effective_version: str | None = None
+) -> bool:
+    """Evaluate completion for ``task``, supporting both sync and async overrides."""
+    if type(task).complete_for_version is not Task.complete_for_version:
+        if inspect.iscoroutinefunction(task.complete_for_version):
+            return bool(await task.complete_for_version(effective_version))
+        res = await asyncio.to_thread(task.complete_for_version, effective_version)
+        return bool(await _maybe_await(res))
+
+    if effective_version is None and type(task).complete is not Task.complete:
+        if inspect.iscoroutinefunction(task.complete):
+            return bool(await task.complete())
+        res = await asyncio.to_thread(task.complete)
+        return bool(await _maybe_await(res))
+
+    output = await asyncio.to_thread(task.output)
+    if _targets_have_async_check(output, effective_version):
+        return await _targets_complete_async(output, effective_version)
+    return await asyncio.to_thread(_targets_complete, output, effective_version)
 
 
-def _get_requires(spec: TaskSpec) -> list[TaskSpec]:
-    task = spec.instantiate()
-    return _normalize_tasks(task.requires())
+async def _record_task_output_version(task: Task, version: str) -> None:
+    """Record ``version`` metadata onto outputs, supporting sync and async targets."""
+    if type(task).record_output_version is not Task.record_output_version:
+        if inspect.iscoroutinefunction(task.record_output_version):
+            await task.record_output_version(version)
+            return
+        res = await asyncio.to_thread(task.record_output_version, version)
+        await _maybe_await(res)
+        return
+
+    output = await asyncio.to_thread(task.output)
+    for target in _iter_targets(output):
+        if inspect.iscoroutinefunction(target.record_version):
+            await target.record_version(version)
+        else:
+            res = await asyncio.to_thread(target.record_version, version)
+            await _maybe_await(res)
 
 
 def _advance_generator(gen: Generator[Any, Any, Any], send_value: Any) -> Any:
@@ -69,6 +106,59 @@ def _advance_generator(gen: Generator[Any, Any, Any], send_value: Any) -> Any:
         return gen.send(send_value)
     except StopIteration:
         return _GENERATOR_EXHAUSTED
+
+
+async def _drive_sync_generator(
+    gen: Generator[Any, Any, Any],
+    resolved_set: set[str],
+    status_state: dict[str, Any],
+) -> RunResult:
+    try:
+        send_value: Any = None
+        while True:
+            yielded = await asyncio.to_thread(_advance_generator, gen, send_value)
+            if yielded is _GENERATOR_EXHAUSTED:
+                return RunResult(done=True)
+
+            dep_specs = _normalize_tasks(yielded)
+            if not dep_specs or all(d.task_id() in resolved_set for d in dep_specs):
+                send_value = resolve_task_outputs(yielded)
+                continue
+
+            return RunResult(
+                done=False,
+                yielded_deps=dep_specs,
+                progress=dict(status_state) if status_state else None,
+            )
+    finally:
+        await asyncio.to_thread(gen.close)
+
+
+async def _drive_async_generator(
+    agen: AsyncGenerator[Any, Any],
+    resolved_set: set[str],
+    status_state: dict[str, Any],
+) -> RunResult:
+    try:
+        send_value: Any = None
+        while True:
+            try:
+                yielded = await agen.asend(send_value)
+            except StopAsyncIteration:
+                return RunResult(done=True)
+
+            dep_specs = _normalize_tasks(yielded)
+            if not dep_specs or all(d.task_id() in resolved_set for d in dep_specs):
+                send_value = resolve_task_outputs(yielded)
+                continue
+
+            return RunResult(
+                done=False,
+                yielded_deps=dep_specs,
+                progress=dict(status_state) if status_state else None,
+            )
+    finally:
+        await agen.aclose()
 
 
 async def _heartbeat_loop(
@@ -99,36 +189,57 @@ class GooigiActivities:
         self, spec: TaskSpec, effective_version: str | None = None
     ) -> bool:
         """Check whether ``spec`` is already complete (and matches ``effective_version``)."""
-        return await asyncio.to_thread(_check_complete, spec, effective_version)
+        task = await asyncio.to_thread(spec.instantiate)
+        return await _check_task_complete(task, effective_version)
 
     @activity.defn
     async def requires(self, spec: TaskSpec) -> list[TaskSpec]:
         """Evaluate ``task.requires()`` and return serialized dependency specs."""
-        return await asyncio.to_thread(_get_requires, spec)
+        task = await asyncio.to_thread(spec.instantiate)
+        if inspect.iscoroutinefunction(task.requires):
+            raw = await task.requires()
+        else:
+            raw = await asyncio.to_thread(task.requires)
+            if inspect.isawaitable(raw):
+                raw = await raw
+        return _normalize_tasks(raw)
 
     @activity.defn
-    async def run(self, spec: TaskSpec, effective_version: str | None = None) -> None:
-        """Execute ``task.run()``, supporting dynamic ``yield``, checkpoints, and versioning.
+    async def run(
+        self,
+        spec: TaskSpec,
+        effective_version: str | None = None,
+        resolved_dep_ids: list[str] | None = None,
+        prior_progress: dict[str, Any] | None = None,
+    ) -> RunResult:
+        """Execute ``task.run()``, supporting sync/async methods, dynamic ``yield``,
+        checkpoints, and versioning.
 
-        * Re-checks ``task.complete_for_version()`` as a version-aware idempotency guard.
-        * Hydrates ``get_last_progress()`` / ``get_last_checkpoint()`` from Temporal's
-          ``activity.info().heartbeat_details`` so retries can resume mid-work.
+        * Re-checks completion as a version-aware idempotency guard.
+        * Hydrates ``get_last_progress()`` / ``get_last_checkpoint()`` from durable
+          ``prior_progress`` carried across dynamic yield waves, overlaid with
+          Temporal's ``activity.info().heartbeat_details`` for mid-wave retries.
         * Bridges ``set_status_message()``, ``set_progress_percentage()``, and
           ``set_checkpoint()`` into Temporal Activity Heartbeat details.
-        * Supports dynamic ``yield`` dependencies via ``add_dynamic_deps`` Workflow
-          Updates and sends yielded ``output()`` targets back into the generator.
+        * Supports both synchronous and ``async def`` ``run()`` methods (coroutines
+          and generators / async generators). When unmet dynamic dependencies are
+          yielded, closes the generator and returns ``RunResult(done=False, ...)``
+          immediately so Temporal releases the worker activity slot and
+          ``DAGWorkflow`` releases any logical resource leases while dependencies run.
         * Records ``effective_version`` metadata onto output targets on completion.
         """
         task = await asyncio.to_thread(spec.instantiate)
         # Version-aware idempotency guard: skip re-running if output already matches.
-        if await asyncio.to_thread(task.complete_for_version, effective_version):
-            return
+        if await _check_task_complete(task, effective_version):
+            return RunResult(done=True)
 
         info = activity.info()
         loop = asyncio.get_running_loop()
         act_ctx = contextvars.copy_context()
 
         status_state: dict[str, Any] = {}
+        if prior_progress:
+            status_state.update(prior_progress)
         if info.heartbeat_details:
             last_hb = info.heartbeat_details[0]
             if isinstance(last_hb, Mapping):
@@ -144,71 +255,60 @@ class GooigiActivities:
             if checkpoint is not _UNSET:
                 status_state["checkpoint"] = checkpoint
             payload = dict(status_state)
-            loop.call_soon_threadsafe(act_ctx.run, activity.heartbeat, payload)
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                act_ctx.run(activity.heartbeat, payload)
+            else:
+                loop.call_soon_threadsafe(act_ctx.run, activity.heartbeat, payload)
 
         def _read_progress() -> dict[str, Any] | None:
             return dict(status_state) if status_state else None
 
+        resolved_set = set(resolved_dep_ids or ())
         heartbeat_task = asyncio.create_task(
             _heartbeat_loop(self.heartbeat_interval_seconds, status_state)
         )
-        gen: Generator[Any, Any, Any] | None = None
         try:
             with bind_progress_context(_on_progress, _read_progress):
-                result = await asyncio.to_thread(task.run)
-                if inspect.isgenerator(result):
-                    gen = result
-                    if info.workflow_id is None:
-                        raise ApplicationError(
-                            "Dynamic yield requires run() to execute inside a workflow",
-                            non_retryable=True,
-                        )
-                    handle = self.client.get_workflow_handle(
-                        info.workflow_id,
-                        run_id=info.workflow_run_id,
+                if inspect.isasyncgenfunction(task.run):
+                    run_result = await _drive_async_generator(
+                        task.run(), resolved_set, status_state
                     )
-
-                    send_value: Any = None
-                    while True:
-                        yielded = await asyncio.to_thread(
-                            _advance_generator, gen, send_value
+                elif inspect.iscoroutinefunction(task.run):
+                    result = await task.run()
+                    if inspect.isasyncgen(result):
+                        run_result = await _drive_async_generator(
+                            result, resolved_set, status_state
                         )
-                        if yielded is _GENERATOR_EXHAUSTED:
-                            break
+                    elif inspect.isgenerator(result):
+                        run_result = await _drive_sync_generator(
+                            result, resolved_set, status_state
+                        )
+                    else:
+                        run_result = RunResult(done=True)
+                else:
+                    result = await asyncio.to_thread(task.run)
+                    if inspect.isasyncgen(result):
+                        run_result = await _drive_async_generator(
+                            result, resolved_set, status_state
+                        )
+                    elif inspect.isawaitable(result):
+                        await result
+                        run_result = RunResult(done=True)
+                    elif inspect.isgenerator(result):
+                        run_result = await _drive_sync_generator(
+                            result, resolved_set, status_state
+                        )
+                    else:
+                        run_result = RunResult(done=True)
 
-                        dep_specs = _normalize_tasks(yielded)
-                        if not dep_specs:
-                            send_value = resolve_task_outputs(yielded)
-                            continue
-
-                        try:
-                            ok = await handle.execute_update(
-                                "add_dynamic_deps",
-                                args=[spec.task_id(), dep_specs],
-                                result_type=bool,
-                            )
-                        except WorkflowUpdateFailedError as err:
-                            detail = str(err.cause) if err.cause else str(err)
-                            raise ApplicationError(
-                                detail,
-                                type="DynamicDependencyRejected",
-                                non_retryable=True,
-                            ) from err
-
-                        if not ok:
-                            raise ApplicationError(
-                                f"Dynamic dependency failed for {spec.task_id()}",
-                                type="UpstreamFailed",
-                                non_retryable=True,
-                            )
-
-                        send_value = resolve_task_outputs(yielded)
-
-            if effective_version is not None:
-                await asyncio.to_thread(task.record_output_version, effective_version)
+            if run_result.done and effective_version is not None:
+                await _record_task_output_version(task, effective_version)
+            return run_result
         finally:
-            if gen is not None:
-                gen.close()
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task

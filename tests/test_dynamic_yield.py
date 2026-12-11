@@ -1,9 +1,10 @@
-"""Tests for dynamic ``yield`` dependencies and cycle rejection via Workflow Updates."""
+"""Tests for dynamic ``yield`` dependencies, slot release, and cycle rejection."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Generator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 import uuid
@@ -13,11 +14,18 @@ from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
 from gooigi import (
+    DAGRunInput,
+    DAGWorkflow,
+    ExecutionSummary,
     LocalTarget,
+    ResourceManagerWorkflow,
+    ResourceState,
     Task,
+    TaskConfig,
     TaskSpec,
     TaskStatus,
     create_worker,
+    ensure_resource_manager,
     extract_summary_from_error,
     run_task,
 )
@@ -232,22 +240,260 @@ class FibTask(Task):
         self.output().write_json(a_out.read_json() + b_out.read_json())
 
 
-async def test_recursive_fibonacci_dynamic_yield_dedup_and_target_reading(
+async def test_recursive_fibonacci_dynamic_yield_dedup_and_single_slot_no_deadlock(
     temporal_env: WorkflowEnvironment, tmp_path: Path
 ) -> None:
     run_key = uuid.uuid4().hex[:8]
     queue = f"fib-q-{run_key}"
     root = FibTask(n=6, work_dir=str(tmp_path), run_key=run_key)
 
+    # max_concurrent_activities=1 proves dynamic yield releases the Temporal
+    # worker activity slot while waiting for child tasks (zero deadlock!).
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        heartbeat_interval_seconds=0.2,
+        max_concurrent_activities=1,
+    ):
+        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        assert summary.succeeded()
+        # fib(6) = 8, and diamond dedup ensures 7 unique tasks (not 25!)
+        assert root.output().read_json() == 8
+        assert len(summary.outcomes) == 7
+        # Leaf tasks run once; non-leaf tasks enter twice (wave 0 yield + wave 1 finish)
+        assert _FIB_CALLS[f"{run_key}:0"] == 1
+        assert _FIB_CALLS[f"{run_key}:1"] == 1
+        for i in range(2, 7):
+            assert _FIB_CALLS[f"{run_key}:{i}"] == 2
+
+
+_GATES: dict[str, tuple[threading.Event, threading.Event]] = {}
+_CHECKPOINT_COMPUTE_CALLS: dict[str, int] = {}
+_CLEANUP_COUNT: dict[str, int] = {}
+
+
+@dataclass(frozen=True)
+class GatedDynamicChild(Task):
+    gate_key: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/gated_child_{self.gate_key}.txt")
+
+    def run(self) -> None:
+        started, release = _GATES[self.gate_key]
+        started.set()
+        release.wait(timeout=15.0)
+        self.output().write_text("child-ok")
+
+
+@dataclass(frozen=True)
+class PendingDynamicParent(Task):
+    gate_key: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/pending_parent_{self.gate_key}.txt")
+
+    def run(self) -> Generator[Task, LocalTarget, None]:
+        try:
+            child_out = yield GatedDynamicChild(
+                gate_key=self.gate_key, work_dir=self.work_dir
+            )
+            self.output().write_text(f"parent:{child_out.read_text()}")
+        finally:
+            _CLEANUP_COUNT[self.gate_key] = _CLEANUP_COUNT.get(self.gate_key, 0) + 1
+
+
+async def test_dynamic_yield_reports_pending_dynamic_status_and_runs_finally(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    gate_key = uuid.uuid4().hex[:8]
+    queue = f"pend-dyn-q-{gate_key}"
+    started = threading.Event()
+    release = threading.Event()
+    _GATES[gate_key] = (started, release)
+
+    parent = PendingDynamicParent(gate_key=gate_key, work_dir=str(tmp_path))
+    parent_id = TaskSpec.from_task(parent).task_id()
+    child_id = TaskSpec.from_task(
+        GatedDynamicChild(gate_key=gate_key, work_dir=str(tmp_path))
+    ).task_id()
+
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        max_concurrent_activities=1,
+    ):
+        try:
+            handle = await temporal_env.client.start_workflow(
+                DAGWorkflow.run,
+                DAGRunInput(root=TaskSpec.from_task(parent)),
+                id=f"pend-dyn-wf-{gate_key}",
+                task_queue=queue,
+            )
+
+            # Child starts executing ONLY because parent released its single activity slot
+            assert await asyncio.to_thread(started.wait, 10.0)
+
+            # Parent generator's finally block ran when wave 0 closed
+            assert _CLEANUP_COUNT[gate_key] == 1
+
+            # Live workflow query reports parent as PENDING_DYNAMIC and child as RUNNING
+            live_summary: ExecutionSummary = await handle.query(DAGWorkflow.get_summary)
+            assert live_summary.outcomes[parent_id].status == TaskStatus.PENDING_DYNAMIC
+            assert live_summary.outcomes[child_id].status == TaskStatus.RUNNING
+            ascii_summary = live_summary.format_ascii()
+            assert "1 PENDING_DYNAMIC:" in ascii_summary
+            assert "in flight" in ascii_summary
+
+            release.set()
+            final_summary: ExecutionSummary = await handle.result()
+            assert final_summary.succeeded()
+            assert final_summary.outcomes[parent_id].status == TaskStatus.SUCCEEDED
+            assert parent.output().read_text() == "parent:child-ok"
+            # finally ran once on wave 0 close and once on wave 1 completion
+            assert _CLEANUP_COUNT[gate_key] == 2
+        finally:
+            release.set()
+
+
+@dataclass(frozen=True)
+class GpuDynamicChild(Task):
+    work_dir: str
+    config: TaskConfig = field(default_factory=lambda: TaskConfig(resources={"gpu": 1}))
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/gpu_dyn_child.txt")
+
+    def run(self) -> None:
+        self.output().write_text("gpu-child-done")
+
+
+@dataclass(frozen=True)
+class GpuDynamicParent(Task):
+    work_dir: str
+    config: TaskConfig = field(default_factory=lambda: TaskConfig(resources={"gpu": 1}))
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/gpu_dyn_parent.txt")
+
+    def run(self) -> Generator[Task, LocalTarget, None]:
+        child_out = yield GpuDynamicChild(work_dir=self.work_dir)
+        self.output().write_text(f"gpu-parent:{child_out.read_text()}")
+
+
+async def test_dynamic_yield_releases_logical_resource_lease_no_deadlock(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"gpu-dyn-q-{run_key}"
+    rm_id = f"rm-gpu-dyn-{run_key}"
+    parent = GpuDynamicParent(work_dir=str(tmp_path))
+
     async with create_worker(
         temporal_env.client,
         task_queue=queue,
         heartbeat_interval_seconds=0.2,
     ):
-        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        rm_handle = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"gpu": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
+        summary = await run_task(
+            temporal_env.client,
+            parent,
+            task_queue=queue,
+            resource_manager_id=rm_id,
+        )
         assert summary.succeeded()
-        # fib(6) = 8, and diamond dedup ensures fib(0)..fib(6) each run ONCE (7 tasks, not 25!)
-        assert root.output().read_json() == 8
-        assert len(summary.outcomes) == 7
-        for i in range(7):
-            assert _FIB_CALLS[f"{run_key}:{i}"] == 1
+        assert parent.output().read_text() == "gpu-parent:gpu-child-done"
+
+        state: ResourceState = await rm_handle.query(ResourceManagerWorkflow.get_state)
+        assert state.leases == {}
+
+
+@dataclass(frozen=True)
+class CheckpointedDynamicParent(Task):
+    run_key: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/ckpt_dyn_parent.json")
+
+    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
+        plan = self.get_last_checkpoint()
+        if plan is None:
+            _CHECKPOINT_COMPUTE_CALLS[self.run_key] = (
+                _CHECKPOINT_COMPUTE_CALLS.get(self.run_key, 0) + 1
+            )
+            plan = {"shards": ["x", "y"]}
+            self.set_checkpoint(plan)
+
+        outs = yield [
+            DynamicLeaf(name=s, work_dir=self.work_dir) for s in plan["shards"]
+        ]
+        self.output().write_json(
+            {"plan": plan, "values": [o.read_text() for o in outs]}
+        )
+
+
+async def test_dynamic_yield_preserves_durable_checkpoint_across_waves(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"ckpt-dyn-q-{run_key}"
+    parent = CheckpointedDynamicParent(run_key=run_key, work_dir=str(tmp_path))
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        summary = await run_task(temporal_env.client, parent, task_queue=queue)
+        assert summary.succeeded()
+        # Pre-yield planning ran only ONCE because the checkpoint carried into wave 2!
+        assert _CHECKPOINT_COMPUTE_CALLS[run_key] == 1
+        assert parent.output().read_json() == {
+            "plan": {"shards": ["x", "y"]},
+            "values": ["val:x", "val:y"],
+        }
+
+
+_NONDET_COUNTER: dict[str, int] = {}
+
+
+@dataclass(frozen=True)
+class NonDeterministicYieldTask(Task):
+    run_key: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/nondet.txt")
+
+    def run(self) -> Generator[Task, LocalTarget, None]:
+        idx = _NONDET_COUNTER.get(self.run_key, 0)
+        _NONDET_COUNTER[self.run_key] = idx + 1
+        yield DynamicLeaf(name=f"nondet_{self.run_key}_{idx}", work_dir=self.work_dir)
+        self.output().write_text("unreachable")
+
+
+async def test_dynamic_yield_exceeding_max_waves_fails_cleanly(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"max-waves-q-{run_key}"
+    task = NonDeterministicYieldTask(run_key=run_key, work_dir=str(tmp_path))
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(
+                temporal_env.client,
+                task,
+                task_queue=queue,
+                max_dynamic_waves=2,
+            )
+        summary = extract_summary_from_error(exc_info.value)
+        assert summary is not None
+        outcome = summary.outcomes[TaskSpec.from_task(task).task_id()]
+        assert outcome.status == TaskStatus.FAILED
+        assert outcome.error is not None
+        assert "max_dynamic_waves" in outcome.error
