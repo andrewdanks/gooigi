@@ -256,3 +256,93 @@ async def test_resource_manager_idempotency_validation_and_continue_as_new(
             ResourceManagerWorkflow.get_state
         )
         assert final_state.leases == {}
+
+
+async def test_resource_manager_fifo_fairness_and_sync_capacity(
+    temporal_env: WorkflowEnvironment,
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"rm-fifo-q-{run_key}"
+    rm_id = f"rm-fifo-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        rm = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"gpu": 4},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
+
+        assert await rm.execute_update("acquire", args=["holder", {"gpu": 2}]) is True
+
+        order: list[str] = []
+
+        async def _acquire_and_record(lease_id: str, units: int) -> None:
+            ok = await rm.execute_update("acquire", args=[lease_id, {"gpu": units}])
+            assert ok is True
+            order.append(lease_id)
+
+        large_task = asyncio.create_task(_acquire_and_record("large-4", 4))
+        for _ in range(40):
+            st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
+            if "large-4" in st.waiters:
+                break
+            await asyncio.sleep(0.02)
+
+        small_task = asyncio.create_task(_acquire_and_record("small-1", 1))
+        for _ in range(40):
+            st = await rm.query(ResourceManagerWorkflow.get_state)
+            if "small-1" in st.waiters:
+                break
+            await asyncio.sleep(0.02)
+
+        assert order == []
+
+        await rm.signal("release", "holder")
+        await asyncio.wait_for(large_task, timeout=5.0)
+        assert order == ["large-4"]
+
+        await rm.signal("release", "large-4")
+        await asyncio.wait_for(small_task, timeout=5.0)
+        assert order == ["large-4", "small-1"]
+        await rm.signal("release", "small-1")
+
+        await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"gpu": 8, "db": 2},
+            workflow_id=rm_id,
+            task_queue=queue,
+            sync_capacity=True,
+        )
+        updated: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
+        assert updated.capacity == {"gpu": 8, "db": 2}
+
+
+async def test_resource_manager_lease_ttl_expiry_and_renew(
+    temporal_env: WorkflowEnvironment,
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"rm-ttl-q-{run_key}"
+    rm_id = f"rm-ttl-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        rm = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+            lease_ttl_seconds=0.8,
+        )
+
+        assert await rm.execute_update("acquire", args=["orphan", {"db": 1}]) is True
+        await rm.signal("renew", "orphan")
+
+        ok = await asyncio.wait_for(
+            rm.execute_update("acquire", args=["successor", {"db": 1}]),
+            timeout=5.0,
+        )
+        assert ok is True
+        state: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
+        assert "orphan" not in state.leases
+        assert state.leases == {"successor": {"db": 1}}
+        await rm.signal("release", "successor")

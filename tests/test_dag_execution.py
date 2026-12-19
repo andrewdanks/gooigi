@@ -2,24 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 import threading
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
+import pytest
+from temporalio.client import WorkflowFailureError
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
 from gooigi import (
+    ExternalTask,
     GooigiActivities,
     LocalTarget,
     Task,
     TaskConfig,
     TaskSpec,
     TaskStatus,
+    WrapperTask,
+    connect_client,
     create_worker,
+    extract_summary_from_error,
+    run_backfill,
     run_task,
+    schedule_task,
 )
 
 _LOCK = threading.Lock()
@@ -359,3 +368,213 @@ async def test_dag_execution_with_date_datetime_timedelta_enum_and_nested_datacl
             "as_of": "2026-03-10T12:00:00+00:00",
             "env": "prod",
         }
+
+
+@dataclass(frozen=True)
+class ExternalRawFeed(ExternalTask):
+    path: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(self.path)
+
+
+@dataclass(frozen=True)
+class DownstreamOfExternal(Task):
+    raw_path: str
+    out_path: str
+
+    def requires(self) -> ExternalRawFeed:
+        return ExternalRawFeed(path=self.raw_path)
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(self.out_path)
+
+    def run(self) -> None:
+        raw = self.input().read_text()
+        self.output().write_text(f"processed:{raw}")
+
+
+async def test_external_task_succeeds_when_present_and_fails_when_missing(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"ext-q-{run_key}"
+    raw_file = tmp_path / "raw.txt"
+    out_file = tmp_path / "out.txt"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        root = DownstreamOfExternal(raw_path=str(raw_file), out_path=str(out_file))
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(temporal_env.client, root, task_queue=queue)
+        summary = extract_summary_from_error(exc_info.value)
+        assert summary is not None
+        ext_id = TaskSpec.from_task(ExternalRawFeed(path=str(raw_file))).task_id()
+        assert summary.outcomes[ext_id].status == TaskStatus.FAILED
+        assert summary.outcomes[TaskSpec.from_task(root).task_id()].status == (
+            TaskStatus.UPSTREAM_FAILED
+        )
+
+        raw_file.write_text("hello-feed")
+        s2 = await run_task(temporal_env.client, root, task_queue=queue)
+        assert s2.succeeded()
+        assert s2.outcomes[ext_id].status == TaskStatus.ALREADY_DONE
+        assert out_file.read_text() == "processed:hello-feed"
+
+
+@dataclass(frozen=True)
+class SimpleLeaf(Task):
+    path: str
+    value: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(self.path)
+
+    def run(self) -> None:
+        self.output().write_text(self.value)
+
+
+@dataclass(frozen=True)
+class AllLeavesWrapper(WrapperTask):
+    work_dir: str
+    names: tuple[str, ...] = ("a", "b")
+
+    def requires(self) -> list[Task]:
+        return [
+            SimpleLeaf(path=f"{self.work_dir}/{n}.txt", value=f"val-{n}")
+            for n in self.names
+        ]
+
+
+async def test_wrapper_task_completeness_and_execution(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    wrapper = AllLeavesWrapper(work_dir=str(tmp_path))
+    assert not wrapper.complete()
+
+    queue = f"wrap-q-{uuid.uuid4().hex[:8]}"
+    async with create_worker(temporal_env.client, task_queue=queue):
+        s1 = await run_task(temporal_env.client, wrapper, task_queue=queue)
+        assert s1.succeeded()
+        assert wrapper.complete()
+        assert (tmp_path / "a.txt").read_text() == "val-a"
+        assert (tmp_path / "b.txt").read_text() == "val-b"
+
+        s2 = await run_task(temporal_env.client, wrapper, task_queue=queue)
+        assert s2.outcomes[TaskSpec.from_task(wrapper).task_id()].status == (
+            TaskStatus.ALREADY_DONE
+        )
+
+
+@dataclass(frozen=True)
+class SilentNoOpTask(Task):
+    out_path: str
+    config: TaskConfig = field(
+        default_factory=lambda: TaskConfig(max_attempts=3, verify_complete=True)
+    )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(self.out_path)
+
+    def run(self) -> None:
+        _record_run(f"noop:{self.out_path}")
+
+
+@dataclass(frozen=True)
+class NonRetryableErrorTask(Task):
+    run_key: str
+    config = TaskConfig(
+        max_attempts=5,
+        retry_initial_interval_seconds=0.05,
+        non_retryable_error_types=["ValueError"],
+    )
+
+    def run(self) -> None:
+        _record_run(f"nonretry:{self.run_key}")
+        raise ValueError("bad input schema")
+
+
+async def test_verify_complete_and_non_retryable_errors(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"verify-q-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        p1 = str(tmp_path / "missing1.txt")
+        t1 = SilentNoOpTask(out_path=p1)
+        with pytest.raises(WorkflowFailureError) as exc1:
+            await run_task(temporal_env.client, t1, task_queue=queue)
+        s1 = extract_summary_from_error(exc1.value)
+        assert s1 is not None
+        assert _RUN_COUNTS[f"noop:{p1}"] == 1
+        assert "IncompleteTargetError" in (
+            s1.outcomes[TaskSpec.from_task(t1).task_id()].error or ""
+        )
+
+        p2 = str(tmp_path / "missing2.txt")
+        t2 = SilentNoOpTask(
+            out_path=p2,
+            config=TaskConfig(max_attempts=1, verify_complete=False),
+        )
+        s2 = await run_task(temporal_env.client, t2, task_queue=queue)
+        assert s2.succeeded()
+
+        t3 = NonRetryableErrorTask(run_key=run_key)
+        with pytest.raises(WorkflowFailureError):
+            await run_task(temporal_env.client, t3, task_queue=queue)
+        assert _RUN_COUNTS[f"nonretry:{run_key}"] == 1
+
+
+async def test_run_backfill_executes_multiple_tasks(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    queue = f"bf-q-{uuid.uuid4().hex[:8]}"
+    tasks = [
+        SimpleLeaf(path=str(tmp_path / f"d{i}.txt"), value=f"day-{i}") for i in range(3)
+    ]
+    async with create_worker(temporal_env.client, task_queue=queue):
+        results = await run_backfill(
+            temporal_env.client,
+            tasks,
+            task_queue=queue,
+            max_concurrency=2,
+        )
+    assert len(results) == 3
+    assert all(s.succeeded() for s in results.values())
+    assert (tmp_path / "d2.txt").read_text() == "day-2"
+
+
+async def test_schedule_task_creates_temporal_schedule(tmp_path: Path) -> None:
+    fake_client = MagicMock()
+    fake_handle = MagicMock()
+    fake_client.create_schedule = AsyncMock(return_value=fake_handle)
+
+    leaf = SimpleLeaf(path=str(tmp_path / "sched.txt"), value="scheduled")
+    handle = await schedule_task(
+        fake_client,
+        leaf,
+        schedule_id="daily-leaf",
+        cron_expressions=["0 6 * * *"],
+        task_queue="etl",
+        resource_manager_id="rm-etl",
+    )
+    assert handle is fake_handle
+    fake_client.create_schedule.assert_awaited_once()
+    call_args = fake_client.create_schedule.call_args
+    assert call_args.args[0] == "daily-leaf"
+    sched = call_args.args[1]
+    assert sched.spec.cron_expressions == ["0 6 * * *"]
+
+
+async def test_connect_client_api_key_enables_tls() -> None:
+    with patch("gooigi.worker.Client.connect", new_callable=AsyncMock) as mock_connect:
+        await connect_client(
+            "ns.acct.tmprl.cloud:7233",
+            namespace="ns.acct",
+            api_key="secret-token",
+        )
+        mock_connect.assert_awaited_once()
+        kwargs = mock_connect.call_args.kwargs
+        assert kwargs["namespace"] == "ns.acct"
+        assert kwargs["api_key"] == "secret-token"
+        assert kwargs["tls"] is True

@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 import contextlib
 from importlib import resources as importlib_resources
 from importlib.metadata import PackageNotFoundError, version
 import json
+import os
+from pathlib import Path
+import sys
 from typing import Any
+from urllib.parse import urlparse
 import webbrowser
 
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
-from temporalio.client import Client
+from temporalio.client import Client, TLSConfig
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 import uvicorn
@@ -25,6 +29,9 @@ from gooigi.ui.service import (
     inspect_task_spec,
     is_not_found_error,
 )
+from gooigi.worker import connect_client
+
+_LOCAL_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _package_version() -> str:
@@ -47,6 +54,26 @@ def _get_inspector(request: Request) -> GooigiInspector:
     return inspector
 
 
+def _check_mutation_allowed(request: Request) -> JSONResponse | None:
+    """Enforce read-only mode and same-origin CSRF checks on mutating POST routes."""
+    if getattr(request.app.state, "read_only", False):
+        return JSONResponse(
+            {"error": "Gooigi UI is running in read-only mode."},
+            status_code=403,
+        )
+
+    origin = request.headers.get("origin")
+    host = request.headers.get("host")
+    if origin and host:
+        parsed = urlparse(origin)
+        if parsed.netloc and parsed.netloc.lower() != host.lower():
+            return JSONResponse(
+                {"error": "Cross-origin POST request rejected."},
+                status_code=403,
+            )
+    return None
+
+
 async def _index(request: Request) -> Response:
     html: str = request.app.state.index_html
     return HTMLResponse(html)
@@ -60,6 +87,7 @@ async def _health(request: Request) -> JSONResponse:
             "namespace": inspector.client.namespace,
             "target_host": request.app.state.target_host,
             "version": _package_version(),
+            "read_only": bool(getattr(request.app.state, "read_only", False)),
         }
     )
 
@@ -106,6 +134,10 @@ async def _get_run(request: Request) -> JSONResponse:
 
 
 async def _cancel_run(request: Request) -> JSONResponse:
+    blocked = _check_mutation_allowed(request)
+    if blocked is not None:
+        return blocked
+
     inspector = _get_inspector(request)
     workflow_id = request.path_params["workflow_id"]
     run_id = request.query_params.get("run_id") or None
@@ -135,6 +167,10 @@ async def _list_resources(request: Request) -> JSONResponse:
 
 
 async def _update_capacity(request: Request) -> JSONResponse:
+    blocked = _check_mutation_allowed(request)
+    if blocked is not None:
+        return blocked
+
     inspector = _get_inspector(request)
     workflow_id = request.path_params["workflow_id"]
     try:
@@ -166,6 +202,10 @@ async def _update_capacity(request: Request) -> JSONResponse:
 
 
 async def _rerun_run(request: Request) -> JSONResponse:
+    blocked = _check_mutation_allowed(request)
+    if blocked is not None:
+        return blocked
+
     inspector = _get_inspector(request)
     workflow_id = request.path_params["workflow_id"]
     run_id = request.query_params.get("run_id") or None
@@ -226,6 +266,10 @@ async def _rerun_run(request: Request) -> JSONResponse:
 
 
 async def _trigger_run(request: Request) -> JSONResponse:
+    blocked = _check_mutation_allowed(request)
+    if blocked is not None:
+        return blocked
+
     inspector = _get_inspector(request)
     try:
         body: Any = await request.json()
@@ -269,6 +313,8 @@ async def _trigger_run(request: Request) -> JSONResponse:
             ),
             config_override=config_override,
         )
+    except PermissionError as err:
+        return JSONResponse({"error": str(err)}, status_code=403)
     except ValueError as err:
         return JSONResponse({"error": str(err)}, status_code=400)
     except WorkflowAlreadyStartedError as err:
@@ -286,8 +332,15 @@ async def _inspect_task(request: Request) -> JSONResponse:
             {"error": "Missing required 'spec' query parameter ('module:ClassName')."},
             status_code=400,
         )
+    allowed_modules: Sequence[str] | None = getattr(
+        request.app.state, "allowed_modules", None
+    )
     try:
-        info = await asyncio.to_thread(inspect_task_spec, spec_str)
+        info = await asyncio.to_thread(
+            inspect_task_spec, spec_str, allowed_modules=allowed_modules
+        )
+    except PermissionError as err:
+        return JSONResponse({"error": str(err)}, status_code=403)
     except ValueError as err:
         return JSONResponse({"error": str(err)}, status_code=400)
     return JSONResponse(info)
@@ -316,27 +369,53 @@ def create_ui_app(
     client: Client,
     *,
     target_host: str | None = None,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
 ) -> Starlette:
     """Create a Starlette ASGI app backed by an existing Temporal :class:`Client`."""
     app = Starlette(routes=_routes())
-    app.state.inspector = GooigiInspector(client)
+    allowed = tuple(allowed_modules) if allowed_modules is not None else None
+    app.state.inspector = GooigiInspector(client, allowed_modules=allowed)
     app.state.target_host = target_host or "local"
+    app.state.read_only = read_only
+    app.state.allowed_modules = allowed
     app.state.index_html = _load_index_html()
     return app
 
 
 def create_ui_app_from_config(
     *,
-    target_host: str = "localhost:7233",
-    namespace: str = "default",
+    target_host: str | None = None,
+    namespace: str | None = None,
+    api_key: str | None = None,
+    tls: bool | TLSConfig | None = None,
+    tls_client_cert: str | Path | None = None,
+    tls_client_key: str | Path | None = None,
+    tls_server_root_ca: str | Path | None = None,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
 ) -> Starlette:
     """Create a Starlette ASGI app that connects to Temporal during lifespan startup."""
+    allowed = tuple(allowed_modules) if allowed_modules is not None else None
+    resolved_host = (
+        target_host or os.environ.get("TEMPORAL_ADDRESS") or "localhost:7233"
+    )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        client = await Client.connect(target_host, namespace=namespace)
-        app.state.inspector = GooigiInspector(client)
-        app.state.target_host = target_host
+        client = await connect_client(
+            target_host,
+            namespace=namespace,
+            api_key=api_key,
+            tls=tls,
+            tls_client_cert=tls_client_cert,
+            tls_client_key=tls_client_key,
+            tls_server_root_ca=tls_server_root_ca,
+        )
+        app.state.inspector = GooigiInspector(client, allowed_modules=allowed)
+        app.state.target_host = resolved_host
+        app.state.read_only = read_only
+        app.state.allowed_modules = allowed
         app.state.index_html = _load_index_html()
         yield
 
@@ -350,9 +429,16 @@ async def running_ui_server(
     host: str = "127.0.0.1",
     port: int = 8082,
     target_host: str | None = None,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
 ) -> AsyncIterator[str]:
     """Run the UI server in the current asyncio loop as an async context manager."""
-    app = create_ui_app(client, target_host=target_host)
+    app = create_ui_app(
+        client,
+        target_host=target_host,
+        read_only=read_only,
+        allowed_modules=allowed_modules,
+    )
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
@@ -372,17 +458,46 @@ async def running_ui_server(
 
 def run_ui_server(
     *,
-    target_host: str = "localhost:7233",
-    namespace: str = "default",
+    target_host: str | None = None,
+    namespace: str | None = None,
+    api_key: str | None = None,
+    tls: bool | TLSConfig | None = None,
+    tls_client_cert: str | Path | None = None,
+    tls_client_key: str | Path | None = None,
+    tls_server_root_ca: str | Path | None = None,
     host: str = "127.0.0.1",
     port: int = 8082,
     open_browser: bool = False,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
 ) -> None:
     """Start the standalone Gooigi Web UI server."""
-    app = create_ui_app_from_config(target_host=target_host, namespace=namespace)
+    if host not in _LOCAL_BIND_HOSTS and not read_only and allowed_modules is None:
+        print(
+            "WARNING: Gooigi UI is bound to a non-localhost interface without "
+            "--read-only or --allowed-modules. Place it behind an authenticating "
+            "reverse proxy and restrict imports with --allowed-modules.",
+            file=sys.stderr,
+        )
+
+    app = create_ui_app_from_config(
+        target_host=target_host,
+        namespace=namespace,
+        api_key=api_key,
+        tls=tls,
+        tls_client_cert=tls_client_cert,
+        tls_client_key=tls_client_key,
+        tls_server_root_ca=tls_server_root_ca,
+        read_only=read_only,
+        allowed_modules=allowed_modules,
+    )
+    resolved_host = (
+        target_host or os.environ.get("TEMPORAL_ADDRESS") or "localhost:7233"
+    )
+    resolved_ns = namespace or os.environ.get("TEMPORAL_NAMESPACE") or "default"
     url = f"http://{host}:{port}"
     print(f"Gooigi UI running at {url}")
-    print(f"Connected to Temporal at {target_host} (namespace: {namespace})")
+    print(f"Connected to Temporal at {resolved_host} (namespace: {resolved_ns})")
     if open_browser:
         webbrowser.open(url)
     uvicorn.run(app, host=host, port=port, log_level="warning")

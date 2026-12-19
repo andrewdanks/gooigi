@@ -6,11 +6,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from gooigi import (
     ExecutionSummary,
+    FsspecTarget,
     LocalTarget,
     Task,
     TaskConfig,
@@ -18,6 +20,7 @@ from gooigi import (
     TaskSpec,
     TaskStatus,
     format_execution_summary,
+    param,
 )
 from gooigi.codec import decode_param, encode_param, instantiate_task_class
 
@@ -261,3 +264,42 @@ def test_codec_coercions_and_error_handling() -> None:
 
     with pytest.raises(ValueError, match="Invalid value for parameter 'run_date'"):
         instantiate_task_class(TypedPlainTask, {"run_date": "not-a-date"})
+
+
+@dataclass(frozen=True)
+class InsignificantParamTask(Task):
+    date: str
+    region: str = "us"
+    dry_run_note: str = param(default="default-note", significant=False)
+    workers: int = param(default=4, significant=False)
+
+
+def test_insignificant_params_excluded_from_task_id_and_display_name() -> None:
+    t1 = InsignificantParamTask(
+        date="2026-01-15", region="us", dry_run_note="run-a", workers=2
+    )
+    t2 = InsignificantParamTask(
+        date="2026-01-15", region="us", dry_run_note="run-b", workers=16
+    )
+    t3 = InsignificantParamTask(date="2026-01-16", region="us", dry_run_note="run-a")
+
+    s1 = TaskSpec.from_task(t1)
+    s2 = TaskSpec.from_task(t2)
+    s3 = TaskSpec.from_task(t3)
+
+    assert s1.task_id() == s2.task_id()
+    assert s1.task_id() != s3.task_id()
+    assert s1.display_name() == "InsignificantParamTask(date='2026-01-15', region='us')"
+    assert s1.significant_params() == {"date": "2026-01-15", "region": "us"}
+    assert s1.params["dry_run_note"] == "run-a"
+    assert s2.params["workers"] == 16
+    assert s2.instantiate() == t2
+
+
+def test_fsspec_target_missing_dependency_raises_helpful_import_error() -> None:
+    target = FsspecTarget("memory://bucket/file.json")
+    with (
+        patch.dict("sys.modules", {"fsspec": None}),
+        pytest.raises(ImportError, match="gooigi\\[storage\\]"),
+    ):
+        target.exists()

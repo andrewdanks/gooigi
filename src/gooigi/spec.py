@@ -30,18 +30,22 @@ class TaskSpec:
     class_name: str
     params: dict[str, Any] = field(default_factory=dict)
     config: TaskConfig = field(default_factory=TaskConfig)
+    insignificant_params: list[str] = field(default_factory=list)
 
     @classmethod
     def from_task(cls, task: Task) -> TaskSpec:
         """Serialize a :class:`Task` into a JSON-safe :class:`TaskSpec`."""
         task_cls = type(task)
         task_obj: Any = task
+        insignificant: list[str] = []
         if is_dataclass(task_obj):
-            params = {
-                f.name: encode_param(getattr(task, f.name))
-                for f in fields(task_obj)
-                if f.init and f.name not in _METADATA_FIELDS
-            }
+            params: dict[str, Any] = {}
+            for f in fields(task_obj):
+                if not f.init or f.name in _METADATA_FIELDS:
+                    continue
+                params[f.name] = encode_param(getattr(task, f.name))
+                if f.metadata.get("significant") is False:
+                    insignificant.append(f.name)
         else:
             params = {
                 k: encode_param(v)
@@ -61,6 +65,7 @@ class TaskSpec:
             class_name=task_cls.__name__,
             params=params,
             config=config_copy,
+            insignificant_params=sorted(insignificant),
         )
 
     def instantiate(self) -> Task:
@@ -69,17 +74,27 @@ class TaskSpec:
         task_cls = getattr(mod, self.class_name)
         return instantiate_task_class(task_cls, self.params, config=self.config)
 
+    def significant_params(self) -> dict[str, Any]:
+        """Return only the parameters that contribute to task identity."""
+        if not self.insignificant_params:
+            return dict(self.params)
+        excluded = set(self.insignificant_params)
+        return {k: v for k, v in self.params.items() if k not in excluded}
+
     def task_id(self) -> str:
-        """Return a canonical, deterministic identifier for this task and params."""
-        canonical = json.dumps(self.params, sort_keys=True, separators=(",", ":"))
+        """Return a canonical, deterministic identifier for this task and significant params."""
+        canonical = json.dumps(
+            self.significant_params(), sort_keys=True, separators=(",", ":")
+        )
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
         return f"{self.module}.{self.class_name}:{digest}"
 
     def display_name(self, max_len: int = 80) -> str:
         """Return a concise human-readable label for Temporal UI summaries."""
-        if not self.params:
+        shown = self.significant_params()
+        if not shown:
             return f"{self.class_name}()"
-        formatted = ", ".join(f"{k}={v!r}" for k, v in sorted(self.params.items()))
+        formatted = ", ".join(f"{k}={v!r}" for k, v in sorted(shown.items()))
         label = f"{self.class_name}({formatted})"
         if len(label) > max_len:
             return f"{label[: max_len - 1]}…"

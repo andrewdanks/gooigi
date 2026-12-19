@@ -1,20 +1,23 @@
 # Architecture
 
-Gooigi maps each classic Luigi concept onto an idiomatic Temporal durable execution primitive.
+Gooigi maps classic Luigi's target-driven programming model onto Temporal's durable execution primitives. User task code always runs inside Temporal Activities; graph orchestration runs inside deterministic Temporal Workflows.
 
 ## Concept Mapping
 
-| Luigi Concept | Temporal Primitive | Module |
+| Luigi Concept | Gooigi / Temporal Primitive | Module |
 |---|---|---|
-| `Task` (`requires`/`output`/`run`) | Plain Python dataclass (zero `temporalio` imports) | `gooigi.task` |
-| Task identity & wire format | `TaskSpec` + deterministic SHA-256 `task_id()` | `gooigi.spec` |
-| User I/O & code execution | `GooigiActivities` (`is_complete`, `requires`, `run`) | `gooigi.activities` |
-| DAG interpreter & diamond dedup | `DAGWorkflow` (`_in_flight` deduplication + backward pruning) | `gooigi.workflow` |
-| Dynamic `yield` dependencies | Slot-releasing yield waves (`RunResult` + `PENDING_DYNAMIC` + cycle validation) | `gooigi.workflow` |
+| `Task`, `ExternalTask`, `WrapperTask` | Frozen Python dataclasses (zero `temporalio` imports) | `gooigi.task` |
+| `significant=False` parameter | `param(significant=False)` metadata excluded from `task_id()` | `gooigi.task`, `gooigi.spec` |
+| `Target` (`LocalTarget`, cloud targets) | `Target`, atomic `LocalTarget`, `FsspecTarget` (`gooigi[storage]`) | `gooigi.task` |
+| Task identity & wire format | `TaskSpec` + canonical JSON codec + SHA-256 `task_id()` | `gooigi.spec`, `gooigi.codec` |
+| User I/O & code execution | `GooigiActivities` (`is_complete`, `requires`, `run`, `acquire_resources`) | `gooigi.activities` |
+| DAG interpreter & diamond dedup | `DAGWorkflow` (`_in_flight` map + backward pruning) | `gooigi.workflow` |
+| Dynamic `yield` dependencies | Slot-releasing yield waves (`RunResult` + `PENDING_DYNAMIC` + cycle check) | `gooigi.workflow` |
 | Live progress & ASCII summary | `@workflow.query` (`get_summary`, `get_dag_snapshot`) + `format_execution_summary()` | `gooigi.models` |
-| Global `resources = {"db": 2}` | `ResourceManagerWorkflow` Entity Workflow + Continue-As-New | `gooigi.resources` |
-| Worker routing (`task_queue="gpu"`) | Activity `task_queue` routing across worker pools | `gooigi.worker` |
-| Stateless Web UI (`gooigi[ui]`) | Starlette/Uvicorn server reading Temporal Visibility, Queries & Pending Activity Heartbeats | `gooigi.ui` |
+| Global `resources = {"db": 2}` | `ResourceManagerWorkflow` Entity Workflow (FIFO + Lease TTL + Continue-As-New) | `gooigi.resources` |
+| Worker routing (`task_queue="gpu"`) | Activity `task_queue` routing across dedicated worker pools | `gooigi.worker`, `gooigi.cli` |
+| Recurring runs & backfills | `schedule_task()` (Temporal Schedules) & `run_backfill()` | `gooigi.worker` |
+| Stateless Web UI (`gooigi[ui]`) | Starlette/Uvicorn server reading Temporal Visibility, Queries & Heartbeats | `gooigi.ui` |
 
 ## Execution Flow
 
@@ -28,51 +31,81 @@ flowchart TD
     FanOut --> Acquire["Activity: acquire_resources (optional)"]
     Acquire --> RM["ResourceManagerWorkflow (Entity Workflow)"]
     Acquire --> Run["Activity: run"]
-    Run -->|RunResult(done=False, deps)| ReleaseYield["Release slot & resource lease (PENDING_DYNAMIC)"]
+    Run -->|RunResult(done=False, deps)| ReleaseYield["Release slot & lease (PENDING_DYNAMIC)"]
     ReleaseYield --> WF
-    Run -->|finally| Release["Signal: release(lease_id)"]
+    Run -->|verify_complete=True| Verify["Post-run complete_for_version() check"]
+    Run -->|finally shielded| Release["Signal: release(lease_id)"]
     Release --> RM
 ```
 
-## Features, Guarantees & Tradeoffs
+## Where State Lives (No Separate Metadata DB)
 
-Understanding **what Gooigi guarantees** — and where its deliberate simplifications stop — is essential before running it in production.
+Gooigi does **not** run or require its own metadata database (no Postgres, MySQL, or SQLite to provision or migrate). All state is split across two systems you already operate:
 
-### Single-Workflow DAG Interpreter (`DAGWorkflow`)
-- **Purpose**: Coordinate backward pruning, diamond deduplication, cycle validation, and live summaries in one durable workflow with minimal latency and Temporal Action cost.
-- **Guarantees**: Every `task_id()` runs at most once **within a single DAG run**, and independent sibling branches always run to completion even if another branch fails. By default (`fail_workflow_on_task_error=True`), any task failure fails the workflow with a non-retryable `ApplicationError(type="DAGFailed")` carrying both the formatted ASCII summary and the structured `ExecutionSummary` in `details[0]` (extractable via `extract_summary_from_error`).
-- **Caveats**:
-    - `_in_flight` deduplicates within one workflow, not *in-flight* across two separate concurrent DAG runs. (Modeling every task as a Child Workflow would still lack `WorkflowIdConflictPolicy.USE_EXISTING` — see [temporalio/features#558](https://github.com/temporalio/features/issues/558) — and Temporal's Relationship Viewer is strictly single-parent tree-based rather than diamond-DAG-based.)
-    - At ~15–25 history events per task, a single workflow hits Temporal's 50,000-event limit around ~1,500–2,500 tasks. Larger DAGs should split sub-DAGs into Child Workflows or combine `is_complete`/`requires` into Local Activities.
+| State | Where It Lives | Notes |
+|---|---|---|
+| Live DAG progress, task statuses, heartbeats, checkpoints | Temporal Workflow & Activity state | Queried directly via `@workflow.query` and activity heartbeats |
+| Global resource leases & FIFO waiters | `ResourceManagerWorkflow` (Temporal) | Durable Entity Workflow with automatic Continue-As-New |
+| Past run list, completed/failed DAG graphs, tracebacks | Temporal Visibility & Event History | Read on demand by the stateless `gooigi ui` server |
+| Task completeness (`ALREADY_DONE`) | Your `Target` storage (`Target.exists()`) | Decoupled from Temporal history — deleting an output triggers recomputation |
+| Cascading Merkle version hashes | Target sidecars (`.gooigi-meta.json`) or custom `Target` metadata | Stored alongside materialized outputs |
 
-### Activity Idempotency
-- **Purpose**: Prevent duplicate work when Temporal retries an activity after a crash or when concurrent DAGs race on the same task.
-- **Guarantees**: `run` re-checks `task.complete_for_version()` before invoking `task.run()`, skipping execution if the expected output already exists.
-- **Caveats**: `run` does not re-check `complete()` *after* `task.run()` returns; because users supply their own `Target` implementations (S3, GCS, databases, etc.), ensuring target writes are atomic is the `Target`'s responsibility.
+**Operational tradeoffs to keep in mind:**
 
-### Heartbeat Checkpoints (`set_checkpoint()` / `get_last_checkpoint()`)
-- **Purpose**: Provide a zero-infrastructure resume bookmark for long-running idempotent batch tasks (e.g., surviving spot-instance preemption or worker deploys) and surface live progress in the UI without adding workflow history events.
-- **Guarantees**: Once a `RecordActivityTaskHeartbeat` RPC reaches Temporal Server, Temporal durably stores the payload in workflow mutable state and delivers it to the next retry via `activity.info().heartbeat_details`.
+- **History retention**: `gooigi ui` only shows completed or failed runs within your Temporal namespace's retention window (typically 7–90 days, unless Temporal Archival is enabled). Expiring old workflow history never breaks target-driven completeness.
+- **Long-term task analytics**: Temporal Visibility is designed for filtering workflow runs by status, time, and workflow ID — not ad-hoc SQL queries across months of individual task durations. For long-term metrics, export telemetry (Prometheus/OpenTelemetry) from workers rather than adding a metadata DB.
 
-!!! warning "Best-effort bookmarks, not transactional commits"
-    `activity.heartbeat()` is **asynchronous and throttled** by Temporal SDK Core (up to `min(heartbeat_timeout * 0.8, 60s)`). If a worker crashes or raises before the next throttled flush lands on the server, progress since the previous flush is lost. Only use heartbeat checkpoints with **idempotent** chunked work and **small cursors** (a few KB, well below Temporal's 2 MB payload limit) — never accumulating full datasets or non-idempotent side effects. If you need strict per-step durability, split steps into separate Activities or a Child Workflow with Continue-As-New.
+## Guarantees, Failure Modes & Tradeoffs
 
-### Dynamic `yield` Dependencies & `async def` Tasks
-- **Purpose**: Support runtime-discovered fan-outs and recursive graphs (e.g., dynamic partitions or `Fib(n)`) without static DAG parsing limitations, with both synchronous (`def`) and asynchronous (`async def`) task methods (`run`, `requires`, `complete`, and `Target` checks).
-- **Guarantees**: When a sync or async generator `run()` yields unmet dependencies, the activity closes the generator and returns `RunResult(done=False, yielded_deps=..., progress=...)` immediately — releasing **both** the Temporal worker activity slot and any held `ResourceManagerWorkflow` lease while marking the parent `PENDING_DYNAMIC`. `DAGWorkflow` validates against cycles before scheduling, deduplicates yielded tasks via `_in_flight`, carries `set_checkpoint()` / progress durably across yield waves, and fast-forwards already-resolved yields on resume (sending back their `output()` targets via `a, b = yield [...]`).
-- **Caveats**: Matching classic Luigi, code before a `yield` re-executes on resume after newly yielded dependencies finish (so pre-`yield` logic should be idempotent, deterministic, or guarded via `get_last_checkpoint()` / an upstream task). `DAGRunInput.max_dynamic_waves` (default `100`) bounds yield waves to catch accidental non-deterministic infinite yields.
+Understanding what Gooigi guarantees — and where its deliberate boundaries lie — helps you design pipelines that behave predictably under retries, crashes, and scale.
 
-### Global Logical Resources (`ResourceManagerWorkflow`)
-- **Purpose**: Enforce cluster-wide concurrency limits (`TaskConfig(resources={"postgres": 2, "gpu": 1})`) across independent DAG runs using Temporal's Entity Workflow pattern.
-- **Guarantees**: Multi-resource requests are acquired **atomically** (a Mesa-style `while` loop around `workflow.wait_condition()` avoids both multi-resource deadlocks and concurrent wakeup races), `acquire` is idempotent on `lease_id`, over-capacity requests are rejected immediately by `@acquire.validator`, and `continue_as_new(self._state)` keeps history bounded once `workflow.all_handlers_finished()`.
-- **Caveats**: Normal task failures and cancellations release leases in `finally:`, but **hard workflow termination** skips `finally:` — production deployments should add lease TTLs / heartbeated leases. Waiting acquirers are not strictly FIFO (large multi-unit requests can be starved by continuous small requests), and a single Entity Workflow is bounded by single-workflow throughput.
+### 1. Single-Workflow DAG Interpreter (`DAGWorkflow`)
 
-### Cascading Merkle-Hashed Target Versioning (`TaskConfig(version=...)`)
-- **Purpose**: Solve Luigi's classic "stale target" problem so bumping an upstream task's version automatically invalidates and recomputes downstream outputs while leaving untouched branches `ALREADY_DONE`.
-- **Guarantees**: Computes a deterministic SHA-256 Merkle hash over `(task_id, version, upstream_effective_versions)` stored in atomic `.{filename}.gooigi-meta.json` sidecars. Fully opt-in: tasks with `version=None` preserve classic $O(1)$ root-only backward pruning.
-- **Caveats**: Versioned tasks must evaluate static `requires()` down the DAG before deciding what to prune, and dynamic `yield` dependencies are not included in the pre-run static Merkle hash.
+- **Guarantees**: Every `task_id()` runs at most once **within a single DAG workflow**. Independent sibling branches continue to completion even when another branch fails. When `fail_workflow_on_task_error=True` (the default), any failed task fails the workflow with a non-retryable `ApplicationError(type="DAGFailed")` carrying both the formatted ASCII summary and the structured `ExecutionSummary` in `details[0]` (extractable with `extract_summary_from_error`).
+- **Temporal UI summary capping**: Workflow Current Details Markdown tables are capped at 100 tasks / 100 edges so large DAGs never bloat Temporal's mutable state; the full graph remains available via `get_dag_snapshot` and the Gooigi Web UI.
+- **Scale & deduplication limits**:
+  - `_in_flight` deduplicates within one `DAGWorkflow` execution, **not** across two separate concurrent DAG runs targeting overlapping tasks. If concurrent runs may overlap on the same output, make task `run()` idempotent and use atomic target writes (or guard shared tables via `resources`).
+  - At ~15–25 history events per task, a single `DAGWorkflow` approaches Temporal's 50,000-event history limit around **1,500–2,500 tasks**. Larger pipelines should partition work into separate DAG runs (e.g., via `run_backfill()` or Child Workflows).
 
-### Execution Model, Retries & Worker Pools
-- **Sync & `async def` activity execution**: `GooigiActivities` are `async def` activities. `async def` task methods (`run`, `requires`, `complete`, and async `Target` checks) run natively on the worker's `asyncio` event loop; blocking synchronous user code runs in worker threads via `asyncio.to_thread` to avoid freezing heartbeats or gRPC polling. Unlike classic Luigi's multi-process workers, threads share the GIL, cannot be `SIGKILL`ed on timeout/cancellation, and the automatic background heartbeat loop detects worker crashes/OOMs rather than deadlocks inside user `task.run()` code.
-- **Typed parameters & canonical JSON wire format**: `TaskSpec` encodes dataclass fields into canonical JSON primitives to cross the Workflow/Activity boundary and compute deterministic SHA-256 `task_id()` hashes, then decodes them back into typed Python values inside Activities, CLI runs, and Web UI triggers. Supported types include JSON primitives (`str`, `int`, `float`, `bool`, `None`), `datetime.date`, `datetime.datetime`, `datetime.timedelta`, `Path`, `Enum`, `list`, `tuple`, `dict`, `T | None`, and nested `@dataclass` values.
-- **Task retries & worker routing**: `run_task(..., max_attempts=1)` defaults to a single attempt so deterministic errors fail fast. Override retries, timeouts, and worker queues per task via `config = TaskConfig(task_queue="gpu", max_attempts=3, ...)` and spin up specialized activity-only workers with `create_worker(client, task_queue="gpu", include_workflows=False)`.
+### 2. Activity Idempotency & Post-`run()` Verification
+
+- **Pre-run check**: Before executing `task.run()`, the `run` activity re-checks `task.complete_for_version()`, skipping work if the expected output already exists (for example after a retry or concurrent run).
+- **Post-run verification (`verify_complete=True`)**: By default, once `task.run()` finishes (and `task.output()` is not `None`), Gooigi verifies `task.complete_for_version()` and raises a **non-retryable** `ApplicationError(type="IncompleteTargetError")` if the target is still missing. This catches silent bugs where `run()` exits cleanly without writing its output instead of letting downstream tasks fail later with confusing errors. Set `TaskConfig(verify_complete=False)` to opt out for side-effect-only tasks.
+- **Fail-fast error types**: Pass `TaskConfig(non_retryable_error_types=["ValueError", "KeyError"])` to skip Temporal retries on deterministic validation or schema errors.
+
+### 3. Heartbeat Checkpoints & Auto-Heartbeating
+
+- **How it works**: `set_checkpoint()`, `set_status_message()`, and `set_progress_percentage()` record payloads via `activity.heartbeat()`. On retry, `get_last_checkpoint()` hydrates the latest persisted checkpoint from `activity.info().heartbeat_details`.
+- **Automatic background heartbeating (`auto_heartbeat=True`)**: By default, Gooigi runs a background heartbeat loop while `task.run()` executes so worker crashes and OOMs are detected within `heartbeat_timeout_seconds`.
+  - **Caveat**: Automatic heartbeating proves the worker *process* is alive, not that a synchronous thread inside `task.run()` is making progress. For tasks that explicitly call `set_progress_percentage()` or `set_checkpoint()` on every iteration and want deadlocked threads to trigger a heartbeat timeout, set `TaskConfig(auto_heartbeat=False)`.
+- **Best-effort semantics**: Temporal SDK Core throttles heartbeats asynchronously (up to `min(heartbeat_timeout * 0.8, 60s)`). Treat `set_checkpoint()` as an at-least-once cursor for **idempotent** batch work with small payloads (well below Temporal's 2 MB limit), not a transactional commit log.
+
+### 4. Dynamic `yield` Dependencies & `async def` Tasks
+
+- **Slot and lease release**: When a sync or `async def` generator `run()` yields unmet tasks, the activity closes the generator and returns `RunResult(done=False, yielded_deps=..., progress=...)`, immediately releasing both the Temporal worker slot and any held `ResourceManagerWorkflow` lease (`PENDING_DYNAMIC`).
+- **Cycle checks and wave limits**: `DAGWorkflow` rejects cyclic dynamic yields before scheduling, deduplicates yielded tasks through `_in_flight`, carries `set_checkpoint()` state across yield waves, and bounds total waves with `DAGRunInput.max_dynamic_waves` (default `100`).
+- **Re-entry rule**: Matching classic Luigi, code before a `yield` re-executes when the task resumes after newly yielded dependencies complete. Keep pre-`yield` logic deterministic and idempotent, or guard expensive setup with `get_last_checkpoint()`.
+
+### 5. Global Logical Resources (`ResourceManagerWorkflow`)
+
+`ResourceManagerWorkflow` implements Temporal's Entity Workflow pattern to enforce cluster-wide concurrency limits across all DAG runs:
+
+- **Atomic multi-resource acquisition**: Requesting `{"postgres": 2, "gpu": 1}` acquires all units atomically or waits — preventing multi-resource deadlocks.
+- **FIFO fairness**: Waiters are tracked in an ordered per-resource queue so a continuous stream of small 1-unit requests cannot starve a waiting multi-unit request.
+- **Lease TTLs & renewal**: Leases carry a configurable `lease_ttl_seconds` (default `3600s`, renewable via the `renew` signal). Even if a DAG workflow is hard-terminated (bypassing `finally:` shielded release), expired leases are automatically reaped so capacity cannot leak permanently.
+- **Safe Continue-As-New under contention**: When history crosses `continue_as_new_threshold`, pending `acquire` handlers yield `False` cleanly so `workflow.all_handlers_finished()` can complete without deadlocking; the `acquire_resources` activity transparently retries against the rotated run.
+- **Throughput ceiling**: Because a single Entity Workflow processes updates sequentially, very high acquisition rates (> tens of leases/sec) should shard pools into separate `ResourceManagerWorkflow` IDs (e.g., `rm-warehouse`, `rm-gpu`).
+
+### 6. Cascading Merkle-Hashed Target Versioning
+
+- **Opt-in**: Tasks with `version=None` and no versioned upstream preserve classic $O(1)$ root-only backward pruning with zero sidecar files.
+- **Merkle propagation**: When a task sets `TaskConfig(version="...")`, Gooigi computes a deterministic SHA-256 hash over `(task_id, version, sorted_upstream_effective_versions)` and records it in an atomic `.{filename}.gooigi-meta.json` sidecar (or via custom `Target.version_matches()` / `record_version()`).
+- **Unversioned intermediates**: Version hashes propagate through unversioned intermediate tasks (`A(v2) -> B(version=None) -> C(v1)`), ensuring `B` and `C` both invalidate and recompute when `A` bumps.
+- **Caveat**: Dynamic `yield` dependencies are discovered at runtime and are not part of the pre-run static Merkle hash.
+
+### 7. Execution Model: `async def` vs. Threads
+
+- `GooigiActivities` are `async def` activities.
+- `async def` task methods (`run`, `requires`, `complete`, and async `Target` checks) run directly on the worker's `asyncio` event loop.
+- Synchronous task methods run in worker threads via `asyncio.to_thread()` so blocking I/O does not stall heartbeats or Temporal gRPC polling.
+- Threads within one worker process share memory and the Python GIL and cannot be `SIGKILL`ed on timeout. Scale CPU-bound Python work horizontally with multiple worker OS processes/containers, and isolate non-thread-safe or killable external tools with `subprocess.run(..., timeout=...)`.

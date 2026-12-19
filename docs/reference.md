@@ -1,14 +1,18 @@
 # API Reference
 
-## Tasks & Targets
+## Tasks, Parameters & Targets
 
 ::: gooigi.task
     options:
       members:
         - Target
         - LocalTarget
+        - FsspecTarget
         - Task
+        - ExternalTask
+        - WrapperTask
         - TaskConfig
+        - param
 
 ## Wire Format (`TaskSpec`)
 
@@ -54,12 +58,15 @@
       members:
         - GooigiActivities
 
-## Worker & Client Helpers
+## Worker, Client, Schedule & Backfill Helpers
 
 ::: gooigi.worker
     options:
       members:
+        - connect_client
         - create_worker
         - ensure_resource_manager
         - run_task
+        - schedule_task
+        - run_backfill
         - extract_summary_from_error

@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 import threading
+from unittest.mock import MagicMock
 import uuid
 
 import httpx
@@ -829,3 +830,113 @@ async def test_ui_inspect_and_trigger_rich_typed_task(
         assert '"started_at": "2026-02-20T14:00:00+00:00"' in text
         assert '"window_seconds": 3600.0' in text
         assert '"env": "prod"' in text
+
+
+def _make_fake_ui_client() -> MagicMock:
+    fake_client = MagicMock()
+    fake_client.namespace = "default"
+    fake_client.service_client = MagicMock()
+    fake_client.service_client.config = MagicMock(target_host="localhost:7233")
+    return fake_client
+
+
+@dataclass(frozen=True)
+class UiAllowlistLeaf(Task):
+    path: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(self.path)
+
+
+async def test_ui_read_only_blocks_all_mutating_routes() -> None:
+    app = create_ui_app(_make_fake_ui_client(), read_only=True)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        health = await client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["read_only"] is True
+
+        for path, body in [
+            ("/api/runs/trigger", {"task": "mod:Cls"}),
+            ("/api/runs/wf-1/cancel", {}),
+            ("/api/runs/wf-1/rerun", {}),
+            ("/api/resources/rm-1/capacity", {"capacity": {"db": 1}}),
+        ]:
+            resp = await client.post(path, json=body)
+            assert resp.status_code == 403, (
+                f"Expected 403 for {path}, got {resp.status_code}"
+            )
+            assert "read-only" in resp.json()["error"].lower()
+
+
+async def test_ui_csrf_origin_check_blocks_cross_origin_posts() -> None:
+    app = create_ui_app(_make_fake_ui_client(), read_only=False)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        resp = await client.post(
+            "/api/runs/trigger",
+            json={"task": "mod:Cls"},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert resp.status_code == 403
+        assert "cross-origin" in resp.json()["error"].lower()
+
+        resp_ok = await client.post(
+            "/api/runs/trigger",
+            json={"task": "bad_format"},
+            headers={"Origin": "http://testserver"},
+        )
+        assert resp_ok.status_code == 400
+
+
+async def test_ui_allowed_modules_restricts_inspect_and_trigger() -> None:
+    app = create_ui_app(
+        _make_fake_ui_client(),
+        read_only=False,
+        allowed_modules=(UiAllowlistLeaf.__module__,),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        blocked = await client.get("/api/tasks/inspect", params={"spec": "os:PathLike"})
+        assert blocked.status_code == 403
+        assert "allowed" in blocked.json()["error"].lower()
+
+        blocked_trigger = await client.post(
+            "/api/runs/trigger",
+            json={"task": "os:PathLike"},
+        )
+        assert blocked_trigger.status_code == 403
+
+        allowed_spec = f"{UiAllowlistLeaf.__module__}:{UiAllowlistLeaf.__name__}"
+        ok = await client.get("/api/tasks/inspect", params={"spec": allowed_spec})
+        assert ok.status_code == 200
+        assert ok.json()["class_name"] == "UiAllowlistLeaf"
+
+
+def test_ui_index_html_theme_filter_counts_and_xss_hardening() -> None:
+    html = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "gooigi"
+        / "ui"
+        / "static"
+        / "index.html"
+    ).read_text(encoding="utf-8")
+
+    assert "--accent: #2ea87e;" in html
+    assert "--accent: #059669;" in html
+    assert "updateRunFilterCounts" in html
+    assert 'class="chip-count"' in html
+    assert ".replace(/'/g, '&#39;')" in html
+    assert "onclick=\"selectRun('${" not in html
+    assert "onclick=\"toggleFamilyGroup('${" not in html
+    assert "onclick=\"selectTask('${" not in html
+    assert "onclick=\"openCapModal('${" not in html
+    assert 'id="readOnlyBadge"' in html
+    assert "const PREFS_KEY = 'gooigi-ui-prefs';" in html

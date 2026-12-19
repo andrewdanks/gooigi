@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from gooigi import LocalTarget, Task, TaskConfig, __version__
-from gooigi.cli import build_parser, main
+from gooigi.cli import build_parser, build_ui_parser, build_worker_parser, main
 
 
 @dataclass(frozen=True)
@@ -216,3 +216,54 @@ def test_cli_rejects_invalid_typed_parameter(tmp_path: Path) -> None:
                 "ts=2026-01-15T10:30:00Z",
             ]
         )
+
+
+def test_cli_worker_and_ui_parsers() -> None:
+    w_args = build_worker_parser().parse_args(
+        [
+            "--task-queue",
+            "gpu",
+            "--resource",
+            "gpu=4",
+            "--lease-ttl-seconds",
+            "900",
+            "--max-concurrent-activities",
+            "8",
+            "--max-concurrent-workflow-tasks",
+            "16",
+            "--graceful-shutdown-seconds",
+            "30",
+            "--tls",
+            "--api-key",
+            "tok",
+        ]
+    )
+    assert w_args.task_queue == "gpu"
+    assert dict(w_args.resource) == {"gpu": 4}
+    assert w_args.lease_ttl_seconds == 900.0
+    assert w_args.max_concurrent_activities == 8
+    assert w_args.max_concurrent_workflow_tasks == 16
+    assert w_args.graceful_shutdown_seconds == 30.0
+    assert w_args.tls is True
+    assert w_args.api_key == "tok"
+
+    ui_args = build_ui_parser().parse_args(
+        [
+            "--read-only",
+            "--allowed-modules",
+            "my_company.pipelines",
+            "--allowed-modules",
+            "examples.",
+            "--tls",
+        ]
+    )
+    assert ui_args.read_only is True
+    assert ui_args.allowed_modules == ["my_company.pipelines", "examples."]
+    assert ui_args.tls is True
+
+    run_args = build_parser().parse_args(
+        ["mod:Task", "--tls", "--api-key", "abc", "--namespace", "prod"]
+    )
+    assert run_args.tls is True
+    assert run_args.api_key == "abc"
+    assert run_args.namespace == "prod"

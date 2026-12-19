@@ -178,3 +178,64 @@ async def test_cascading_merkle_version_invalidates_only_affected_branch(
             == TaskStatus.ALREADY_DONE
         )
         assert _RUNS[f"{run_key}:report"] == 2
+
+
+@dataclass(frozen=True)
+class MiddleUnversioned(Task):
+    work_dir: str
+    run_key: str
+
+    def requires(self) -> Task:
+        return VersionedExtract(
+            work_dir=self.work_dir,
+            run_key=self.run_key,
+            config=TaskConfig(version=_EXTRACT_VERSION.get(self.run_key, "1")),
+        )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/mid.json")
+
+    def run(self) -> None:
+        _bump_run(f"{self.run_key}:mid")
+        self.output().write_json(self.input().read_json())
+
+
+@dataclass(frozen=True)
+class DownstreamOfUnversioned(Task):
+    work_dir: str
+    run_key: str
+    config = TaskConfig(version="1")
+
+    def requires(self) -> Task:
+        return MiddleUnversioned(work_dir=self.work_dir, run_key=self.run_key)
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/down.json")
+
+    def run(self) -> None:
+        _bump_run(f"{self.run_key}:down")
+        self.output().write_json({"down_v": self.input().read_json()["extract_v"]})
+
+
+async def test_version_bump_propagates_through_unversioned_intermediate(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"unver-prop-q-{run_key}"
+    _EXTRACT_VERSION[run_key] = "1"
+    down = DownstreamOfUnversioned(work_dir=str(tmp_path), run_key=run_key)
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        s1 = await run_task(temporal_env.client, down, task_queue=queue)
+        assert s1.succeeded()
+        assert down.output().read_json() == {"down_v": "1"}
+
+        _EXTRACT_VERSION[run_key] = "2"
+        s2 = await run_task(temporal_env.client, down, task_queue=queue)
+        assert s2.succeeded()
+        assert _RUNS[f"{run_key}:extract"] == 2
+        assert _RUNS[f"{run_key}:down"] == 2
+        assert (
+            s2.outcomes[TaskSpec.from_task(down).task_id()].status
+            == TaskStatus.SUCCEEDED
+        )

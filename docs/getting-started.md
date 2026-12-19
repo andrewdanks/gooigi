@@ -1,62 +1,107 @@
 # Getting Started
 
+This guide walks through installing Gooigi, defining typed tasks, running pipelines locally without external infrastructure, and using core features like `ExternalTask`, `WrapperTask`, `FsspecTarget`, dynamic `yield`, heartbeat checkpoints, and cascading versioning.
+
 ## Installation
 
-Requires Python **3.12+**.
+Gooigi requires **Python 3.12+**.
 
-```bash
-uv add gooigi
-# or
-pip install gooigi
-```
+=== "uv"
 
-## Your First Pipeline
+    ```bash
+    uv add gooigi
 
-Define tasks as frozen dataclasses inheriting from `gooigi.Task` (or `from gooigi import Task`). Standard typed fields (`date`, `datetime`, `timedelta`, `Path`, `Enum`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded and decoded across Temporal, the CLI, and the Web UI — and user task modules never import `temporalio`:
+    # Optional: stateless Web UI
+    uv add "gooigi[ui]"
+
+    # Optional: S3 / GCS / Azure / HDFS via fsspec
+    uv add "gooigi[storage]"
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install gooigi
+
+    # Optional extras
+    pip install "gooigi[ui]"
+    pip install "gooigi[storage]"
+    ```
+
+## 1. Define Your First Pipeline
+
+Every task is a frozen Python dataclass inheriting from `gooigi.Task`. User task modules never import `temporalio`.
+
+Standard typed fields (`str`, `int`, `float`, `bool`, `date`, `datetime`, `timedelta`, `Path`, `Enum`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded to canonical JSON across Temporal, the CLI, and the Web UI.
 
 ```python
+# pipeline.py
 from dataclasses import dataclass
 import datetime
 import gooigi
 
 
 @dataclass(frozen=True)
-class Extract(gooigi.Task):
+class ExtractEvents(gooigi.Task):
     date: datetime.date
     work_dir: str
 
     def output(self) -> gooigi.LocalTarget:
-        return gooigi.LocalTarget(f"{self.work_dir}/raw_{self.date.isoformat()}.txt")
+        return gooigi.LocalTarget(
+            f"{self.work_dir}/events_{self.date.isoformat()}.json"
+        )
 
     def run(self) -> None:
-        self.output().write_text(f"events:{self.date.isoformat()}\n")
+        # write_json writes to a sibling temp file and atomically os.replace()s
+        self.output().write_json(
+            {"date": self.date.isoformat(), "events": ["signup", "purchase", "logout"]}
+        )
 
 
 @dataclass(frozen=True)
-class Summarize(gooigi.Task):
+class CountEvents(gooigi.Task):
     date: datetime.date
     work_dir: str
 
     def requires(self) -> gooigi.Task:
-        return Extract(date=self.date, work_dir=self.work_dir)
+        return ExtractEvents(date=self.date, work_dir=self.work_dir)
 
     def output(self) -> gooigi.LocalTarget:
         return gooigi.LocalTarget(
-            f"{self.work_dir}/summary_{self.date.isoformat()}.txt"
+            f"{self.work_dir}/counts_{self.date.isoformat()}.json"
         )
 
     def run(self) -> None:
-        raw = self.input().read_text()
-        self.output().write_text(f"summary({raw.strip()})\n")
+        raw = self.input().read_json()
+        self.output().write_json({"date": raw["date"], "count": len(raw["events"])})
 ```
 
-Run the pipeline against an ephemeral local Temporal server (zero external infrastructure required) or against a running Temporal server:
+### Run It Locally
+
+Run from the CLI with `--local` (spins up an ephemeral Temporal dev server and embedded worker automatically):
+
+```bash
+gooigi pipeline:CountEvents --local \
+  --param date=2026-01-15 \
+  --param work_dir=/tmp/gooigi_quickstart
+```
+
+Add `--ui` to keep the interactive Web UI open on port `8082` (`127.0.0.1:8082`) so you can inspect the DAG, parameters, and timings:
+
+```bash
+gooigi pipeline:CountEvents --local --ui \
+  --param date=2026-01-15 \
+  --param work_dir=/tmp/gooigi_quickstart
+```
+
+Or run programmatically in Python (useful for integration tests):
 
 ```python
 import asyncio
 import datetime
 from temporalio.testing import WorkflowEnvironment
 from gooigi import create_worker, run_task
+from pipeline import CountEvents
 
 
 async def main() -> None:
@@ -66,7 +111,9 @@ async def main() -> None:
     ):
         summary = await run_task(
             env.client,
-            Summarize(date=datetime.date(2026, 1, 15), work_dir="/tmp/gooigi_demo"),
+            CountEvents(
+                date=datetime.date(2026, 1, 15), work_dir="/tmp/gooigi_quickstart"
+            ),
         )
         print(summary.format_ascii())
 
@@ -74,147 +121,201 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-## Dynamic `yield` Dependencies & `async def` Tasks
+## 2. Task Identity & `param(significant=False)`
 
-If dependencies are only known at runtime, make `run()` a sync or `async def` generator and `yield` a `Task` or `list[Task]`. Just like classic Luigi, yielding unmet dependencies releases both the worker activity slot and any held logical resource leases (marking the task `PENDING_DYNAMIC`) while the yielded tasks execute, then resumes and fast-forwards already-resolved yields:
-
-```python
-from collections.abc import AsyncGenerator
-from dataclasses import dataclass
-from gooigi import LocalTarget, Task
-
-
-@dataclass(frozen=True)
-class ProcessPartition(Task):
-    partition: str
-    work_dir: str
-
-    def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/part_{self.partition}.txt")
-
-    async def run(self) -> None:
-        self.output().write_text(f"done:{self.partition}\n")
-
-
-@dataclass(frozen=True)
-class DynamicRollup(Task):
-    work_dir: str
-
-    def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/rollup.txt")
-
-    async def run(self) -> AsyncGenerator[list[Task], list[LocalTarget]]:
-        outputs = yield [
-            ProcessPartition(partition=p, work_dir=self.work_dir)
-            for p in ("us-east", "eu-west", "ap-south")
-        ]
-        combined = "".join(target.read_text() for target in outputs)
-        self.output().write_text(combined)
-```
-
-`requires()` (paired with `await self.ainput()`), `complete()`, and custom `Target` methods (`exists()`, `version_matches()`, `record_version()`) also support `async def`.
-
-## Global Logical Resources
-
-Limit concurrency against shared external systems (databases, GPUs, rate-limited APIs) by declaring `TaskConfig(resources=...)` on a task and starting `ResourceManagerWorkflow`:
+By default, every dataclass field participates in `TaskSpec.task_id()`. If a task accepts a runtime tuning knob (such as batch size, log verbosity, or thread count) that does **not** change what output artifact the task produces, mark it with `gooigi.param(significant=False)`:
 
 ```python
 from dataclasses import dataclass
-from gooigi import (
-    DEFAULT_RESOURCE_MANAGER_ID,
-    Task,
-    TaskConfig,
-    ensure_resource_manager,
-    run_task,
-)
+import datetime
+import gooigi
 
 
 @dataclass(frozen=True)
-class DbQueryTask(Task):
-    query_id: int
-    config = TaskConfig(resources={"db": 1})
+class ExportPartition(gooigi.Task):
+    date: datetime.date
+    batch_size: int = gooigi.param(default=1000, significant=False)
+
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(f"/tmp/export_{self.date.isoformat()}.jsonl")
 
     def run(self) -> None: ...
 ```
 
-Before calling `run_task`, call `ensure_resource_manager(client, capacity={"db": 2})` and pass `resource_manager_id=DEFAULT_RESOURCE_MANAGER_ID` to `run_task(...)`.
+`ExportPartition(date=..., batch_size=500)` and `ExportPartition(date=..., batch_size=5000)` share the same `task_id()` and deduplicate within a DAG, while each instance still receives its configured `batch_size` inside `run()`.
 
-## Resuming Mid-Work with Heartbeat Checkpoints
+## 3. `ExternalTask`, `WrapperTask`, and Cloud Storage (`FsspecTarget`)
 
-Long-running tasks can persist incremental progress into Temporal Activity Heartbeat details using `set_checkpoint()`, `set_status_message()`, and `set_progress_percentage()`, then resume right where they left off on retry via `get_last_checkpoint()` / `get_last_progress()`:
+### Waiting on External Data (`ExternalTask`)
+
+Use `gooigi.ExternalTask` for upstream files or tables produced outside Gooigi. It checks `output().exists()` and fails with a clear message if the data has not arrived:
 
 ```python
-from dataclasses import dataclass
-from gooigi import LocalTarget, Task, TaskConfig
-
-
 @dataclass(frozen=True)
-class ResumableBatchJob(Task):
-    total_items: int
-    work_dir: str
-    config = TaskConfig(
-        max_attempts=3,
-        retry_initial_interval_seconds=0.5,
-        heartbeat_timeout_seconds=10,
-    )
+class RawUpstreamDrop(gooigi.ExternalTask):
+    path: str
 
-    def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/resumable_batch.json")
-
-    def run(self) -> None:
-        # Hydrated automatically from Temporal's activity.info().heartbeat_details
-        processed: list[int] = list(self.get_last_checkpoint(default=[]))
-        resumed_from = len(processed)
-
-        for idx in range(resumed_from, self.total_items):
-            processed.append(idx)
-            self.set_status_message(
-                f"Processed item {len(processed)}/{self.total_items}"
-            )
-            self.set_progress_percentage((len(processed) / self.total_items) * 100.0)
-            self.set_checkpoint(list(processed))
-
-        self.output().write_json({"processed": processed, "resumed_from": resumed_from})
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(self.path)
 ```
 
-See Demo 4 in `examples/demo_pipeline.py` for a runnable crash-and-resume demonstration.
+### Grouping Tasks (`WrapperTask`)
 
-!!! warning "Heartbeat checkpoints are best-effort bookmarks"
-    Temporal throttles heartbeats asynchronously (up to `min(heartbeat_timeout * 0.8, 60s)`), so a crash before the next flush can lose recent progress. Treat `set_checkpoint()` as an at-least-once cursor for **idempotent** batch work (keeping payloads small, e.g., an offset or page token) rather than a transactional commit log. See [Architecture](architecture.md#heartbeat-checkpoints-set_checkpoint-get_last_checkpoint) for details.
-
-## Cascading Target Versioning
-
-Opt into Merkle-hashed cascading invalidation by setting `TaskConfig(version=...)`. When an upstream task bumps its version (e.g. `"1"` -> `"2"`), downstream tasks automatically recompute while untouched branches stay `ALREADY_DONE`:
+Use `gooigi.WrapperTask` when a root task produces no output of its own and is complete once all `requires()` tasks are complete:
 
 ```python
+@dataclass(frozen=True)
+class AllRegions(gooigi.WrapperTask):
+    date: datetime.date
+    work_dir: str
+
+    def requires(self) -> list[gooigi.Task]:
+        return [
+            CountEvents(date=self.date, work_dir=f"{self.work_dir}/{region}")
+            for region in ("us", "eu", "ap")
+        ]
+```
+
+### Cloud Targets (`FsspecTarget`)
+
+Install `gooigi[storage]` (plus the backend driver such as `s3fs`, `gcsfs`, or `adlfs`) to read and write cloud object stores with the same `Target` API as `LocalTarget`:
+
+```python
+@dataclass(frozen=True)
+class PublishMetrics(gooigi.Task):
+    bucket_prefix: str
+    date: datetime.date
+
+    def output(self) -> gooigi.FsspecTarget:
+        return gooigi.FsspecTarget(
+            f"{self.bucket_prefix}/metrics/{self.date.isoformat()}.json"
+        )
+
+    def run(self) -> None:
+        self.output().write_json({"date": self.date.isoformat(), "status": "ok"})
+```
+
+Pass any `fsspec` URI (for example `s3://...`, `gs://...`, `az://...`, or `memory://...` in tests) plus optional `storage_options={...}` for credentials or endpoint overrides.
+
+## 4. Dynamic `yield` Dependencies & `async def` Tasks
+
+When dependencies are only known after inspecting data at runtime, make `run()` a sync or `async def` generator and `yield` a `Task` or `list[Task]`.
+
+Yielding unmet tasks releases both the worker activity slot and any held resource leases (`PENDING_DYNAMIC`) while the yielded tasks run, then resumes `run()` with the resolved `Target` objects:
+
+```python
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from gooigi import LocalTarget, Task, TaskConfig
+import gooigi
 
 
 @dataclass(frozen=True)
-class ExtractUsers(Task):
+class ProcessShard(gooigi.Task):
+    shard: str
     work_dir: str
-    config = TaskConfig(version="2")  # Bumping from "1" invalidates downstream!
 
-    def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/users.json")
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(f"{self.work_dir}/shard_{self.shard}.txt")
+
+    async def run(self) -> None:
+        self.output().write_text(f"ok:{self.shard}\n")
+
+
+@dataclass(frozen=True)
+class DynamicRollup(gooigi.Task):
+    work_dir: str
+
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(f"{self.work_dir}/rollup.txt")
+
+    async def run(self) -> AsyncGenerator[list[gooigi.Task], list[gooigi.LocalTarget]]:
+        outputs = yield [
+            ProcessShard(shard=s, work_dir=self.work_dir)
+            for s in ("us-east", "eu-west", "ap-south")
+        ]
+        self.output().write_text("".join(t.read_text() for t in outputs))
+```
+
+`requires()` (paired with `await self.ainput()`), `complete()`, and custom `Target` methods also accept `async def`.
+
+## 5. Retries, Target Verification & Heartbeat Checkpoints
+
+Configure per-task execution policy via `TaskConfig`:
+
+```python
+@dataclass(frozen=True)
+class ResumableBatchJob(gooigi.Task):
+    total_items: int
+    work_dir: str
+    config = gooigi.TaskConfig(
+        max_attempts=3,
+        retry_initial_interval_seconds=1.0,
+        non_retryable_error_types=["ValueError"],  # Fail fast on bad input
+        heartbeat_timeout_seconds=15,
+        verify_complete=True,  # Default: fails fast if run() forgets to write output()
+    )
+
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(f"{self.work_dir}/batch.json")
+
+    def run(self) -> None:
+        # Restored from Temporal Activity Heartbeat details on retry
+        done: list[int] = list(self.get_last_checkpoint(default=[]))
+        for idx in range(len(done), self.total_items):
+            done.append(idx)
+            self.set_status_message(f"Processed {len(done)}/{self.total_items}")
+            self.set_progress_percentage((len(done) / self.total_items) * 100.0)
+            self.set_checkpoint(list(done))
+        self.output().write_json({"processed": done})
+```
+
+!!! warning "Heartbeat checkpoints are best-effort bookmarks"
+    Temporal SDK Core throttles heartbeats asynchronously (up to `min(heartbeat_timeout * 0.8, 60s)`). Treat `set_checkpoint()` as an at-least-once cursor for **idempotent** batch work with small payloads (an offset or page token), not a transactional commit log.
+
+## 6. Cascading Target Versioning
+
+Opt into Merkle-hashed invalidation by setting `TaskConfig(version=...)`. When an upstream task bumps its version (`"1"` -> `"2"`), Gooigi automatically invalidates and recomputes downstream targets — even across unversioned intermediate tasks — while untouched branches remain `ALREADY_DONE`:
+
+```python
+@dataclass(frozen=True)
+class ExtractUsers(gooigi.Task):
+    work_dir: str
+    config = gooigi.TaskConfig(version="2")
+
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(f"{self.work_dir}/users.json")
 
     def run(self) -> None:
         self.output().write_json({"schema": self.config.version})
 
 
 @dataclass(frozen=True)
-class BuildReport(Task):
+class BuildReport(gooigi.Task):
     work_dir: str
-    config = TaskConfig(version="1")
+    config = gooigi.TaskConfig(version="1")
 
-    def requires(self) -> Task:
+    def requires(self) -> gooigi.Task:
         return ExtractUsers(work_dir=self.work_dir)
 
-    def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/report.json")
+    def output(self) -> gooigi.LocalTarget:
+        return gooigi.LocalTarget(f"{self.work_dir}/report.json")
 
     def run(self) -> None:
         users = self.input().read_json()
         self.output().write_json({"report_from": users["schema"]})
 ```
+
+## 7. Global Logical Resources
+
+Limit concurrency against shared external systems (databases, GPUs, rate-limited APIs) across all DAG runs:
+
+```python
+@dataclass(frozen=True)
+class WarehouseQuery(gooigi.Task):
+    query_id: int
+    config = gooigi.TaskConfig(resources={"warehouse": 1})
+
+    def run(self) -> None: ...
+```
+
+Start or sync the `ResourceManagerWorkflow` once with `ensure_resource_manager(client, capacity={"warehouse": 4}, sync_capacity=True)` (or pass `--resource warehouse=4` to `gooigi worker`), then pass `resource_manager_id=DEFAULT_RESOURCE_MANAGER_ID` to `run_task()`.

@@ -7,22 +7,22 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='28' y1='14' x2='100' y2='112' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%2386efac'/%3E%3Cstop offset='45%25' stop-color='%2322c55e'/%3E%3Cstop offset='100%25' stop-color='%23047857'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M44 39C48 54 41 66 24 74L48 98C53 80 57 74 64 74C71 74 75 80 80 98L104 74C87 66 80 54 84 39Z' fill='url(%23g)'/%3E%3Ccircle cx='64' cy='34' r='22' fill='url(%23g)'/%3E%3Ccircle cx='34' cy='90' r='20' fill='url(%23g)'/%3E%3Ccircle cx='94' cy='90' r='20' fill='url(%23g)'/%3E%3Cpath d='M50 26A15 15 0 0 1 65 18' stroke='%23fff' stroke-width='4' stroke-linecap='round' opacity='.45'/%3E%3Ccircle cx='64' cy='34' r='6.5' fill='%23ecfdf5' opacity='.92'/%3E%3Ccircle cx='34' cy='90' r='5.5' fill='%23ecfdf5' opacity='.88'/%3E%3Ccircle cx='94' cy='90' r='5.5' fill='%23ecfdf5' opacity='.88'/%3E%3C/svg%3E" />
 <style>
   :root {
-    --bg: #0b0e14;
-    --bg-elevated: #121722;
-    --bg-card: #171e2c;
-    --bg-hover: #1e2738;
-    --border: #253046;
-    --border-strong: #344361;
-    --text: #e6edf7;
-    --text-muted: #8b9bb4;
-    --text-dim: #64748b;
-    --accent: #6366f1;
-    --accent-soft: rgba(99, 102, 241, 0.16);
+    --bg: #0f1211;
+    --bg-elevated: #151918;
+    --bg-card: #1a201e;
+    --bg-hover: #222927;
+    --border: #2a322f;
+    --border-strong: #3a4540;
+    --text: #e6ebe9;
+    --text-muted: #939f9a;
+    --text-dim: #6e7a75;
+    --accent: #2ea87e;
+    --accent-soft: rgba(46, 168, 126, 0.14);
 
-    --status-running: #3b82f6;
-    --status-running-bg: rgba(59, 130, 246, 0.15);
-    --status-succeeded: #10b981;
-    --status-succeeded-bg: rgba(16, 185, 129, 0.15);
+    --status-running: #38bdf8;
+    --status-running-bg: rgba(56, 189, 248, 0.15);
+    --status-succeeded: #22c55e;
+    --status-succeeded-bg: rgba(34, 197, 94, 0.15);
     --status-already: #14b8a6;
     --status-already-bg: rgba(20, 184, 166, 0.14);
     --status-pending: #94a3b8;
@@ -36,24 +36,28 @@
 
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
-    --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-    --grid-dot: rgba(148, 163, 184, 0.12);
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    --grid-dot: rgba(147, 159, 154, 0.13);
   }
 
   [data-theme="light"] {
-    --bg: #f6f8fb;
+    --bg: #f6faf8;
     --bg-elevated: #ffffff;
     --bg-card: #ffffff;
-    --bg-hover: #f1f5f9;
-    --border: #e2e8f0;
-    --border-strong: #cbd5e1;
-    --text: #0f172a;
-    --text-muted: #475569;
-    --text-dim: #64748b;
-    --accent: #4f46e5;
-    --accent-soft: rgba(79, 70, 229, 0.10);
-    --shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
-    --grid-dot: rgba(100, 116, 139, 0.16);
+    --bg-hover: #edf5f0;
+    --border: #d8e5dd;
+    --border-strong: #bdd1c5;
+    --text: #0f1f17;
+    --text-muted: #466052;
+    --text-dim: #647e70;
+    --accent: #059669;
+    --accent-soft: rgba(5, 150, 105, 0.11);
+    --status-running: #0284c7;
+    --status-running-bg: rgba(2, 132, 199, 0.12);
+    --status-succeeded: #15803d;
+    --status-succeeded-bg: rgba(21, 128, 61, 0.12);
+    --shadow: 0 6px 20px rgba(15, 31, 23, 0.08);
+    --grid-dot: rgba(70, 96, 82, 0.16);
   }
 
   * { box-sizing: border-box; }
@@ -239,13 +243,28 @@
 
   /* Runs Sidebar */
   .sidebar {
-    width: 310px;
+    width: 340px;
     min-width: 260px;
+    max-width: 560px;
+    flex-shrink: 0;
     background: var(--bg-elevated);
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
     overflow: hidden;
+  }
+  .sidebar-resizer {
+    width: 5px;
+    cursor: col-resize;
+    background: transparent;
+    flex-shrink: 0;
+    margin-left: -3px;
+    z-index: 5;
+    transition: background 0.12s;
+  }
+  .sidebar-resizer:hover,
+  .sidebar-resizer.dragging {
+    background: var(--accent);
   }
   .sidebar-header {
     padding: 12px;
@@ -383,21 +402,21 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding-left: 10px;
+    padding-left: 8px;
     margin-top: 2px;
     border-left: 1px solid var(--border);
-    margin-left: 12px;
+    margin-left: 8px;
   }
   .family-items.collapsed { display: none; }
   .run-item {
-    padding: 9px 10px;
+    padding: 8px 10px;
     border-radius: 8px;
     border: 1px solid transparent;
     cursor: pointer;
     transition: background 0.1s, border-color 0.1s;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
   }
   .run-item:hover { background: var(--bg-hover); }
   .run-item.selected {
@@ -406,9 +425,12 @@
   }
   .run-item-top {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 7px;
     justify-content: space-between;
+  }
+  .run-item-top .dot {
+    margin-top: 4px;
   }
   .run-title {
     font-weight: 600;
@@ -417,14 +439,52 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     flex: 1;
+    min-width: 0;
+  }
+  .run-args {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+  }
+  .arg-pill {
+    display: inline-flex;
+    align-items: baseline;
+    max-width: 100%;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1.45;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .run-item.selected .arg-pill {
+    background: var(--bg-elevated);
+  }
+  .arg-k {
+    color: var(--text-dim);
+  }
+  .arg-v {
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .arg-more {
+    color: var(--text-muted);
+    font-style: italic;
   }
   .run-meta {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 11px;
-    color: var(--text-muted);
+    font-size: 10.5px;
+    color: var(--text-dim);
     font-family: var(--mono);
   }
   .run-wfid {
@@ -708,8 +768,19 @@
   }
   .mini-tag.root {
     background: var(--accent-soft);
-    border-color: rgba(99, 102, 241, 0.4);
+    border-color: rgba(46, 168, 126, 0.38);
     color: var(--accent);
+  }
+  .chip-count {
+    display: inline-block;
+    margin-left: 4px;
+    font-family: var(--mono);
+    font-size: 10px;
+    opacity: 0.78;
+    font-variant-numeric: tabular-nums;
+  }
+  .chip.active .chip-count {
+    opacity: 0.95;
   }
 
   .progress-wrap {
@@ -1202,6 +1273,7 @@
     </div>
     <span>Gooigi</span>
     <span class="version-tag" id="versionTag">v0.1.0</span>
+    <span class="version-tag" id="readOnlyBadge" style="display:none;">Read-only</span>
   </div>
 
   <nav class="nav-tabs" aria-label="Primary">
@@ -1214,7 +1286,7 @@
   </nav>
 
   <div class="topbar-right">
-    <button class="btn btn-primary" onclick="openTriggerModal()" title="Trigger a Gooigi task ad-hoc">+ Trigger Task</button>
+    <button class="btn btn-primary" id="triggerTaskBtn" onclick="openTriggerModal()" title="Trigger a Gooigi task ad-hoc">+ Trigger Task</button>
     <div class="conn-pill" id="connPill" title="Temporal connection">
       <span class="conn-dot" id="connDot"></span>
       <span id="connText">connecting…</span>
@@ -1233,15 +1305,15 @@
 <div class="main-shell">
   <!-- DAG RUNS VIEW -->
   <section class="view-panel active" id="view-runs">
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
         <input type="search" class="search-input" id="runSearch" placeholder="Filter runs by task or workflow ID…" oninput="renderRunsList()" />
         <div class="sidebar-controls">
           <div class="filter-row" id="statusFilters">
-            <button class="chip active" data-status="" onclick="setRunStatusFilter('')">All</button>
-            <button class="chip" data-status="RUNNING" onclick="setRunStatusFilter('RUNNING')">Running</button>
-            <button class="chip" data-status="COMPLETED" onclick="setRunStatusFilter('COMPLETED')">OK</button>
-            <button class="chip" data-status="FAILED" onclick="setRunStatusFilter('FAILED')">Failed</button>
+            <button class="chip active" data-status="" onclick="setRunStatusFilter('')">All<span class="chip-count" data-count-for="">0</span></button>
+            <button class="chip" data-status="RUNNING" onclick="setRunStatusFilter('RUNNING')">Running<span class="chip-count" data-count-for="RUNNING">0</span></button>
+            <button class="chip" data-status="COMPLETED" onclick="setRunStatusFilter('COMPLETED')">OK<span class="chip-count" data-count-for="COMPLETED">0</span></button>
+            <button class="chip" data-status="FAILED" onclick="setRunStatusFilter('FAILED')">Failed<span class="chip-count" data-count-for="FAILED">0</span></button>
           </div>
           <div class="group-toggle" title="Group sidebar runs">
             <button class="group-btn active" data-group="family" onclick="setRunsGroupBy('family')">Family</button>
@@ -1253,6 +1325,7 @@
         <div class="empty-state"><p>Loading DAG runs…</p></div>
       </div>
     </aside>
+    <div class="sidebar-resizer" id="sidebarResizer" title="Drag to resize sidebar"></div>
 
     <main class="workspace" id="workspace">
       <div class="empty-state" id="noRunSelected">
@@ -1513,6 +1586,8 @@ const state = {
   editingRmId: null,
   detailReqSeq: 0,
   closedCache: new Map(),
+  readOnly: false,
+  sidebarWidth: 340,
 };
 
 const NODE_W = 246;
@@ -1523,7 +1598,8 @@ function esc(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function showToast(msg) {
@@ -1571,19 +1647,20 @@ function formatParamsInline(params) {
   return entries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ');
 }
 
-const PREFS_KEY = 'tl-ui-prefs';
+const PREFS_KEY = 'gooigi-ui-prefs';
+const LEGACY_PREFS_KEY = 'tl-ui-prefs';
 
 function loadPrefs() {
   let prefs = {};
   try {
-    const raw = localStorage.getItem(PREFS_KEY);
+    const raw = localStorage.getItem(PREFS_KEY) || localStorage.getItem(LEGACY_PREFS_KEY);
     if (raw) prefs = JSON.parse(raw) || {};
   } catch (_) {}
 
-  // Backwards compatibility with legacy theme key
+  // Backwards compatibility with legacy theme keys
   if (!prefs.theme) {
     try {
-      const legacyTheme = localStorage.getItem('tl-ui-theme');
+      const legacyTheme = localStorage.getItem('gooigi-ui-theme') || localStorage.getItem('tl-ui-theme');
       if (legacyTheme === 'light' || legacyTheme === 'dark') prefs.theme = legacyTheme;
     } catch (_) {}
   }
@@ -1608,6 +1685,12 @@ function loadPrefs() {
   if (prefs.runsGroupBy === 'family' || prefs.runsGroupBy === 'flat') {
     state.runsGroupBy = prefs.runsGroupBy;
   }
+  const sw = Number(prefs.sidebarWidth);
+  if (sw >= 260 && sw <= 560) {
+    state.sidebarWidth = sw;
+    const sb = document.getElementById('sidebar');
+    if (sb) sb.style.width = `${sw}px`;
+  }
 }
 
 function savePrefs() {
@@ -1619,10 +1702,11 @@ function savePrefs() {
     subTab: state.subTab,
     runStatusFilter: state.runStatusFilter,
     runsGroupBy: state.runsGroupBy,
+    sidebarWidth: state.sidebarWidth,
   };
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
-    localStorage.setItem('tl-ui-theme', theme);
+    localStorage.setItem('gooigi-ui-theme', theme);
   } catch (_) {}
 }
 
@@ -1673,11 +1757,27 @@ function switchSubTab(sub, { pushUrl = true, persist = true } = {}) {
   if (sub === 'table' && state.runDetail) renderTaskTable();
 }
 
+function updateRunFilterCounts() {
+  const counts = {
+    '': state.runs.length,
+    'RUNNING': 0,
+    'COMPLETED': 0,
+    'FAILED': 0,
+  };
+  for (const r of state.runs) {
+    if (r.status in counts) counts[r.status] += 1;
+  }
+  document.querySelectorAll('#statusFilters .chip-count').forEach(el => {
+    const key = el.dataset.countFor ?? '';
+    el.textContent = String(counts[key] ?? 0);
+  });
+}
+
 function setRunStatusFilter(st, { persist = true, refresh = true } = {}) {
   state.runStatusFilter = st;
   document.querySelectorAll('#statusFilters .chip').forEach(c => c.classList.toggle('active', c.dataset.status === st));
   if (persist) savePrefs();
-  if (refresh) fetchRuns();
+  if (refresh) renderRunsList();
 }
 
 async function fetchJson(url, opts) {
@@ -1687,10 +1787,26 @@ async function fetchJson(url, opts) {
   return data;
 }
 
+function applyReadOnlyUi() {
+  const ro = Boolean(state.readOnly);
+  const badge = document.getElementById('readOnlyBadge');
+  if (badge) badge.style.display = ro ? 'inline-flex' : 'none';
+  for (const id of ['triggerTaskBtn', 'rerunBtn', 'cloneRunBtn']) {
+    const el = document.getElementById(id);
+    if (el) el.style.display = ro ? 'none' : '';
+  }
+  if (ro) {
+    const cancelBtn = document.getElementById('cancelRunBtn');
+    if (cancelBtn) cancelBtn.style.display = 'none';
+  }
+}
+
 async function fetchHealth() {
   try {
     const h = await fetchJson('/api/health');
     document.getElementById('versionTag').textContent = `v${h.version}`;
+    state.readOnly = Boolean(h.read_only);
+    applyReadOnlyUi();
     document.getElementById('connDot').classList.remove('err');
     document.getElementById('connText').textContent = `${h.namespace} @ ${h.target_host}`;
   } catch (err) {
@@ -1701,18 +1817,21 @@ async function fetchHealth() {
 
 async function fetchRuns() {
   try {
-    const q = new URLSearchParams({ limit: '60' });
-    if (state.runStatusFilter) q.set('status', state.runStatusFilter);
+    const q = new URLSearchParams({ limit: '100' });
     const data = await fetchJson(`/api/runs?${q}`);
     state.runs = data.runs || [];
+    updateRunFilterCounts();
 
     const runningCount = state.runs.filter(r => r.status === 'RUNNING').length;
     const badge = document.getElementById('navRunsBadge');
     badge.textContent = runningCount > 0 ? `${runningCount} live` : String(state.runs.length);
     badge.classList.toggle('running', runningCount > 0);
 
-    if (!state.selectedWorkflowId && state.runs.length > 0) {
-      const firstRunning = state.runs.find(r => r.status === 'RUNNING') || state.runs[0];
+    const visible = state.runStatusFilter
+      ? state.runs.filter(r => r.status === state.runStatusFilter)
+      : state.runs;
+    if (!state.selectedWorkflowId && visible.length > 0) {
+      const firstRunning = visible.find(r => r.status === 'RUNNING') || visible[0];
       await selectRun(firstRunning.workflow_id, firstRunning.run_id, null, { pushUrl: false });
     } else {
       renderRunsList();
@@ -1739,22 +1858,136 @@ function toggleFamilyGroup(family) {
   renderRunsList();
 }
 
+function parseRunSummary(summary, taskFamily) {
+  const raw = String(summary || '').trim();
+  const paren = raw.indexOf('(');
+  if (paren === -1) {
+    return { name: taskFamily || raw, args: [] };
+  }
+  const name = raw.slice(0, paren).trim() || taskFamily || raw;
+  let inner = raw.slice(paren + 1).trim();
+  if (inner.endsWith(')')) inner = inner.slice(0, -1).trim();
+  if (!inner) return { name, args: [] };
+
+  const args = [];
+  let buf = '';
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      buf += ch;
+      if (ch === quote && inner[i - 1] !== '\\') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      buf += ch;
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      buf += ch;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      buf += ch;
+    } else if (ch === ',' && depth === 0) {
+      if (buf.trim()) args.push(buf.trim());
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf.trim()) args.push(buf.trim());
+
+  const parsed = args.map(part => {
+    const eq = part.indexOf('=');
+    if (eq === -1) return { key: '', value: part };
+    return { key: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim() };
+  });
+  return { name, args: parsed };
+}
+
+function formatArgValue(rawVal) {
+  let v = String(rawVal || '').trim();
+  if ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"'))) {
+    v = v.slice(1, -1);
+  }
+  const full = v;
+  // Shorten long path/URI values from the left so the distinguishing suffix stays visible
+  if ((v.includes('/') || v.includes('\\')) && v.length > 18) {
+    const segs = v.split('/').filter(Boolean);
+    if (segs.length >= 2) {
+      const tail = segs.slice(-2).join('/');
+      const candidate = `…/${tail}`;
+      if (candidate.length <= 26) return { display: candidate, full };
+      return { display: `…/${segs[segs.length - 1]}`, full };
+    }
+  }
+  if (v.length > 26) {
+    return { display: `${v.slice(0, 25)}…`, full };
+  }
+  return { display: v, full };
+}
+
+function formatShortWfId(wfId) {
+  const s = String(wfId || '');
+  const m = s.match(/-([0-9a-f]{6,12})$/i);
+  return m ? `#${m[1]}` : s;
+}
+
+function renderArgPills(args, maxPills = 4) {
+  if (!args.length) return '';
+  const shown = args.slice(0, maxPills).map(a => {
+    const { display, full } = formatArgValue(a.value);
+    const tip = a.key ? `${a.key}=${full}` : full;
+    if (a.key) {
+      return `<span class="arg-pill" title="${esc(tip)}"><span class="arg-k">${esc(a.key)}=</span><span class="arg-v">${esc(display)}</span></span>`;
+    }
+    return `<span class="arg-pill" title="${esc(tip)}"><span class="arg-v">${esc(display)}</span></span>`;
+  });
+  if (args.length > maxPills) {
+    const rest = args.slice(maxPills).map(a => (a.key ? `${a.key}=${a.value}` : a.value)).join(', ');
+    shown.push(`<span class="arg-pill arg-more" title="${esc(rest)}">+${args.length - maxPills}</span>`);
+  }
+  return `<div class="run-args">${shown.join('')}</div>`;
+}
+
 function renderRunRow(r, { compact = false } = {}) {
   const sel = r.workflow_id === state.selectedWorkflowId && (!state.selectedRunId || r.run_id === state.selectedRunId);
-  let titleText = r.summary || r.workflow_id;
-  if (compact && r.task_family && titleText.startsWith(`${r.task_family}(`)) {
-    titleText = titleText.slice(r.task_family.length);
+  const { name, args } = parseRunSummary(r.summary || r.workflow_id, r.task_family);
+  const shortWf = formatShortWfId(r.workflow_id);
+  const rel = formatRelTime(r.start_time);
+  const dur = formatDuration(r.start_time, r.close_time);
+
+  if (compact) {
+    const mainHtml = args.length
+      ? renderArgPills(args, 4)
+      : `<span class="run-title" style="color:var(--text-muted); font-weight:500;" title="${esc(r.summary || r.workflow_id)}">(no params)</span>`;
+    return `
+      <div class="run-item ${sel ? 'selected' : ''}" data-wf-id="${esc(r.workflow_id)}" data-run-id="${esc(r.run_id)}">
+        <div class="run-item-top">
+          <span class="dot dot-${esc(r.status)}"></span>
+          ${mainHtml}
+          <span style="font-size:10.5px; color:var(--text-dim); white-space:nowrap; margin-top:2px;">${rel}</span>
+        </div>
+        <div class="run-meta">
+          <span class="run-wfid" title="${esc(r.workflow_id)}">${esc(shortWf)}</span>
+          <span>${dur}</span>
+        </div>
+      </div>
+    `;
   }
+
   return `
-    <div class="run-item ${sel ? 'selected' : ''}" onclick="selectRun('${esc(r.workflow_id)}', '${esc(r.run_id)}')">
+    <div class="run-item ${sel ? 'selected' : ''}" data-wf-id="${esc(r.workflow_id)}" data-run-id="${esc(r.run_id)}">
       <div class="run-item-top">
         <span class="dot dot-${esc(r.status)}"></span>
-        <span class="run-title" title="${esc(r.summary)}">${esc(titleText)}</span>
-        <span style="font-size:11px; color:var(--text-dim); white-space:nowrap;">${formatRelTime(r.start_time)}</span>
+        <span class="run-title" title="${esc(r.summary || r.workflow_id)}">${esc(name)}</span>
+        <span style="font-size:10.5px; color:var(--text-dim); white-space:nowrap; margin-top:1px;">${rel}</span>
       </div>
+      ${renderArgPills(args, 4)}
       <div class="run-meta">
-        <span class="run-wfid" title="${esc(r.workflow_id)}">${esc(r.workflow_id)}</span>
-        <span>${formatDuration(r.start_time, r.close_time)}</span>
+        <span class="run-wfid" title="${esc(r.workflow_id)}">${esc(shortWf)}</span>
+        <span>${dur}</span>
       </div>
     </div>
   `;
@@ -1764,6 +1997,7 @@ function renderRunsList() {
   const container = document.getElementById('runsList');
   const needle = (document.getElementById('runSearch').value || '').trim().toLowerCase();
   const filtered = state.runs.filter(r => {
+    if (state.runStatusFilter && r.status !== state.runStatusFilter) return false;
     if (!needle) return true;
     return (
       (r.summary || '').toLowerCase().includes(needle)
@@ -1814,7 +2048,7 @@ function renderRunsList() {
 
     return `
       <div class="family-group">
-        <div class="family-header" onclick="toggleFamilyGroup('${esc(fam)}')">
+        <div class="family-header" data-family="${esc(fam)}">
           <span class="family-header-left">
             <span class="family-chevron">${isCollapsed ? '▸' : '▾'}</span>
             <span class="family-name" title="${esc(fam)}">${esc(fam)}</span>
@@ -1898,7 +2132,7 @@ function renderRunDetail(autoFit = false) {
   } else {
     rmLink.style.display = 'none';
   }
-  document.getElementById('cancelRunBtn').style.display = d.status === 'RUNNING' ? 'inline-flex' : 'none';
+  document.getElementById('cancelRunBtn').style.display = (!state.readOnly && d.status === 'RUNNING') ? 'inline-flex' : 'none';
 
   const statusOrder = ['RUNNING', 'PENDING_DYNAMIC', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
   const pillsHtml = statusOrder
@@ -2522,7 +2756,7 @@ function renderGraph(autoFit = false) {
     return `
       <div class="dag-node-card ${isSel ? 'selected' : ''}"
            style="left:${c.x}px; top:${c.y}px; width:${NODE_W}px; height:${NODE_H}px;"
-           onclick="event.stopPropagation(); selectTask('${esc(id)}')">
+           data-task-id="${esc(id)}">
         <div class="dag-node-stripe stripe-${esc(n.status)}"></div>
         <div>
           <div class="node-top">
@@ -2641,9 +2875,13 @@ function renderTaskTable() {
   if (!d) return;
 
   const statuses = ['', 'RUNNING', 'PENDING_DYNAMIC', 'SUCCEEDED', 'ALREADY_DONE', 'PENDING', 'FAILED', 'UPSTREAM_FAILED'];
+  const totalTasks = Object.keys(d.nodes || {}).length;
   document.getElementById('taskStatusFilters').innerHTML = statuses
     .filter(st => !st || (d.counts?.[st] || 0) > 0)
-    .map(st => `<button class="chip ${state.taskStatusFilter === st ? 'active' : ''}" onclick="setTaskStatusFilter('${st}')">${st || 'All'}</button>`)
+    .map(st => {
+      const count = st ? (d.counts?.[st] || 0) : totalTasks;
+      return `<button class="chip ${state.taskStatusFilter === st ? 'active' : ''}" onclick="setTaskStatusFilter('${st}')">${st || 'All'}<span class="chip-count">${count}</span></button>`;
+    })
     .join('');
 
   const needle = (document.getElementById('taskSearch').value || '').trim().toLowerCase();
@@ -2691,7 +2929,7 @@ function renderTaskTable() {
     const verHtml = n.version ? `<span class="mini-tag">v${esc(n.version)}${n.effective_version ? ` · ${esc(n.effective_version.slice(0,8))}` : ''}</span>` : '—';
 
     return `
-      <tr class="${n.task_id === state.selectedTaskId ? 'selected' : ''}" onclick="selectTask('${esc(n.task_id)}')">
+      <tr class="${n.task_id === state.selectedTaskId ? 'selected' : ''}" data-task-id="${esc(n.task_id)}">
         <td>
           <div style="font-weight:600;">${esc(n.class_name)} ${n.is_dynamic ? '<span class="mini-tag dyn">⚡ dyn</span>' : ''} ${n.task_id === d.root_task_id ? '<span class="mini-tag root">root</span>' : ''}</div>
           <div style="font-family:var(--mono); font-size:11px; color:var(--text-muted);">${esc(formatParamsInline(n.params))}</div>
@@ -2850,7 +3088,7 @@ function renderInspector() {
       <div class="section-label">Identity &amp; Execution</div>
       <div class="info-card">
         <div class="kv-grid">
-          <span class="kv-key">task_id</span><span class="kv-val" style="cursor:pointer;" onclick="copyText('${esc(n.task_id)}', 'Task ID copied')">${esc(n.task_id)}</span>
+          <span class="kv-key">task_id</span><span class="kv-val" style="cursor:pointer;" data-copy-text="${esc(n.task_id)}" data-copy-label="Task ID copied">${esc(n.task_id)}</span>
           <span class="kv-key">module</span><span class="kv-val">${esc(n.module || '—')}</span>
           <span class="kv-key">task_queue</span><span class="kv-val">${esc(n.task_queue)}</span>
           <span class="kv-key">resources</span><span class="kv-val">${Object.keys(n.resources || {}).length ? esc(JSON.stringify(n.resources)) : 'none'}</span>
@@ -2887,7 +3125,7 @@ function renderInspector() {
           const dep = d.nodes[e.target];
           if (!dep) return '';
           return `
-            <div class="dep-link" onclick="selectTask('${esc(dep.task_id)}')">
+            <div class="dep-link" data-task-id="${esc(dep.task_id)}">
               <span style="display:flex; align-items:center; gap:6px; min-width:0;">
                 <span class="dot dot-${esc(dep.status)}"></span>
                 <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(dep.label)}</span>
@@ -2908,7 +3146,7 @@ function renderInspector() {
           const par = d.nodes[e.source];
           if (!par) return '';
           return `
-            <div class="dep-link" onclick="selectTask('${esc(par.task_id)}')">
+            <div class="dep-link" data-task-id="${esc(par.task_id)}">
               <span style="display:flex; align-items:center; gap:6px; min-width:0;">
                 <span class="dot dot-${esc(par.status)}"></span>
                 <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(par.label)}</span>
@@ -2984,7 +3222,7 @@ function renderResources() {
     }).join('');
 
     const leaseRows = (rm.leases || []).map(l => `
-      <tr ${l.workflow_id ? `onclick="jumpToLease('${esc(l.workflow_id)}', '${esc(l.task_id)}')"` : ''}>
+      <tr ${l.workflow_id ? `data-jump-wf="${esc(l.workflow_id)}" data-jump-task="${esc(l.task_id)}"` : ''}>
         <td style="font-family:var(--mono); font-size:11.5px;">${esc(l.task_id)}</td>
         <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${esc(l.workflow_id || '—')}</td>
         <td>${Object.entries(l.resources || {}).map(([k,v]) => `<span class="mini-tag">${esc(k)}:${v}</span>`).join(' ')}</td>
@@ -2993,7 +3231,7 @@ function renderResources() {
     `).join('');
 
     const waiterRows = (rm.waiters || []).map(w => `
-      <tr ${w.workflow_id ? `onclick="jumpToLease('${esc(w.workflow_id)}', '${esc(w.task_id)}')"` : ''}>
+      <tr ${w.workflow_id ? `data-jump-wf="${esc(w.workflow_id)}" data-jump-task="${esc(w.task_id)}"` : ''}>
         <td style="font-family:var(--mono); font-size:11.5px;">${esc(w.task_id)}</td>
         <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${esc(w.workflow_id || '—')}</td>
         <td>${Object.entries(w.resources || {}).map(([k,v]) => `<span class="mini-tag wait">⏳ ${esc(k)}:${v}</span>`).join(' ')}</td>
@@ -3009,7 +3247,7 @@ function renderResources() {
             <h3 style="margin:0; font-size:15px;">${esc(rm.workflow_id)}</h3>
             <span class="badge badge-queue">queue:${esc(rm.task_queue)}</span>
           </div>
-          <button class="btn btn-sm" onclick="openCapModal('${esc(rm.workflow_id)}')">Edit Capacity</button>
+          ${state.readOnly ? '' : `<button class="btn btn-sm" data-edit-rm="${esc(rm.workflow_id)}">Edit Capacity</button>`}
         </div>
 
         ${rm.error ? `<div class="code-block error">${esc(rm.error)}</div>` : ''}
@@ -3169,7 +3407,84 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+function bindDelegatedHandlers() {
+  document.getElementById('runsList')?.addEventListener('click', (e) => {
+    const fam = e.target.closest('.family-header[data-family]');
+    if (fam) {
+      toggleFamilyGroup(fam.dataset.family);
+      return;
+    }
+    const row = e.target.closest('.run-item[data-wf-id]');
+    if (row) {
+      selectRun(row.dataset.wfId, row.dataset.runId || null);
+    }
+  });
+
+  document.getElementById('dagNodesLayer')?.addEventListener('click', (e) => {
+    const card = e.target.closest('.dag-node-card[data-task-id]');
+    if (card) {
+      e.stopPropagation();
+      selectTask(card.dataset.taskId);
+    }
+  });
+
+  document.getElementById('taskTableBody')?.addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-task-id]');
+    if (tr) selectTask(tr.dataset.taskId);
+  });
+
+  document.getElementById('inspBody')?.addEventListener('click', (e) => {
+    const copyEl = e.target.closest('[data-copy-text]');
+    if (copyEl) {
+      copyText(copyEl.dataset.copyText, copyEl.dataset.copyLabel || 'Copied');
+      return;
+    }
+    const dep = e.target.closest('.dep-link[data-task-id]');
+    if (dep) selectTask(dep.dataset.taskId);
+  });
+
+  document.getElementById('resourcesShell')?.addEventListener('click', (e) => {
+    const editBtn = e.target.closest('[data-edit-rm]');
+    if (editBtn) {
+      openCapModal(editBtn.dataset.editRm);
+      return;
+    }
+    const row = e.target.closest('tr[data-jump-wf]');
+    if (row) {
+      jumpToLease(row.dataset.jumpWf, row.dataset.jumpTask || null);
+    }
+  });
+
+  const resizer = document.getElementById('sidebarResizer');
+  const sidebar = document.getElementById('sidebar');
+  if (resizer && sidebar) {
+    let dragging = false;
+    resizer.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      dragging = true;
+      resizer.classList.add('dragging');
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const w = Math.max(260, Math.min(560, Math.round(e.clientX)));
+      sidebar.style.width = `${w}px`;
+      state.sidebarWidth = w;
+    });
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove('dragging');
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      savePrefs();
+    });
+  }
+}
+
 (async function bootstrap() {
+  bindDelegatedHandlers();
   loadPrefs();
   updatePollInterval({ persist: false });
   await applyUrlState();

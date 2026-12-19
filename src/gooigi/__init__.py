@@ -21,12 +21,24 @@ from gooigi.resources import (
     ResourceState,
 )
 from gooigi.spec import TaskSpec
-from gooigi.task import LocalTarget, Target, Task, TaskConfig
+from gooigi.task import (
+    ExternalTask,
+    FsspecTarget,
+    LocalTarget,
+    Target,
+    Task,
+    TaskConfig,
+    WrapperTask,
+    param,
+)
 from gooigi.worker import (
+    connect_client,
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
+    run_backfill,
     run_task,
+    schedule_task,
 )
 from gooigi.workflow import DAGRunInput, DAGWorkflow
 
@@ -42,6 +54,8 @@ __all__ = [
     "DAGSnapshot",
     "DAGWorkflow",
     "ExecutionSummary",
+    "ExternalTask",
+    "FsspecTarget",
     "GooigiActivities",
     "LocalTarget",
     "ResourceManagerWorkflow",
@@ -54,10 +68,15 @@ __all__ = [
     "TaskOutcome",
     "TaskSpec",
     "TaskStatus",
+    "WrapperTask",
     "__version__",
+    "connect_client",
     "create_worker",
     "ensure_resource_manager",
     "extract_summary_from_error",
     "format_execution_summary",
+    "param",
+    "run_backfill",
     "run_task",
+    "schedule_task",
 ]

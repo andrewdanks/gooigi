@@ -203,6 +203,9 @@ def copy_task_config(cfg: TaskConfig) -> TaskConfig:
         heartbeat_timeout_seconds=cfg.heartbeat_timeout_seconds,
         retry_initial_interval_seconds=cfg.retry_initial_interval_seconds,
         retry_backoff_coefficient=cfg.retry_backoff_coefficient,
+        non_retryable_error_types=list(cfg.non_retryable_error_types),
+        auto_heartbeat=cfg.auto_heartbeat,
+        verify_complete=cfg.verify_complete,
     )
 
 

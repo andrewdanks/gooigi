@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass
 from datetime import timedelta
 import hashlib
@@ -23,6 +24,9 @@ from gooigi.models import (
     TaskStatus,
 )
 from gooigi.spec import TaskSpec
+
+_MAX_CURRENT_DETAILS_TASKS = 100
+_MAX_CURRENT_DETAILS_EDGES = 100
 
 
 @dataclass
@@ -86,8 +90,9 @@ class DAGWorkflow:
     * Backward traversal with pruning: skips upstream work if ``complete()`` is True.
     * Cascading target versioning: when a task sets ``version``, computes a
       deterministic Merkle hash over ``(task_id, version, upstream_versions)``
-      so bumping an upstream task's version automatically invalidates downstream
-      outputs while leaving untouched branches ``ALREADY_DONE``.
+      (propagating through unversioned intermediates) so bumping an upstream
+      task's version automatically invalidates downstream outputs while leaving
+      untouched branches ``ALREADY_DONE``.
     * Diamond deduplication: shared upstream tasks run at most once per DAG run.
     * Dynamic dependencies: tasks may ``yield`` new dependencies mid-``run()``;
       the activity returns ``RunResult(done=False, yielded_deps=...)`` so both
@@ -95,7 +100,8 @@ class DAGWorkflow:
       (marking the parent ``PENDING_DYNAMIC``) while yielded dependencies run
       with cycle validation, then resumes the parent on completion.
     * Fault isolation: independent branches continue even when a sibling fails.
-    * Live observability: ``get_summary`` Query + live Temporal UI Current Details.
+    * Live observability: ``get_summary`` / ``get_dag_snapshot`` Queries +
+      bounded Temporal UI Current Details.
     """
 
     @workflow.init
@@ -160,7 +166,7 @@ class DAGWorkflow:
         self._update_current_details()
 
     def _update_current_details(self) -> None:
-        """Publish live Markdown task status + DAG edges to Temporal Web UI."""
+        """Publish bounded live Markdown task status + DAG edges to Temporal Web UI."""
         summary = self.get_summary()
         counts = summary.counts()
         pills = " | ".join(
@@ -169,29 +175,41 @@ class DAGWorkflow:
             if count > 0
         )
 
+        total_tasks = len(self._outcomes)
         lines = [
-            f"### Gooigi DAG ({len(self._outcomes)} tasks)",
+            f"### Gooigi DAG ({total_tasks} tasks)",
             "",
             pills or "_Initializing..._",
             "",
             "| Task | Status | Error |",
             "|---|---|---|",
         ]
-        for tid, outcome in self._outcomes.items():
+        for shown, (tid, outcome) in enumerate(self._outcomes.items()):
+            if shown >= _MAX_CURRENT_DETAILS_TASKS:
+                remaining = total_tasks - shown
+                lines.append(f"| _…and {remaining} more tasks_ | | |")
+                break
             label = self._labels.get(tid, tid)
             err = (outcome.error or "").replace("|", "\\|").replace("\n", " ")
             lines.append(f"| `{label}` | `{outcome.status.value}` | {err} |")
 
         if self._edges:
             lines.extend(["", "### Dependencies", ""])
+            edge_lines = 0
             for parent_id, deps in self._edges.items():
                 if not deps:
                     continue
+                if edge_lines >= _MAX_CURRENT_DETAILS_EDGES:
+                    lines.append(
+                        "_…additional edges omitted; use Gooigi UI for full graph._"
+                    )
+                    break
                 p_label = self._labels.get(parent_id, parent_id)
                 dep_labels = ", ".join(
                     f"`{self._labels.get(d, d)}`" for d in sorted(deps)
                 )
                 lines.append(f"- `{p_label}` -> {dep_labels}")
+                edge_lines += 1
 
         workflow.set_current_details("\n".join(lines))
 
@@ -229,18 +247,27 @@ class DAGWorkflow:
         return deps
 
     async def _resolve_effective_version(
-        self, spec: TaskSpec, visiting: set[str] | None = None
+        self,
+        spec: TaskSpec,
+        visiting: set[str] | None = None,
+        *,
+        traverse_unversioned: bool = False,
     ) -> str | None:
         """Compute deterministic Merkle version hash across static upstream deps.
 
         Returns ``None`` if neither ``spec`` nor any static dependency sets
-        ``version`` (preserving classic unversioned Luigi semantics).
+        ``version`` (preserving classic unversioned Luigi semantics). When
+        called from a versioned descendant (``traverse_unversioned=True``),
+        walks through unversioned intermediate tasks so bumping a versioned
+        grandparent still invalidates downstream tasks.
         """
         task_id = spec.task_id()
         if task_id in self._effective_versions:
-            return self._effective_versions[task_id]
+            cached = self._effective_versions[task_id]
+            if cached is not None or not traverse_unversioned:
+                return cached
 
-        if spec.config.version is None:
+        if spec.config.version is None and not traverse_unversioned:
             self._effective_versions[task_id] = None
             return None
 
@@ -253,11 +280,20 @@ class DAGWorkflow:
         dep_versions: list[tuple[str, str | None]] = []
         if deps:
             resolved = await asyncio.gather(
-                *(self._resolve_effective_version(d, active) for d in deps)
+                *(
+                    self._resolve_effective_version(
+                        d, active, traverse_unversioned=True
+                    )
+                    for d in deps
+                )
             )
             dep_versions = [
                 (d.task_id(), v) for d, v in zip(deps, resolved, strict=True)
             ]
+
+        if spec.config.version is None and all(v is None for _, v in dep_versions):
+            self._effective_versions[task_id] = None
+            return None
 
         payload = {
             "task_id": task_id,
@@ -279,6 +315,13 @@ class DAGWorkflow:
             self._set_outcome(task_id, TaskStatus.PENDING)
             self._in_flight[task_id] = asyncio.create_task(self._execute_task(spec))
         return self._in_flight[task_id]
+
+    async def _release_lease_shielded(self, lease_id: str) -> None:
+        if not self._resource_manager_id:
+            return
+        rm_handle = workflow.get_external_workflow_handle(self._resource_manager_id)
+        with contextlib.suppress(Exception):
+            await asyncio.shield(rm_handle.signal("release", lease_id))
 
     async def _execute_task(self, spec: TaskSpec) -> bool:
         task_id = spec.task_id()
@@ -302,11 +345,12 @@ class DAGWorkflow:
             maximum_attempts=task_max_attempts,
             initial_interval=timedelta(seconds=cfg.retry_initial_interval_seconds),
             backoff_coefficient=cfg.retry_backoff_coefficient,
+            non_retryable_error_types=cfg.non_retryable_error_types or None,
         )
 
         # 0. Compute cascading Merkle version hash when versioned.
-        effective_version: str | None = None
-        if cfg.version is not None:
+        effective_version: str | None = self._effective_versions.get(task_id)
+        if effective_version is None and cfg.version is not None:
             try:
                 effective_version = await self._resolve_effective_version(spec)
             except ActivityError as err:
@@ -448,10 +492,7 @@ class DAGWorkflow:
                 return False
             finally:
                 if acquired and self._resource_manager_id:
-                    rm_handle = workflow.get_external_workflow_handle(
-                        self._resource_manager_id
-                    )
-                    await rm_handle.signal("release", lease_id)
+                    await self._release_lease_shielded(lease_id)
 
             if run_result.done:
                 break

@@ -20,13 +20,14 @@ from collections.abc import (
 )
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field
 import inspect
 import json
 import os
 from pathlib import Path
 import tempfile
 from typing import IO, Any
+import uuid
 
 ProgressUpdateCallback = Callable[[str | None, float | None, Any], None]
 ProgressReaderCallback = Callable[[], dict[str, Any] | None]
@@ -39,6 +40,42 @@ _PROGRESS_UPDATE: ContextVar[ProgressUpdateCallback | None] = ContextVar(
 _PROGRESS_READER: ContextVar[ProgressReaderCallback | None] = ContextVar(
     "_gooigi_progress_reader", default=None
 )
+
+
+def param(
+    *,
+    default: Any = MISSING,
+    default_factory: Any = MISSING,
+    significant: bool = True,
+    repr: bool = True,
+    compare: bool = True,
+    metadata: Mapping[str, Any] | None = None,
+) -> Any:
+    """Declare a dataclass field with Gooigi parameter metadata.
+
+    Set ``significant=False`` for runtime tuning or environment fields (such as
+    ``batch_size``, ``threads``, or ``dry_run``) that should be passed to the
+    task on workers without affecting its canonical :meth:`TaskSpec.task_id`.
+    """
+    merged_meta: dict[str, Any] = dict(metadata or {})
+    merged_meta["significant"] = significant
+    if default is not MISSING and default_factory is not MISSING:
+        raise ValueError("Cannot specify both 'default' and 'default_factory'")
+    if default_factory is not MISSING:
+        return field(
+            default_factory=default_factory,
+            repr=repr,
+            compare=compare,
+            metadata=merged_meta,
+        )
+    if default is not MISSING:
+        return field(
+            default=default,
+            repr=repr,
+            compare=compare,
+            metadata=merged_meta,
+        )
+    return field(repr=repr, compare=compare, metadata=merged_meta)
 
 
 @contextmanager
@@ -90,8 +127,8 @@ class LocalTarget(Target):
     ``write_text()``, ``write_json()``, and ``temporary_path()`` write to a
     temporary sibling file and atomically ``os.replace()`` on completion so
     crashed tasks never leave partial files that pass ``exists()``. For
-    distributed workers without a shared filesystem, subclass :class:`Target`
-    for object storage (S3/GCS) or databases.
+    distributed workers without a shared filesystem, use :class:`FsspecTarget`
+    or subclass :class:`Target` for object storage (S3/GCS) or databases.
     """
 
     path: str
@@ -163,6 +200,107 @@ class LocalTarget(Target):
         return self.write_text(json.dumps(data), encoding=encoding)
 
 
+@dataclass(frozen=True)
+class FsspecTarget(Target):
+    """Cloud and remote filesystem :class:`Target` powered by ``fsspec``.
+
+    Supports any URI protocol handled by installed ``fsspec`` backends (such as
+    ``s3://``, ``gs://``, ``az://``, ``abfs://``, ``sftp://``, or ``memory://``).
+    Install with ``pip install 'gooigi[storage]'`` plus the backend package
+    (e.g. ``s3fs`` or ``gcsfs``).
+    """
+
+    path: str
+    storage_options: dict[str, Any] = field(default_factory=dict)
+
+    def _fs_and_path(self) -> tuple[Any, str]:
+        try:
+            import fsspec  # type: ignore[import-not-found]
+        except ImportError as err:
+            raise ImportError(
+                "FsspecTarget requires 'fsspec'. Install with: pip install 'gooigi[storage]'"
+            ) from err
+        fs, fs_path = fsspec.core.url_to_fs(self.path, **self.storage_options)
+        return fs, str(fs_path)
+
+    def exists(self) -> bool:
+        fs, fs_path = self._fs_and_path()
+        return bool(fs.exists(fs_path))
+
+    def meta_path(self) -> str:
+        """Return the sibling metadata URI used for cascading target versioning."""
+        if "/" in self.path:
+            parent, name = self.path.rsplit("/", 1)
+            return f"{parent}/.{name}.gooigi-meta.json"
+        return f".{self.path}.gooigi-meta.json"
+
+    def version_matches(self, expected_version: str) -> bool:
+        if not self.exists():
+            return False
+        meta_target = FsspecTarget(
+            self.meta_path(), storage_options=dict(self.storage_options)
+        )
+        if not meta_target.exists():
+            return False
+        try:
+            meta = meta_target.read_json()
+        except (OSError, json.JSONDecodeError):
+            return False
+        return (
+            isinstance(meta, dict) and meta.get("effective_version") == expected_version
+        )
+
+    def record_version(self, version: str) -> None:
+        meta_target = FsspecTarget(
+            self.meta_path(), storage_options=dict(self.storage_options)
+        )
+        meta_target.write_json({"effective_version": version})
+
+    def open(self, mode: str = "r", **kwargs: Any) -> Any:
+        """Open the remote file via ``fsspec``."""
+        fs, fs_path = self._fs_and_path()
+        if any(flag in mode for flag in ("w", "a", "x", "+")) and "/" in fs_path:
+            parent = fs_path.rsplit("/", 1)[0]
+            if parent:
+                fs.makedirs(parent, exist_ok=True)
+        return fs.open(fs_path, mode=mode, **kwargs)
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        with self.open("r", encoding=encoding) as fh:
+            return str(fh.read())
+
+    def write_text(self, content: str, encoding: str = "utf-8") -> int:
+        """Write text safely, staging through a temp sibling when supported."""
+        fs, fs_path = self._fs_and_path()
+        if "/" in fs_path:
+            parent, name = fs_path.rsplit("/", 1)
+            if parent:
+                fs.makedirs(parent, exist_ok=True)
+            tmp_path = f"{parent}/.{name}.{uuid.uuid4().hex[:8]}.tmp"
+        else:
+            tmp_path = f".{fs_path}.{uuid.uuid4().hex[:8]}.tmp"
+
+        data = content.encode(encoding)
+        try:
+            with fs.open(tmp_path, "wb") as fh:
+                fh.write(data)
+            fs.mv(tmp_path, fs_path)
+            return len(content)
+        except Exception:
+            if fs.exists(tmp_path):
+                fs.rm(tmp_path)
+            # Fall back to direct write for object stores where PutObject is already atomic
+            with fs.open(fs_path, "wb") as fh:
+                fh.write(data)
+            return len(content)
+
+    def read_json(self, encoding: str = "utf-8") -> Any:
+        return json.loads(self.read_text(encoding=encoding))
+
+    def write_json(self, data: Any, encoding: str = "utf-8") -> int:
+        return self.write_text(json.dumps(data), encoding=encoding)
+
+
 TaskOutput = Target | Sequence[Target] | Mapping[str, Target] | None
 TaskDependency = "Task | Sequence[Task] | Mapping[str, Task]"
 
@@ -202,6 +340,26 @@ def _iter_targets(target: Any) -> Iterator[Target]:
     raise TypeError(
         "Expected Target, Sequence[Target], Mapping[str, Target], or None; "
         f"got {type(target).__name__}"
+    )
+
+
+def _iter_tasks(value: Any) -> Iterator[Task]:
+    if value is None:
+        return
+    if isinstance(value, Task):
+        yield value
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_tasks(item)
+        return
+    if isinstance(value, Mapping):
+        for item in value.values():
+            yield from _iter_tasks(item)
+        return
+    raise TypeError(
+        "Expected Task, Sequence[Task], Mapping[str, Task], or None; "
+        f"got {type(value).__name__}"
     )
 
 
@@ -277,6 +435,9 @@ class TaskConfig:
     heartbeat_timeout_seconds: int | None = None
     retry_initial_interval_seconds: float = 1.0
     retry_backoff_coefficient: float = 2.0
+    non_retryable_error_types: list[str] = field(default_factory=list)
+    auto_heartbeat: bool = True
+    verify_complete: bool = True
 
 
 class Task:
@@ -406,3 +567,60 @@ class Task:
         (e.g. ``a_out, b_out = yield [TaskA(...), TaskB(...)]``).
         """
         return None
+
+
+class ExternalTask(Task):
+    """A :class:`Task` representing data produced outside Gooigi.
+
+    Subclasses implement :meth:`output` to check whether the external artifact
+    exists. If it is missing when the pipeline runs, :meth:`run` raises
+    :class:`RuntimeError` immediately rather than silently succeeding.
+    """
+
+    config: TaskConfig = TaskConfig(max_attempts=1)
+
+    def run(self) -> None:
+        raise RuntimeError(
+            f"External target for {type(self).__name__} does not exist; "
+            "ExternalTask cannot be executed."
+        )
+
+
+class WrapperTask(Task):
+    """A :class:`Task` that groups upstream tasks without producing its own output.
+
+    A ``WrapperTask`` is considered complete once every task returned by
+    :meth:`requires` is complete. Its :meth:`run` method is a no-op.
+    """
+
+    def output(self) -> TaskOutput:
+        return None
+
+    def complete(self) -> bool | Awaitable[bool]:
+        deps = self.requires()
+        if inspect.isawaitable(deps):
+
+            async def _check_async() -> bool:
+                resolved = await deps
+                tasks = list(_iter_tasks(resolved))
+                for dep in tasks:
+                    res = dep.complete()
+                    if not bool(await _maybe_await(res)):
+                        return False
+                return True
+
+            return _check_async()
+
+        tasks = list(_iter_tasks(deps))
+        for dep in tasks:
+            res = dep.complete()
+            if inspect.isawaitable(res):
+                if inspect.iscoroutine(res):
+                    res.close()
+                raise TypeError(
+                    f"{type(dep).__name__}.complete() is async; "
+                    "await it via Gooigi's async execution path"
+                )
+            if not res:
+                return False
+        return True

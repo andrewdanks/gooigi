@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import MISSING, fields, is_dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -144,6 +144,7 @@ def _parse_spec_dict(raw: Any) -> TaskSpec | None:
     cfg_raw = raw.get("config")
     if isinstance(cfg_raw, Mapping):
         res_raw = cfg_raw.get("resources")
+        nre_raw = cfg_raw.get("non_retryable_error_types")
         cfg = TaskConfig(
             task_queue=str(cfg_raw.get("task_queue", "default")),
             resources={k: int(v) for k, v in res_raw.items()}
@@ -161,6 +162,11 @@ def _parse_spec_dict(raw: Any) -> TaskSpec | None:
             heartbeat_timeout_seconds=int(cfg_raw["heartbeat_timeout_seconds"])
             if cfg_raw.get("heartbeat_timeout_seconds") is not None
             else None,
+            non_retryable_error_types=[str(x) for x in nre_raw]
+            if isinstance(nre_raw, list)
+            else [],
+            auto_heartbeat=bool(cfg_raw.get("auto_heartbeat", True)),
+            verify_complete=bool(cfg_raw.get("verify_complete", True)),
         )
     else:
         res_raw = raw.get("resources")
@@ -171,11 +177,17 @@ def _parse_spec_dict(raw: Any) -> TaskSpec | None:
             else {},
         )
 
+    insig_raw = raw.get("insignificant_params")
+    insignificant_params = (
+        [str(x) for x in insig_raw] if isinstance(insig_raw, list) else []
+    )
+
     return TaskSpec(
         module=module,
         class_name=class_name,
         params=params,
         config=cfg,
+        insignificant_params=insignificant_params,
     )
 
 
@@ -330,8 +342,13 @@ def _coerce_resource_state(raw: Any) -> ResourceState:
 class GooigiInspector:
     """Reads live and historical Gooigi state directly from Temporal."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(
+        self, client: Client, *, allowed_modules: Sequence[str] | None = None
+    ) -> None:
         self.client = client
+        self.allowed_modules: tuple[str, ...] | None = (
+            tuple(allowed_modules) if allowed_modules is not None else None
+        )
         self._closed_cache: OrderedDict[tuple[str, str], DAGSnapshot] = OrderedDict()
 
     def _cache_get(self, key: tuple[str, str]) -> DAGSnapshot | None:
@@ -1119,6 +1136,10 @@ class GooigiInspector:
     ) -> dict[str, Any]:
         """Start a new :class:`DAGWorkflow` from an ad-hoc ``module:Class`` spec."""
         module_name, class_name = _parse_task_spec_str(task)
+        if not _is_module_allowed(module_name, self.allowed_modules):
+            raise PermissionError(
+                f"Module {module_name!r} is not permitted by allowed_modules."
+            )
         clean_params = dict(params or {})
         if not _is_json_safe(clean_params):
             raise ValueError("Task parameters must be JSON-serializable.")
@@ -1190,6 +1211,25 @@ class GooigiInspector:
             clean[name] = limit
         handle = self.client.get_workflow_handle(workflow_id)
         await handle.signal(ResourceManagerWorkflow.set_capacity, clean)
+
+
+def _is_module_allowed(module_name: str, allowed_modules: Sequence[str] | None) -> bool:
+    """Return ``True`` if ``module_name`` is permitted under ``allowed_modules``.
+
+    When ``allowed_modules`` is ``None``, all modules are permitted (local dev
+    default). Otherwise ``module_name`` must equal or be a submodule of at
+    least one allowed prefix (e.g. ``"my_pipelines"`` allows
+    ``"my_pipelines.daily"``).
+    """
+    if allowed_modules is None:
+        return True
+    for prefix in allowed_modules:
+        clean = prefix.strip().rstrip(".")
+        if not clean:
+            continue
+        if module_name == clean or module_name.startswith(f"{clean}."):
+            return True
+    return False
 
 
 def _parse_task_spec_str(spec_str: str) -> tuple[str, str]:
@@ -1310,7 +1350,9 @@ def _extract_default_task_config(task_cls: type[Task]) -> dict[str, Any]:
     }
 
 
-def inspect_task_spec(spec_str: str) -> dict[str, Any]:
+def inspect_task_spec(
+    spec_str: str, *, allowed_modules: Sequence[str] | None = None
+) -> dict[str, Any]:
     """Introspect a ``module.path:ClassName`` task to extract dataclass/init fields.
 
     If the module cannot be imported in the UI server environment (e.g. tasks
@@ -1318,6 +1360,10 @@ def inspect_task_spec(spec_str: str) -> dict[str, Any]:
     can fall back to manual JSON parameter entry.
     """
     module_name, class_name = _parse_task_spec_str(spec_str)
+    if not _is_module_allowed(module_name, allowed_modules):
+        raise PermissionError(
+            f"Module {module_name!r} is not permitted by allowed_modules."
+        )
     cwd = os.getcwd()
     if cwd not in sys.path:
         sys.path.insert(0, cwd)

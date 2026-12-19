@@ -213,7 +213,7 @@ class GooigiActivities:
         prior_progress: dict[str, Any] | None = None,
     ) -> RunResult:
         """Execute ``task.run()``, supporting sync/async methods, dynamic ``yield``,
-        checkpoints, and versioning.
+        checkpoints, versioning, and post-run completion verification.
 
         * Re-checks completion as a version-aware idempotency guard.
         * Hydrates ``get_last_progress()`` / ``get_last_checkpoint()`` from durable
@@ -227,6 +227,8 @@ class GooigiActivities:
           immediately so Temporal releases the worker activity slot and
           ``DAGWorkflow`` releases any logical resource leases while dependencies run.
         * Records ``effective_version`` metadata onto output targets on completion.
+        * When ``TaskConfig.verify_complete`` is ``True`` and the task declares an
+          ``output()``, verifies that the target is complete after ``run()``.
         """
         task = await asyncio.to_thread(spec.instantiate)
         # Version-aware idempotency guard: skip re-running if output already matches.
@@ -268,9 +270,11 @@ class GooigiActivities:
             return dict(status_state) if status_state else None
 
         resolved_set = set(resolved_dep_ids or ())
-        heartbeat_task = asyncio.create_task(
-            _heartbeat_loop(self.heartbeat_interval_seconds, status_state)
-        )
+        heartbeat_task: asyncio.Task[None] | None = None
+        if spec.config.auto_heartbeat:
+            heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(self.heartbeat_interval_seconds, status_state)
+            )
         try:
             with bind_progress_context(_on_progress, _read_progress):
                 if inspect.isasyncgenfunction(task.run):
@@ -305,13 +309,25 @@ class GooigiActivities:
                     else:
                         run_result = RunResult(done=True)
 
-            if run_result.done and effective_version is not None:
-                await _record_task_output_version(task, effective_version)
+            if run_result.done:
+                if effective_version is not None:
+                    await _record_task_output_version(task, effective_version)
+                if spec.config.verify_complete:
+                    declared_output = await asyncio.to_thread(task.output)
+                    if declared_output is not None and not await _check_task_complete(
+                        task, effective_version
+                    ):
+                        raise ApplicationError(
+                            f"Task {spec.display_name()} finished run() but its output target is not complete.",
+                            type="IncompleteTargetError",
+                            non_retryable=True,
+                        )
             return run_result
         finally:
-            heartbeat_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat_task
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await heartbeat_task
 
     @activity.defn
     async def acquire_resources(
@@ -325,16 +341,24 @@ class GooigiActivities:
             _heartbeat_loop(self.heartbeat_interval_seconds)
         )
         try:
-            handle = self.client.get_workflow_handle(resource_manager_id)
-            try:
-                await handle.execute_update("acquire", args=[lease_id, req])
-            except WorkflowUpdateFailedError as err:
-                detail = str(err.cause) if err.cause else str(err)
-                raise ApplicationError(
-                    detail,
-                    type="InvalidResourceRequest",
-                    non_retryable=True,
-                ) from err
+            while True:
+                handle = self.client.get_workflow_handle(resource_manager_id)
+                try:
+                    acquired = await handle.execute_update(
+                        "acquire", args=[lease_id, req]
+                    )
+                except WorkflowUpdateFailedError as err:
+                    detail = str(err.cause) if err.cause else str(err)
+                    raise ApplicationError(
+                        detail,
+                        type="InvalidResourceRequest",
+                        non_retryable=True,
+                    ) from err
+                if acquired is False:
+                    # ResourceManagerWorkflow is rotating via Continue-As-New; retry cleanly.
+                    await asyncio.sleep(0.15)
+                    continue
+                return
         finally:
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

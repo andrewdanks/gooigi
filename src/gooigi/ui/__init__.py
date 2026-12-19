@@ -7,13 +7,15 @@ Install with::
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from starlette.applications import Starlette
-    from temporalio.client import Client
+    from temporalio.client import Client, TLSConfig
 
 _MISSING_UI_MSG = (
     "Gooigi UI requires the optional 'ui' dependencies. "
@@ -29,29 +31,54 @@ def _import_app_module() -> Any:
     return ui_app
 
 
-def create_ui_app(client: Client, *, target_host: str | None = None) -> Starlette:
+def create_ui_app(
+    client: Client,
+    *,
+    target_host: str | None = None,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
+) -> Starlette:
     """Create the Gooigi Starlette ASGI application."""
     ui_app = _import_app_module()
-    app: Starlette = ui_app.create_ui_app(client, target_host=target_host)
+    app: Starlette = ui_app.create_ui_app(
+        client,
+        target_host=target_host,
+        read_only=read_only,
+        allowed_modules=allowed_modules,
+    )
     return app
 
 
 def run_ui_server(
     *,
-    target_host: str = "localhost:7233",
-    namespace: str = "default",
+    target_host: str | None = None,
+    namespace: str | None = None,
+    api_key: str | None = None,
+    tls: bool | TLSConfig | None = None,
+    tls_client_cert: str | Path | None = None,
+    tls_client_key: str | Path | None = None,
+    tls_server_root_ca: str | Path | None = None,
     host: str = "127.0.0.1",
     port: int = 8082,
     open_browser: bool = False,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
 ) -> None:
     """Launch the standalone Gooigi Web UI server."""
     ui_app = _import_app_module()
     ui_app.run_ui_server(
         target_host=target_host,
         namespace=namespace,
+        api_key=api_key,
+        tls=tls,
+        tls_client_cert=tls_client_cert,
+        tls_client_key=tls_client_key,
+        tls_server_root_ca=tls_server_root_ca,
         host=host,
         port=port,
         open_browser=open_browser,
+        read_only=read_only,
+        allowed_modules=allowed_modules,
     )
 
 
@@ -61,11 +88,18 @@ def running_ui_server(
     host: str = "127.0.0.1",
     port: int = 8082,
     target_host: str | None = None,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
 ) -> AbstractAsyncContextManager[str]:
     """Run the Gooigi UI server in the active asyncio event loop."""
     ui_app = _import_app_module()
     ctx: AbstractAsyncContextManager[str] = ui_app.running_ui_server(
-        client, host=host, port=port, target_host=target_host
+        client,
+        host=host,
+        port=port,
+        target_host=target_host,
+        read_only=read_only,
+        allowed_modules=allowed_modules,
     )
     return ctx
 
