@@ -31,10 +31,10 @@ flowchart TD
     FanOut --> Acquire["Activity: acquire_resources (optional)"]
     Acquire --> RM["ResourceManagerWorkflow (Entity Workflow)"]
     Acquire --> Run["Activity: run"]
-    Run -->|RunResult(done=False, deps)| ReleaseYield["Release slot & lease (PENDING_DYNAMIC)"]
+    Run -->|"RunResult(done=False, deps)"| ReleaseYield["Release slot & lease (PENDING_DYNAMIC)"]
     ReleaseYield --> WF
-    Run -->|verify_complete=True| Verify["Post-run complete_for_version() check"]
-    Run -->|finally shielded| Release["Signal: release(lease_id)"]
+    Run -->|"verify_complete=True"| Verify["Post-run complete_for_version() check"]
+    Run -->|"finally shielded"| Release["Signal: release(lease_id)"]
     Release --> RM
 ```
 
@@ -64,8 +64,8 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Guarantees**: Every `task_id()` runs at most once **within a single DAG workflow**. Independent sibling branches continue to completion even when another branch fails. When `fail_workflow_on_task_error=True` (the default), any failed task fails the workflow with a non-retryable `ApplicationError(type="DAGFailed")` carrying both the formatted ASCII summary and the structured `ExecutionSummary` in `details[0]` (extractable with `extract_summary_from_error`).
 - **Temporal UI summary capping**: Workflow Current Details Markdown tables are capped at 100 tasks / 100 edges so large DAGs never bloat Temporal's mutable state; the full graph remains available via `get_dag_snapshot` and the Gooigi Web UI.
 - **Scale & deduplication limits**:
-  - `_in_flight` deduplicates within one `DAGWorkflow` execution, **not** across two separate concurrent DAG runs targeting overlapping tasks. If concurrent runs may overlap on the same output, make task `run()` idempotent and use atomic target writes (or guard shared tables via `resources`).
-  - At ~15–25 history events per task, a single `DAGWorkflow` approaches Temporal's 50,000-event history limit around **1,500–2,500 tasks**. Larger pipelines should partition work into separate DAG runs (e.g., via `run_backfill()` or Child Workflows).
+  - `_in_flight` deduplicates within one `DAGWorkflow` execution, **not** across two separate concurrent DAG runs targeting overlapping tasks. Pass `deduplicate=True` to `run_task()` for same-root workflow-ID deduplication, make task `run()` idempotent with atomic target writes, or guard shared tables via `resources`.
+  - At ~15–25 history events per task, a single `DAGWorkflow` approaches Temporal's 50,000-event history limit around **1,500–2,500 tasks**. Larger pipelines should partition work into separate DAG runs (e.g., via `run_backfill()`).
 
 ### 2. Activity Idempotency & Post-`run()` Verification
 
@@ -92,7 +92,7 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 
 - **Atomic multi-resource acquisition**: Requesting `{"postgres": 2, "gpu": 1}` acquires all units atomically or waits — preventing multi-resource deadlocks.
 - **FIFO fairness**: Waiters are tracked in an ordered per-resource queue so a continuous stream of small 1-unit requests cannot starve a waiting multi-unit request.
-- **Lease TTLs & renewal**: Leases carry a configurable `lease_ttl_seconds` (default `3600s`, renewable via the `renew` signal). Even if a DAG workflow is hard-terminated (bypassing `finally:` shielded release), expired leases are automatically reaped so capacity cannot leak permanently.
+- **Fenced lease TTLs & renewal**: Leases carry a configurable `lease_ttl_seconds` (default `3600s`) and are periodically renewed via the `renew_lease` update. If a lease expires or is revoked while a task is running, `DAGWorkflow` cancels and fails the running activity with `ResourceLeaseLost` rather than allowing overlap. Even if a DAG workflow is hard-terminated, expired leases are automatically reaped so capacity cannot leak permanently.
 - **Safe Continue-As-New under contention**: When history crosses `continue_as_new_threshold`, pending `acquire` handlers yield `False` cleanly so `workflow.all_handlers_finished()` can complete without deadlocking; the `acquire_resources` activity transparently retries against the rotated run.
 - **Throughput ceiling**: Because a single Entity Workflow processes updates sequentially, very high acquisition rates (> tens of leases/sec) should shard pools into separate `ResourceManagerWorkflow` IDs (e.g., `rm-warehouse`, `rm-gpu`).
 

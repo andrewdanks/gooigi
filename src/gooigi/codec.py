@@ -11,16 +11,37 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, fields, is_dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 import inspect
 import json
 from pathlib import PurePath
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
+from uuid import UUID
 
 from gooigi.task import Task, TaskConfig
 
 _METADATA_FIELDS = frozenset({"config"})
+
+
+def is_module_allowed(module_name: str, allowed_modules: Sequence[str] | None) -> bool:
+    """Return ``True`` if ``module_name`` is permitted under ``allowed_modules``.
+
+    When ``allowed_modules`` is ``None``, all modules are permitted (local dev
+    default). Otherwise ``module_name`` must equal or be a submodule of at
+    least one allowed prefix (e.g. ``"my_pipelines"`` allows
+    ``"my_pipelines.daily"``).
+    """
+    if allowed_modules is None:
+        return True
+    for prefix in allowed_modules:
+        clean = prefix.strip().rstrip(".")
+        if not clean:
+            continue
+        if module_name == clean or module_name.startswith(f"{clean}."):
+            return True
+    return False
 
 
 def encode_param(value: Any) -> Any:
@@ -35,6 +56,8 @@ def encode_param(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, timedelta):
         return value.total_seconds()
+    if isinstance(value, (UUID, Decimal)):
+        return str(value)
     if isinstance(value, PurePath):
         return str(value)
     if is_dataclass(value) and not isinstance(value, type):
@@ -133,6 +156,25 @@ def decode_param(value: Any, annotation: Any) -> Any:
             return timedelta(seconds=float(value))
         raise ValueError(f"Expected timedelta in seconds, got {value!r}")
 
+    if annotation is UUID:
+        if isinstance(value, UUID):
+            return value
+        if isinstance(value, str):
+            return UUID(value)
+        raise ValueError(f"Expected UUID string, got {value!r}")
+
+    if annotation is Decimal:
+        if isinstance(value, Decimal):
+            return value
+        if isinstance(value, bool):
+            raise ValueError(f"Expected Decimal, got bool {value!r}")
+        if isinstance(value, (int, float, str)):
+            try:
+                return Decimal(str(value))
+            except InvalidOperation as err:
+                raise ValueError(f"Expected Decimal, got {value!r}") from err
+        raise ValueError(f"Expected Decimal, got {value!r}")
+
     if isinstance(annotation, type) and issubclass(annotation, PurePath):
         if isinstance(value, (str, PurePath)):
             return annotation(value)
@@ -190,6 +232,112 @@ def decode_param(value: Any, annotation: Any) -> Any:
         return dict(value)
 
     return value
+
+
+def parse_cli_param(raw_val: str, annotation: Any) -> Any:
+    """Parse a raw CLI ``--param`` string using the target field's type annotation.
+
+    Typed scalar fields (especially ``str``) win over eager JSON parsing so
+    numeric strings like ``--param game_id=20260115`` stay strings. Structured
+    fields (``list``, ``tuple``, ``dict``, nested dataclasses) and ``bool``
+    accept JSON syntax.
+    """
+    if annotation in (Any, inspect.Parameter.empty, object):
+        try:
+            return json.loads(raw_val)
+        except json.JSONDecodeError:
+            return raw_val
+
+    origin = get_origin(annotation)
+    if origin in (Union, UnionType):
+        args = get_args(annotation)
+        if raw_val.strip().lower() == "null" and type(None) in args:
+            return None
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) == 1:
+            return parse_cli_param(raw_val, non_none[0])
+        for branch in non_none:
+            try:
+                parsed = parse_cli_param(raw_val, branch)
+                return decode_param(parsed, branch)
+            except (TypeError, ValueError):
+                continue
+        try:
+            return json.loads(raw_val)
+        except json.JSONDecodeError:
+            return raw_val
+
+    if annotation is str:
+        return raw_val
+
+    if annotation is bool:
+        lower = raw_val.strip().lower()
+        if lower in ("true", "false"):
+            return lower == "true"
+        try:
+            parsed = json.loads(raw_val)
+        except json.JSONDecodeError as err:
+            raise ValueError(f"Expected bool, got {raw_val!r}") from err
+        return parsed
+
+    if annotation in (int, float, date, datetime, timedelta, UUID, Decimal) or (
+        isinstance(annotation, type) and issubclass(annotation, PurePath)
+    ):
+        return raw_val
+
+    if isinstance(annotation, type) and issubclass(annotation, Enum):
+        try:
+            return decode_param(raw_val, annotation)
+        except ValueError:
+            try:
+                return json.loads(raw_val)
+            except json.JSONDecodeError:
+                return raw_val
+
+    if origin in (list, Sequence, tuple, dict, Mapping) or (
+        isinstance(annotation, type) and is_dataclass(annotation)
+    ):
+        try:
+            return json.loads(raw_val)
+        except json.JSONDecodeError as err:
+            raise ValueError(
+                f"Expected JSON value for {annotation}, got {raw_val!r}"
+            ) from err
+
+    try:
+        return json.loads(raw_val)
+    except json.JSONDecodeError:
+        return raw_val
+
+
+def instantiate_task_from_cli_params(
+    task_cls: type[Any],
+    raw_params: Mapping[str, str],
+) -> Task:
+    """Instantiate ``task_cls`` from raw CLI ``KEY=VALUE`` strings using field annotations."""
+    if not isinstance(task_cls, type) or not issubclass(task_cls, Task):
+        mod_name = getattr(task_cls, "__module__", "")
+        cls_name = getattr(task_cls, "__name__", repr(task_cls))
+        raise TypeError(f"{mod_name}.{cls_name} is not a Task subclass")
+
+    cls_obj: Any = task_cls
+    hints = (
+        _safe_type_hints(task_cls)
+        if is_dataclass(cls_obj)
+        else _safe_type_hints(task_cls.__init__)
+    )
+    hints.pop("return", None)
+
+    parsed: dict[str, Any] = {}
+    for key, raw_val in raw_params.items():
+        if key in _METADATA_FIELDS:
+            continue
+        try:
+            parsed[key] = parse_cli_param(raw_val, hints.get(key, Any))
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"Invalid value for parameter {key!r}: {err}") from err
+
+    return instantiate_task_class(task_cls, parsed)
 
 
 def copy_task_config(cfg: TaskConfig) -> TaskConfig:

@@ -107,10 +107,14 @@ class Target(ABC):
     def version_matches(self, expected_version: str) -> bool | Awaitable[bool]:
         """Return ``True`` if this target exists and matches ``expected_version``.
 
+        Fails closed (returns ``False``) by default when a ``Target`` subclass
+        does not implement version metadata tracking so versioned tasks never
+        silently ignore ``expected_version``.
+
         Subclasses may implement this as either a regular ``def`` or an
         ``async def`` method.
         """
-        return self.exists()
+        return False
 
     def record_version(self, version: str) -> Awaitable[None] | None:  # noqa: B027
         """Persist ``version`` metadata for this target (optional no-op by default).
@@ -120,13 +124,74 @@ class Target(ABC):
         """
 
 
+class _AtomicLocalFile:
+    """File-like proxy that stages writes in a sibling temp file and atomically replaces on close."""
+
+    def __init__(
+        self,
+        dest: Path,
+        tmp_path: Path,
+        fh: IO[Any],
+        *,
+        exclusive: bool = False,
+    ) -> None:
+        self._dest = dest
+        self._tmp_path = tmp_path
+        self._fh = fh
+        self._exclusive = exclusive
+        self._closed = False
+        self._aborted = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fh, name)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._fh)
+
+    def __next__(self) -> Any:
+        return next(self._fh)
+
+    def __enter__(self) -> _AtomicLocalFile:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if exc_type is not None:
+            self._aborted = True
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if not self._aborted:
+                self._fh.flush()
+            self._fh.close()
+            if self._aborted:
+                self._tmp_path.unlink(missing_ok=True)
+            elif self._exclusive:
+                try:
+                    os.link(self._tmp_path, self._dest)
+                finally:
+                    self._tmp_path.unlink(missing_ok=True)
+            else:
+                os.replace(self._tmp_path, self._dest)
+        except BaseException:
+            self._tmp_path.unlink(missing_ok=True)
+            raise
+
+
+_ATOMIC_PUT_PROTOCOLS = frozenset({"s3", "s3a", "gs", "gcs", "az", "abfs", "abfss"})
+
+
 @dataclass(frozen=True)
 class LocalTarget(Target):
     """A filesystem-backed :class:`Target` with atomic write helpers and version metadata.
 
-    ``write_text()``, ``write_json()``, and ``temporary_path()`` write to a
-    temporary sibling file and atomically ``os.replace()`` on completion so
-    crashed tasks never leave partial files that pass ``exists()``. For
+    ``open("w")`` (and ``"wb"``, ``"x"``, ``"xb"``), ``write_text()``,
+    ``write_bytes()``, ``write_json()``, and ``temporary_path()`` write to a
+    temporary sibling file and atomically ``os.replace()`` on close/completion
+    so crashed tasks never leave partial files that pass ``exists()``. For
     distributed workers without a shared filesystem, use :class:`FsspecTarget`
     or subclass :class:`Target` for object storage (S3/GCS) or databases.
     """
@@ -176,12 +241,48 @@ class LocalTarget(Target):
             tmp_path.unlink(missing_ok=True)
             raise
 
-    def open(self, mode: str = "r", **kwargs: Any) -> IO[Any]:
-        """Open the target file, creating parent directories on write modes."""
+    def open(self, mode: str = "r", **kwargs: Any) -> Any:
+        """Open the target file, creating parent directories on write modes.
+
+        Write (``"w"``/``"wb"``) and exclusive-create (``"x"``/``"xb"``) modes
+        stage writes in a temporary sibling file and atomically replace
+        ``self.path`` on clean close (matching classic Luigi). If an exception
+        exits a ``with`` block, the temporary file is removed and ``self.path``
+        is left untouched. Append (``"a"``) and read/write (``"r+"``) modes open
+        ``self.path`` directly.
+        """
         target_path = Path(self.path)
-        if any(flag in mode for flag in ("w", "a", "x", "+")):
+        if any(flag in mode for flag in ("w", "x")) and "a" not in mode:
+            exclusive = "x" in mode
+            if exclusive and target_path.exists():
+                raise FileExistsError(f"File exists: {target_path}")
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{target_path.name}.",
+                suffix=".tmp",
+                dir=str(target_path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            tmp_mode = mode.replace("x", "w")
+            try:
+                fh = os.fdopen(fd, tmp_mode, **kwargs)
+            except BaseException:
+                os.close(fd)
+                tmp_path.unlink(missing_ok=True)
+                raise
+            return _AtomicLocalFile(target_path, tmp_path, fh, exclusive=exclusive)
+
+        if any(flag in mode for flag in ("a", "+")):
             target_path.parent.mkdir(parents=True, exist_ok=True)
         return target_path.open(mode, **kwargs)
+
+    def read_bytes(self) -> bytes:
+        return Path(self.path).read_bytes()
+
+    def write_bytes(self, content: bytes) -> int:
+        """Atomically write raw bytes to ``self.path`` via a temporary sibling file."""
+        with self.temporary_path() as tmp:
+            return tmp.write_bytes(content)
 
     def read_text(self, encoding: str = "utf-8") -> str:
         return Path(self.path).read_text(encoding=encoding)
@@ -223,6 +324,16 @@ class FsspecTarget(Target):
         fs, fs_path = fsspec.core.url_to_fs(self.path, **self.storage_options)
         return fs, str(fs_path)
 
+    def _protocol_name(self, fs: Any) -> str:
+        if "://" in self.path:
+            return self.path.split("://", 1)[0].lower()
+        proto = getattr(fs, "protocol", "")
+        if isinstance(proto, str):
+            return proto.lower()
+        if isinstance(proto, (tuple, list)) and proto:
+            return str(proto[0]).lower()
+        return ""
+
     def exists(self) -> bool:
         fs, fs_path = self._fs_and_path()
         return bool(fs.exists(fs_path))
@@ -259,19 +370,34 @@ class FsspecTarget(Target):
     def open(self, mode: str = "r", **kwargs: Any) -> Any:
         """Open the remote file via ``fsspec``."""
         fs, fs_path = self._fs_and_path()
-        if any(flag in mode for flag in ("w", "a", "x", "+")) and "/" in fs_path:
+        if (
+            any(flag in mode for flag in ("w", "a", "x", "+"))
+            and self._protocol_name(fs) not in _ATOMIC_PUT_PROTOCOLS
+            and "/" in fs_path
+        ):
             parent = fs_path.rsplit("/", 1)[0]
             if parent:
                 fs.makedirs(parent, exist_ok=True)
         return fs.open(fs_path, mode=mode, **kwargs)
 
-    def read_text(self, encoding: str = "utf-8") -> str:
-        with self.open("r", encoding=encoding) as fh:
-            return str(fh.read())
+    def read_bytes(self) -> bytes:
+        with self.open("rb") as fh:
+            return bytes(fh.read())
 
-    def write_text(self, content: str, encoding: str = "utf-8") -> int:
-        """Write text safely, staging through a temp sibling when supported."""
+    def write_bytes(self, content: bytes) -> int:
+        """Write raw bytes atomically.
+
+        On object stores where single-PUT writes are already atomic
+        (``s3``, ``gs``, ``gcs``, ``az``, ``abfs``), writes directly to the
+        destination key. On rename-capable filesystems, stages through a
+        temporary sibling file and moves it into place.
+        """
         fs, fs_path = self._fs_and_path()
+        if self._protocol_name(fs) in _ATOMIC_PUT_PROTOCOLS:
+            with fs.open(fs_path, "wb") as fh:
+                fh.write(content)
+            return len(content)
+
         if "/" in fs_path:
             parent, name = fs_path.rsplit("/", 1)
             if parent:
@@ -280,19 +406,27 @@ class FsspecTarget(Target):
         else:
             tmp_path = f".{fs_path}.{uuid.uuid4().hex[:8]}.tmp"
 
-        data = content.encode(encoding)
         try:
             with fs.open(tmp_path, "wb") as fh:
-                fh.write(data)
+                fh.write(content)
             fs.mv(tmp_path, fs_path)
             return len(content)
-        except Exception:
-            if fs.exists(tmp_path):
-                fs.rm(tmp_path)
-            # Fall back to direct write for object stores where PutObject is already atomic
-            with fs.open(fs_path, "wb") as fh:
-                fh.write(data)
-            return len(content)
+        except BaseException:
+            try:
+                if fs.exists(tmp_path):
+                    fs.rm(tmp_path)
+            except Exception:
+                pass
+            raise
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        with self.open("r", encoding=encoding) as fh:
+            return str(fh.read())
+
+    def write_text(self, content: str, encoding: str = "utf-8") -> int:
+        """Write text atomically (single PUT on object stores, temp+rename elsewhere)."""
+        self.write_bytes(content.encode(encoding))
+        return len(content)
 
     def read_json(self, encoding: str = "utf-8") -> Any:
         return json.loads(self.read_text(encoding=encoding))

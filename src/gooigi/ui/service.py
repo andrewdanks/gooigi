@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import MISSING, fields, is_dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from enum import Enum
 import importlib
 import inspect
@@ -37,6 +38,7 @@ from gooigi.codec import (
     encode_default_value,
     encode_param,
     instantiate_task_class,
+    is_module_allowed,
 )
 from gooigi.models import (
     DAGEdge,
@@ -162,6 +164,12 @@ def _parse_spec_dict(raw: Any) -> TaskSpec | None:
             heartbeat_timeout_seconds=int(cfg_raw["heartbeat_timeout_seconds"])
             if cfg_raw.get("heartbeat_timeout_seconds") is not None
             else None,
+            retry_initial_interval_seconds=float(
+                cfg_raw.get("retry_initial_interval_seconds", 1.0)
+            ),
+            retry_backoff_coefficient=float(
+                cfg_raw.get("retry_backoff_coefficient", 2.0)
+            ),
             non_retryable_error_types=[str(x) for x in nre_raw]
             if isinstance(nre_raw, list)
             else [],
@@ -1073,6 +1081,7 @@ class GooigiInspector:
                 class_name=root_spec.class_name,
                 params=dict(params_override),
                 config=root_spec.config,
+                insignificant_params=list(root_spec.insignificant_params),
             )
 
         rm_id = (
@@ -1095,6 +1104,15 @@ class GooigiInspector:
         if max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
 
+        raw_lease_renew = started_cfg.get("lease_renew_interval_seconds", 1200.0)
+        lease_renew_interval_seconds = (
+            float(raw_lease_renew) if raw_lease_renew is not None else None
+        )
+        raw_logical_param = started_cfg.get("logical_date_param")
+        logical_date_param = (
+            str(raw_logical_param) if isinstance(raw_logical_param, str) else None
+        )
+
         dag_input = DAGRunInput(
             root=root_spec,
             resource_manager_id=rm_id,
@@ -1102,12 +1120,17 @@ class GooigiInspector:
                 started_cfg.get("fail_workflow_on_task_error", True)
             ),
             max_attempts=max_attempts,
+            check_max_attempts=int(started_cfg.get("check_max_attempts", 3)),
             activity_timeout_seconds=int(
                 started_cfg.get("activity_timeout_seconds", 3600)
             ),
             heartbeat_timeout_seconds=int(
                 started_cfg.get("heartbeat_timeout_seconds", 30)
             ),
+            max_dynamic_waves=int(started_cfg.get("max_dynamic_waves", 100)),
+            lease_renew_interval_seconds=lease_renew_interval_seconds,
+            logical_date_param=logical_date_param,
+            logical_date_format=str(started_cfg.get("logical_date_format", "date")),
         )
         target_queue = (task_queue_override or desc.task_queue or "default").strip()
         new_wf_id, new_run_id = await self._start_dag_workflow(
@@ -1214,22 +1237,8 @@ class GooigiInspector:
 
 
 def _is_module_allowed(module_name: str, allowed_modules: Sequence[str] | None) -> bool:
-    """Return ``True`` if ``module_name`` is permitted under ``allowed_modules``.
-
-    When ``allowed_modules`` is ``None``, all modules are permitted (local dev
-    default). Otherwise ``module_name`` must equal or be a submodule of at
-    least one allowed prefix (e.g. ``"my_pipelines"`` allows
-    ``"my_pipelines.daily"``).
-    """
-    if allowed_modules is None:
-        return True
-    for prefix in allowed_modules:
-        clean = prefix.strip().rstrip(".")
-        if not clean:
-            continue
-        if module_name == clean or module_name.startswith(f"{clean}."):
-            return True
-    return False
+    """Return ``True`` if ``module_name`` is permitted under ``allowed_modules``."""
+    return is_module_allowed(module_name, allowed_modules)
 
 
 def _parse_task_spec_str(spec_str: str) -> tuple[str, str]:
@@ -1272,7 +1281,14 @@ def _classify_type(annotation: Any) -> tuple[str, str, bool, list[Any] | None]:
             return "datetime", norm, nullable, None
         if base in ("timedelta", "datetime.timedelta"):
             return "timedelta", norm, nullable, None
-        if base in ("Path", "PurePath"):
+        if base in (
+            "Path",
+            "PurePath",
+            "UUID",
+            "uuid.UUID",
+            "Decimal",
+            "decimal.Decimal",
+        ):
             return "str", norm, nullable, None
         return "json", norm, nullable, None
 
@@ -1300,6 +1316,10 @@ def _classify_type(annotation: Any) -> tuple[str, str, bool, list[Any] | None]:
         return "date", "date", False, None
     if annotation is timedelta:
         return "timedelta", "timedelta", False, None
+    if annotation is uuid.UUID:
+        return "str", "UUID", False, None
+    if annotation is Decimal:
+        return "str", "Decimal", False, None
     if isinstance(annotation, type) and issubclass(annotation, Enum):
         choices = [encode_param(member.value) for member in annotation]
         return "enum", annotation.__name__, False, choices

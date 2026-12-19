@@ -8,15 +8,13 @@ import contextlib
 from datetime import timedelta
 import importlib
 from importlib.metadata import PackageNotFoundError, version
-import json
 import os
 import sys
-from typing import Any
 
 from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
-from gooigi.codec import instantiate_task_class
+from gooigi.codec import instantiate_task_from_cli_params
 from gooigi.models import ExecutionSummary
 from gooigi.resources import DEFAULT_RESOURCE_MANAGER_ID
 from gooigi.task import Task
@@ -89,17 +87,14 @@ def _parse_task_spec(value: str) -> tuple[str, str]:
     return module_name, class_name
 
 
-def _parse_param(item: str) -> tuple[str, Any]:
-    """Parse a single ``KEY=VALUE`` parameter, JSON-decoding values when valid."""
+def _parse_param(item: str) -> tuple[str, str]:
+    """Parse a single ``KEY=VALUE`` parameter as raw strings for annotation-aware decoding."""
     if "=" not in item:
         raise argparse.ArgumentTypeError(f"Expected KEY=VALUE format, got {item!r}")
     key, raw_val = item.split("=", 1)
     if not key:
         raise argparse.ArgumentTypeError(f"Parameter name cannot be empty in {item!r}")
-    try:
-        return key, json.loads(raw_val)
-    except json.JSONDecodeError:
-        return key, raw_val
+    return key, raw_val
 
 
 def _parse_resource(item: str) -> tuple[str, int]:
@@ -134,7 +129,7 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
     if not isinstance(task_cls, type) or not issubclass(task_cls, Task):
         raise SystemExit(f"{module_name}.{class_name} is not a Task subclass.")
     try:
-        task = instantiate_task_class(task_cls, params)
+        task = instantiate_task_from_cli_params(task_cls, params)
     except (TypeError, ValueError) as err:
         raise SystemExit(
             f"Invalid parameters for {module_name}.{class_name}: {err}"
@@ -264,6 +259,7 @@ async def _run_worker_cli(args: argparse.Namespace) -> None:
         max_concurrent_activities=args.max_concurrent_activities,
         max_concurrent_workflow_tasks=args.max_concurrent_workflow_tasks,
         graceful_shutdown_timeout=shutdown_timeout,
+        allowed_modules=args.allowed_modules,
     )
     mode = "activities-only" if args.no_workflows else "workflows + activities"
     print(
@@ -329,6 +325,16 @@ def build_worker_parser() -> argparse.ArgumentParser:
         default=3600.0,
         help="TTL in seconds for resource leases so terminated workflows self-heal (default: 3600.0; <=0 disables).",
     )
+    parser.add_argument(
+        "--allowed-modules",
+        action="append",
+        default=None,
+        metavar="PREFIX",
+        help=(
+            "Restrict Python module imports on this worker to module prefixes "
+            "(e.g. 'my_company.pipelines'). Repeatable."
+        ),
+    )
     return parser
 
 
@@ -371,6 +377,14 @@ def build_ui_parser() -> argparse.ArgumentParser:
             "to module prefixes (e.g. 'my_company.pipelines'). Repeatable."
         ),
     )
+    parser.add_argument(
+        "--unsafe-allow-all-modules",
+        action="store_true",
+        help=(
+            "Explicitly allow binding to a non-loopback interface without "
+            "--read-only or --allowed-modules (unsafe without external auth)."
+        ),
+    )
     return parser
 
 
@@ -399,7 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         type=_parse_param,
         metavar="KEY=VALUE",
-        help="Task parameter (JSON-parsed if valid JSON, else string). Repeatable.",
+        help="Task parameter parsed using the task's dataclass field type (JSON for lists/dicts/bools). Repeatable.",
     )
     parser.add_argument(
         "--local",
@@ -481,8 +495,9 @@ def main(argv: list[str] | None = None) -> int:
                 open_browser=ui_args.open_browser,
                 read_only=ui_args.read_only,
                 allowed_modules=ui_args.allowed_modules,
+                unsafe_allow_all_modules=ui_args.unsafe_allow_all_modules,
             )
-        except ImportError as err:
+        except (ImportError, ValueError) as err:
             print(str(err), file=sys.stderr)
             return 1
         return 0

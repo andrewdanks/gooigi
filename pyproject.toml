@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gooigi"
-version = "0.1.0"
+version = "0.2.0"
 description = "A modern Python re-implementation of Spotify's Luigi data orchestration engine backed by Temporal."
 readme = "README.md"
 license = "MIT"
@@ -36,7 +36,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "temporalio>=1.10.0",
+    "temporalio>=1.37.0,<2",
 ]
 
 [project.optional-dependencies]
@@ -68,7 +68,7 @@ dev = [
     "ruff>=0.8.0",
 ]
 docs = [
-    "mkdocs-material>=9.5.0",
+    "zensical>=0.1.0",
     "mkdocstrings[python]>=0.27.0",
 ]
 

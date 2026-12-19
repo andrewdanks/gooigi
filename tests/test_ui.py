@@ -351,7 +351,11 @@ async def test_ui_live_progress_heartbeats_and_cancel(
             task_queue=queue,
             heartbeat_interval_seconds=0.1,
         ),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as http,
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
     ):
         gate_cancel = f"cancel-{run_key}"
         try:
@@ -436,7 +440,11 @@ async def test_ui_resources_leases_waiters_and_live_capacity_update(
             task_queue=queue,
             heartbeat_interval_seconds=0.1,
         ),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as http,
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
     ):
         try:
             await ensure_resource_manager(
@@ -537,7 +545,11 @@ async def test_ui_error_responses_and_failed_workflow_fallback(
 
     app = create_ui_app(temporal_env.client)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"X-Gooigi-Request": "1"},
+    ) as http:
         # Failed workflow with no active worker reconstructs full details from history
         failed_resp = await http.get(f"/api/runs/{wf_id}")
         assert failed_resp.status_code == 200
@@ -586,7 +598,11 @@ async def test_ui_inspect_dataclass_fields_and_adhoc_trigger(
 
     async with (
         create_worker(temporal_env.client, task_queue=queue),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as http,
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
     ):
         # 1. Inspect locally importable dataclass task
         insp = await http.get("/api/tasks/inspect", params={"spec": spec_str})
@@ -636,12 +652,20 @@ async def test_ui_inspect_dataclass_fields_and_adhoc_trigger(
         assert bad_trig.status_code == 400
 
         # 5. Trigger valid task via UI API and await completion
+        rm_id = f"rm-ui-trig-{run_key}"
+        await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
         trig = await http.post(
             "/api/runs/trigger",
             json={
                 "task": spec_str,
                 "params": {"work_dir": str(tmp_path), "count": 9, "dry_run": True},
                 "task_queue": queue,
+                "resource_manager_id": rm_id,
                 "max_attempts": 1,
             },
         )
@@ -680,7 +704,11 @@ async def test_ui_one_click_rerun_prunes_completed_branches(
 
     async with (
         create_worker(temporal_env.client, task_queue=queue),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as http,
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
     ):
         root = UiRerunRoot(work_dir=str(tmp_path), marker_file=str(marker))
         with pytest.raises(WorkflowFailureError):
@@ -754,7 +782,11 @@ async def test_ui_inspect_and_trigger_rich_typed_task(
 
     async with (
         create_worker(temporal_env.client, task_queue=queue),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as http,
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
     ):
         insp = await http.get("/api/tasks/inspect", params={"spec": spec_str})
         assert insp.status_code == 200
@@ -880,17 +912,135 @@ async def test_ui_csrf_origin_check_blocks_cross_origin_posts() -> None:
         resp = await client.post(
             "/api/runs/trigger",
             json={"task": "mod:Cls"},
-            headers={"Origin": "https://evil.example"},
+            headers={
+                "Origin": "https://evil.example",
+                "X-Gooigi-Request": "1",
+            },
         )
         assert resp.status_code == 403
         assert "cross-origin" in resp.json()["error"].lower()
 
-        resp_ok = await client.post(
+        resp_null = await client.post(
+            "/api/runs/trigger",
+            json={"task": "mod:Cls"},
+            headers={"Origin": "null", "X-Gooigi-Request": "1"},
+        )
+        assert resp_null.status_code == 403
+        assert "cross-origin" in resp_null.json()["error"].lower()
+
+        resp_no_hdr = await client.post(
             "/api/runs/trigger",
             json={"task": "bad_format"},
             headers={"Origin": "http://testserver"},
         )
+        assert resp_no_hdr.status_code == 403
+        assert "x-gooigi-request" in resp_no_hdr.json()["error"].lower()
+
+        resp_ok = await client.post(
+            "/api/runs/trigger",
+            json={"task": "bad_format"},
+            headers={
+                "Origin": "http://testserver",
+                "X-Gooigi-Request": "1",
+            },
+        )
         assert resp_ok.status_code == 400
+
+
+def test_ui_refuses_non_loopback_bind_without_guard() -> None:
+    from gooigi.ui import run_ui_server
+
+    with pytest.raises(ValueError, match="Refusing to bind Gooigi UI"):
+        run_ui_server(host="0.0.0.0")
+
+
+@dataclass(frozen=True)
+class UiRerunPreservedTask(Task):
+    work_dir: str
+    note: str = field(default="n1", metadata={"significant": False})
+    config: TaskConfig = field(
+        default_factory=lambda: TaskConfig(
+            max_attempts=2,
+            retry_initial_interval_seconds=0.25,
+            retry_backoff_coefficient=1.5,
+        )
+    )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/preserved.txt")
+
+    def run(self) -> None:
+        self.output().write_text(f"note={self.note}")
+
+
+async def test_ui_rerun_preserves_task_id_and_retry_settings(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"ui-preserve-q-{run_key}"
+    wf_id = f"gooigi-ui-preserve-{run_key}"
+    task = UiRerunPreservedTask(work_dir=str(tmp_path), note="first")
+    orig_spec = TaskSpec.from_task(task)
+
+    app = create_ui_app(temporal_env.client)
+    transport = httpx.ASGITransport(app=app)
+
+    async with (
+        create_worker(temporal_env.client, task_queue=queue),
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
+    ):
+        handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(
+                root=orig_spec,
+                max_dynamic_waves=17,
+                lease_renew_interval_seconds=42.5,
+                check_max_attempts=5,
+            ),
+            id=wf_id,
+            task_queue=queue,
+        )
+        await handle.result()
+
+        # Rerun with params_override changing insignificant param: task_id() must match!
+        resp = await http.post(
+            f"/api/runs/{wf_id}/rerun",
+            json={"params": {"work_dir": str(tmp_path), "note": "second"}},
+        )
+        assert resp.status_code == 201
+        new_wf_id = resp.json()["workflow_id"]
+        new_handle = temporal_env.client.get_workflow_handle_for(
+            DAGWorkflow.run, new_wf_id
+        )
+        await new_handle.result()
+
+        # Verify preserved fields from the rerun workflow's start event
+        history = await new_handle.fetch_history()
+        started_ev = next(
+            ev
+            for ev in history.events
+            if ev.WhichOneof("attributes")
+            == "workflow_execution_started_event_attributes"
+        )
+        decoded = await temporal_env.client.data_converter.decode(
+            list(started_ev.workflow_execution_started_event_attributes.input.payloads)
+        )
+        cfg = decoded[0]
+        assert cfg["max_dynamic_waves"] == 17
+        assert cfg["lease_renew_interval_seconds"] == 42.5
+        assert cfg["check_max_attempts"] == 5
+        root_cfg = cfg["root"]["config"]
+        assert root_cfg["retry_initial_interval_seconds"] == 0.25
+        assert root_cfg["retry_backoff_coefficient"] == 1.5
+        assert cfg["root"]["insignificant_params"] == ["note"]
+
+        # Verify task_id() was preserved across rerun
+        detail = (await http.get(f"/api/runs/{new_wf_id}")).json()
+        assert detail["root_task_id"] == orig_spec.task_id()
 
 
 async def test_ui_allowed_modules_restricts_inspect_and_trigger() -> None:
@@ -901,7 +1051,9 @@ async def test_ui_allowed_modules_restricts_inspect_and_trigger() -> None:
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
+        transport=transport,
+        base_url="http://testserver",
+        headers={"X-Gooigi-Request": "1"},
     ) as client:
         blocked = await client.get("/api/tasks/inspect", params={"spec": "os:PathLike"})
         assert blocked.status_code == 403

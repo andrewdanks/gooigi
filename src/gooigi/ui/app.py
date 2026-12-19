@@ -55,7 +55,7 @@ def _get_inspector(request: Request) -> GooigiInspector:
 
 
 def _check_mutation_allowed(request: Request) -> JSONResponse | None:
-    """Enforce read-only mode and same-origin CSRF checks on mutating POST routes."""
+    """Enforce read-only mode, same-origin, and custom-header CSRF checks on POSTs."""
     if getattr(request.app.state, "read_only", False):
         return JSONResponse(
             {"error": "Gooigi UI is running in read-only mode."},
@@ -64,13 +64,25 @@ def _check_mutation_allowed(request: Request) -> JSONResponse | None:
 
     origin = request.headers.get("origin")
     host = request.headers.get("host")
-    if origin and host:
-        parsed = urlparse(origin)
-        if parsed.netloc and parsed.netloc.lower() != host.lower():
+    if origin is not None:
+        stripped = origin.strip()
+        if not stripped or stripped.lower() == "null":
             return JSONResponse(
                 {"error": "Cross-origin POST request rejected."},
                 status_code=403,
             )
+        parsed = urlparse(stripped)
+        if not parsed.netloc or (host and parsed.netloc.lower() != host.lower()):
+            return JSONResponse(
+                {"error": "Cross-origin POST request rejected."},
+                status_code=403,
+            )
+
+    if not request.headers.get("x-gooigi-request", "").strip():
+        return JSONResponse(
+            {"error": "Missing required X-Gooigi-Request header."},
+            status_code=403,
+        )
     return None
 
 
@@ -470,13 +482,24 @@ def run_ui_server(
     open_browser: bool = False,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    unsafe_allow_all_modules: bool = False,
 ) -> None:
     """Start the standalone Gooigi Web UI server."""
-    if host not in _LOCAL_BIND_HOSTS and not read_only and allowed_modules is None:
+    if (
+        host not in _LOCAL_BIND_HOSTS
+        and not read_only
+        and allowed_modules is None
+        and not unsafe_allow_all_modules
+    ):
+        raise ValueError(
+            f"Refusing to bind Gooigi UI to non-loopback host {host!r} without "
+            "--read-only, --allowed-modules, or --unsafe-allow-all-modules."
+        )
+    if host not in _LOCAL_BIND_HOSTS and unsafe_allow_all_modules and not read_only:
         print(
-            "WARNING: Gooigi UI is bound to a non-localhost interface without "
-            "--read-only or --allowed-modules. Place it behind an authenticating "
-            "reverse proxy and restrict imports with --allowed-modules.",
+            "WARNING: Gooigi UI is bound to a non-localhost interface with "
+            "--unsafe-allow-all-modules. Place it behind an authenticating "
+            "reverse proxy.",
             file=sys.stderr,
         )
 

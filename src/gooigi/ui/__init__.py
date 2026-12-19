@@ -63,6 +63,7 @@ def run_ui_server(
     open_browser: bool = False,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    unsafe_allow_all_modules: bool = False,
 ) -> None:
     """Launch the standalone Gooigi Web UI server."""
     ui_app = _import_app_module()
@@ -79,6 +80,7 @@ def run_ui_server(
         open_browser=open_browser,
         read_only=read_only,
         allowed_modules=allowed_modules,
+        unsafe_allow_all_modules=unsafe_allow_all_modules,
     )
 
 

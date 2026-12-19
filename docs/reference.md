@@ -63,6 +63,8 @@
 ::: gooigi.worker
     options:
       members:
+        - GOOIGI_TASK_FAMILY_ATTR
+        - deterministic_workflow_id
         - connect_client
         - create_worker
         - ensure_resource_manager

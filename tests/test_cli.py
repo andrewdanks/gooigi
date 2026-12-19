@@ -78,7 +78,9 @@ def test_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert __version__ in captured.out
 
 
-def test_cli_parses_json_and_string_params() -> None:
+def test_cli_parses_raw_params_and_typed_annotations() -> None:
+    from gooigi.codec import instantiate_task_from_cli_params
+
     args = build_parser().parse_args(
         [
             "mod.sub:MyTask",
@@ -93,8 +95,36 @@ def test_cli_parses_json_and_string_params() -> None:
         ]
     )
     assert args.task == ("mod.sub", "MyTask")
-    assert dict(args.param) == {"date": "2026-01-15", "count": 42, "enabled": True}
+    assert dict(args.param) == {"date": "2026-01-15", "count": "42", "enabled": "true"}
     assert dict(args.resource) == {"db": 2}
+
+    @dataclass(frozen=True)
+    class TypedCliParamsTask(Task):
+        zip_code: str
+        account_id: str
+        count: int
+        enabled: bool
+        tags: list[str]
+        meta: dict[str, int]
+
+    inst = instantiate_task_from_cli_params(
+        TypedCliParamsTask,
+        {
+            "zip_code": "01234",
+            "account_id": "98765",
+            "count": "42",
+            "enabled": "true",
+            "tags": '["a", "b"]',
+            "meta": '{"x": 1}',
+        },
+    )
+    assert isinstance(inst, TypedCliParamsTask)
+    assert inst.zip_code == "01234"
+    assert inst.account_id == "98765"
+    assert inst.count == 42
+    assert inst.enabled is True
+    assert inst.tags == ["a", "b"]
+    assert inst.meta == {"x": 1}
 
 
 @pytest.mark.parametrize(
@@ -233,6 +263,8 @@ def test_cli_worker_and_ui_parsers() -> None:
             "16",
             "--graceful-shutdown-seconds",
             "30",
+            "--allowed-modules",
+            "my_company.pipelines",
             "--tls",
             "--api-key",
             "tok",
@@ -244,6 +276,7 @@ def test_cli_worker_and_ui_parsers() -> None:
     assert w_args.max_concurrent_activities == 8
     assert w_args.max_concurrent_workflow_tasks == 16
     assert w_args.graceful_shutdown_seconds == 30.0
+    assert w_args.allowed_modules == ["my_company.pipelines"]
     assert w_args.tls is True
     assert w_args.api_key == "tok"
 
@@ -254,11 +287,13 @@ def test_cli_worker_and_ui_parsers() -> None:
             "my_company.pipelines",
             "--allowed-modules",
             "examples.",
+            "--unsafe-allow-all-modules",
             "--tls",
         ]
     )
     assert ui_args.read_only is True
     assert ui_args.allowed_modules == ["my_company.pipelines", "examples."]
+    assert ui_args.unsafe_allow_all_modules is True
     assert ui_args.tls is True
 
     run_args = build_parser().parse_args(

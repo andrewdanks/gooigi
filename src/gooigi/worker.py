@@ -6,10 +6,12 @@ import asyncio
 from collections.abc import Sequence
 from concurrent.futures import Executor
 from datetime import timedelta
+import logging
 import os
 from pathlib import Path
 from typing import Any
 import uuid
+import weakref
 
 from temporalio.client import (
     Client,
@@ -17,13 +19,23 @@ from temporalio.client import (
     ScheduleActionStartWorkflow,
     ScheduleHandle,
     ScheduleIntervalSpec,
+    ScheduleOverlapPolicy,
+    SchedulePolicy,
     ScheduleSpec,
     TLSConfig,
     WorkflowFailureError,
     WorkflowHandle,
 )
+from temporalio.common import (
+    SearchAttributeKey,
+    SearchAttributePair,
+    TypedSearchAttributes,
+    WorkflowIDConflictPolicy,
+    WorkflowIDReusePolicy,
+)
 from temporalio.converter import DataConverter
 from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Interceptor, Worker
 
 from gooigi.activities import GooigiActivities
@@ -36,6 +48,29 @@ from gooigi.resources import (
 from gooigi.spec import TaskSpec
 from gooigi.task import Task
 from gooigi.workflow import DAGRunInput, DAGWorkflow
+
+_logger = logging.getLogger(__name__)
+
+GOOIGI_TASK_FAMILY_ATTR = SearchAttributeKey.for_keyword("GooigiTaskFamily")
+
+_UNSUPPORTED_SA_CLIENTS: weakref.WeakSet[Client] = weakref.WeakSet()
+
+
+def _task_family_search_attributes(
+    client: Client, spec: TaskSpec
+) -> TypedSearchAttributes | None:
+    if client in _UNSUPPORTED_SA_CLIENTS:
+        return None
+    return TypedSearchAttributes(
+        [SearchAttributePair(GOOIGI_TASK_FAMILY_ATTR, spec.class_name)]
+    )
+
+
+def _is_unregistered_task_family_sa_error(err: RPCError) -> bool:
+    return (
+        err.status == RPCStatusCode.INVALID_ARGUMENT
+        and GOOIGI_TASK_FAMILY_ATTR.name in str(err)
+    )
 
 
 async def connect_client(
@@ -112,14 +147,20 @@ def create_worker(
     graceful_shutdown_timeout: timedelta | None = None,
     activity_executor: Executor | None = None,
     interceptors: Sequence[Interceptor] = (),
+    allowed_modules: Sequence[str] | None = None,
 ) -> Worker:
     """Create a Temporal :class:`Worker` configured for Gooigi.
 
     Set ``include_workflows=False`` to spin up a specialized activity-only
-    worker pool (for example, ``task_queue="gpu"``).
+    worker pool (for example, ``task_queue="gpu"``). Pass ``allowed_modules``
+    to restrict which Python module prefixes this worker is permitted to
+    import when executing task specs.
     """
     activities = GooigiActivities(
-        client, heartbeat_interval_seconds=heartbeat_interval_seconds
+        client,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
+        activity_executor=activity_executor,
+        allowed_modules=allowed_modules,
     )
     workflows = [DAGWorkflow, ResourceManagerWorkflow] if include_workflows else []
     kwargs: dict[str, Any] = {
@@ -130,6 +171,7 @@ def create_worker(
             activities.requires,
             activities.run,
             activities.acquire_resources,
+            activities.renew_resource_lease,
         ],
         "max_concurrent_activities": max_concurrent_activities,
         "max_concurrent_workflow_tasks": max_concurrent_workflow_tasks,
@@ -210,15 +252,25 @@ def extract_summary_from_error(
     return None
 
 
+def deterministic_workflow_id(spec: TaskSpec) -> str:
+    """Return a deterministic workflow ID derived from ``spec.task_id()``."""
+    digest = spec.task_id().rsplit(":", 1)[-1]
+    return f"gooigi-{spec.class_name}-{digest}"
+
+
 async def run_task(
     client: Client,
     task: Task,
     *,
     task_queue: str = "default",
     workflow_id: str | None = None,
+    deduplicate: bool = False,
+    id_conflict_policy: WorkflowIDConflictPolicy | None = None,
+    id_reuse_policy: WorkflowIDReusePolicy | None = None,
     resource_manager_id: str | None = None,
     fail_workflow_on_task_error: bool = True,
     max_attempts: int = 1,
+    check_max_attempts: int = 3,
     activity_timeout_seconds: int = 3600,
     heartbeat_timeout_seconds: int = 30,
     max_dynamic_waves: int = 100,
@@ -226,33 +278,71 @@ async def run_task(
 ) -> ExecutionSummary:
     """Execute a :class:`Task` DAG via :class:`DAGWorkflow`.
 
-    By default ``fail_workflow_on_task_error=True`` so failed tasks fail the
-    Temporal workflow execution (with the formatted ASCII summary as the
-    error message and structured :class:`ExecutionSummary` in error details).
+    * Set ``deduplicate=True`` to derive a deterministic workflow ID from
+      ``TaskSpec.task_id()`` and attach to any already-running execution of
+      the same root task (``WorkflowIDConflictPolicy.USE_EXISTING``).
+    * ``max_attempts`` defaults to ``1`` for ``run()``; transient failures in
+      read-only ``is_complete()`` / ``requires()`` checks retry up to
+      ``check_max_attempts`` (default ``3``).
+    * Sets the ``GooigiTaskFamily`` keyword search attribute automatically when
+      registered on the namespace.
     """
     spec = TaskSpec.from_task(task)
-    wf_id = workflow_id or f"gooigi-{spec.class_name}-{uuid.uuid4().hex[:8]}"
-    return await client.execute_workflow(
-        DAGWorkflow.run,
-        DAGRunInput(
-            root=spec,
-            resource_manager_id=resource_manager_id,
-            fail_workflow_on_task_error=fail_workflow_on_task_error,
-            max_attempts=max_attempts,
-            activity_timeout_seconds=activity_timeout_seconds,
-            heartbeat_timeout_seconds=heartbeat_timeout_seconds,
-            max_dynamic_waves=max_dynamic_waves,
-            lease_renew_interval_seconds=lease_renew_interval_seconds,
-        ),
-        id=wf_id,
-        task_queue=task_queue,
-        memo={"gooigi_root": spec.display_name()},
-        static_summary=f"Gooigi DAG: {spec.display_name()}",
-        static_details=(
+    if workflow_id is not None:
+        wf_id = workflow_id
+    elif deduplicate:
+        wf_id = deterministic_workflow_id(spec)
+    else:
+        wf_id = f"gooigi-{spec.class_name}-{uuid.uuid4().hex[:8]}"
+
+    resolved_conflict = id_conflict_policy
+    if deduplicate and resolved_conflict is None:
+        resolved_conflict = WorkflowIDConflictPolicy.USE_EXISTING
+
+    dag_input = DAGRunInput(
+        root=spec,
+        resource_manager_id=resource_manager_id,
+        fail_workflow_on_task_error=fail_workflow_on_task_error,
+        max_attempts=max_attempts,
+        check_max_attempts=check_max_attempts,
+        activity_timeout_seconds=activity_timeout_seconds,
+        heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+        max_dynamic_waves=max_dynamic_waves,
+        lease_renew_interval_seconds=lease_renew_interval_seconds,
+    )
+
+    kwargs: dict[str, Any] = {
+        "id": wf_id,
+        "task_queue": task_queue,
+        "memo": {"gooigi_root": spec.display_name()},
+        "static_summary": f"Gooigi DAG: {spec.display_name()}",
+        "static_details": (
             f"**Root task:** `{spec.task_id()}`\n\n"
             f"**Resource manager:** `{resource_manager_id or 'none'}`"
         ),
-    )
+    }
+    if resolved_conflict is not None:
+        kwargs["id_conflict_policy"] = resolved_conflict
+    if id_reuse_policy is not None:
+        kwargs["id_reuse_policy"] = id_reuse_policy
+
+    sa = _task_family_search_attributes(client, spec)
+    if sa is not None:
+        kwargs["search_attributes"] = sa
+
+    try:
+        return await client.execute_workflow(DAGWorkflow.run, dag_input, **kwargs)
+    except RPCError as err:
+        if sa is not None and _is_unregistered_task_family_sa_error(err):
+            _UNSUPPORTED_SA_CLIENTS.add(client)
+            _logger.debug(
+                "Search attribute %s is not registered on namespace %r; retrying without it.",
+                GOOIGI_TASK_FAMILY_ATTR.name,
+                client.namespace,
+            )
+            kwargs.pop("search_attributes", None)
+            return await client.execute_workflow(DAGWorkflow.run, dag_input, **kwargs)
+        raise
 
 
 async def schedule_task(
@@ -262,11 +352,15 @@ async def schedule_task(
     schedule_id: str,
     cron_expressions: Sequence[str] = (),
     interval: timedelta | None = None,
+    overlap_policy: ScheduleOverlapPolicy = ScheduleOverlapPolicy.SKIP,
+    logical_date_param: str | None = None,
+    logical_date_format: str = "date",
     task_queue: str = "default",
     workflow_id_prefix: str | None = None,
     resource_manager_id: str | None = None,
     fail_workflow_on_task_error: bool = True,
     max_attempts: int = 1,
+    check_max_attempts: int = 3,
     activity_timeout_seconds: int = 3600,
     heartbeat_timeout_seconds: int = 30,
     max_dynamic_waves: int = 100,
@@ -275,8 +369,14 @@ async def schedule_task(
 ) -> ScheduleHandle:
     """Create a Temporal Schedule that runs a :class:`Task` on a recurring cadence.
 
-    Provide at least one of ``cron_expressions`` (e.g. ``["0 2 * * *"]``) or
-    ``interval`` (e.g. ``timedelta(hours=1)``).
+    * Provide at least one of ``cron_expressions`` (e.g. ``["0 2 * * *"]``) or
+      ``interval`` (e.g. ``timedelta(hours=1)``).
+    * ``overlap_policy`` defaults to :attr:`ScheduleOverlapPolicy.SKIP` so a
+      slow run does not overlap with the next scheduled fire.
+    * Set ``logical_date_param`` (e.g. ``"run_date"``) to inject each fire's
+      ``TemporalScheduledStartTime`` (formatted as ISO ``YYYY-MM-DD`` when
+      ``logical_date_format="date"`` or full ISO-8601 when ``"datetime"``) into
+      the root task's parameters at workflow start.
     """
     if not cron_expressions and interval is None:
         raise ValueError("Provide at least one of 'cron_expressions' or 'interval'.")
@@ -288,26 +388,48 @@ async def schedule_task(
         resource_manager_id=resource_manager_id,
         fail_workflow_on_task_error=fail_workflow_on_task_error,
         max_attempts=max_attempts,
+        check_max_attempts=check_max_attempts,
         activity_timeout_seconds=activity_timeout_seconds,
         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
         max_dynamic_waves=max_dynamic_waves,
         lease_renew_interval_seconds=lease_renew_interval_seconds,
+        logical_date_param=logical_date_param,
+        logical_date_format=logical_date_format,
     )
     intervals = [ScheduleIntervalSpec(every=interval)] if interval is not None else []
-    schedule = Schedule(
-        action=ScheduleActionStartWorkflow(
-            DAGWorkflow.run,
-            dag_input,
-            id=wf_prefix,
-            task_queue=task_queue,
-            memo={"gooigi_root": spec.display_name()},
-        ),
-        spec=ScheduleSpec(
-            cron_expressions=list(cron_expressions),
-            intervals=intervals,
-        ),
-    )
-    handle = await client.create_schedule(schedule_id, schedule)
+    sa = _task_family_search_attributes(client, spec)
+
+    def _build_schedule(
+        search_attributes: TypedSearchAttributes | None,
+    ) -> Schedule:
+        action_kwargs: dict[str, Any] = {
+            "id": wf_prefix,
+            "task_queue": task_queue,
+            "memo": {"gooigi_root": spec.display_name()},
+        }
+        if search_attributes is not None:
+            action_kwargs["typed_search_attributes"] = search_attributes
+        return Schedule(
+            action=ScheduleActionStartWorkflow(
+                DAGWorkflow.run,
+                dag_input,
+                **action_kwargs,
+            ),
+            spec=ScheduleSpec(
+                cron_expressions=list(cron_expressions),
+                intervals=intervals,
+            ),
+            policy=SchedulePolicy(overlap=overlap_policy),
+        )
+
+    try:
+        handle = await client.create_schedule(schedule_id, _build_schedule(sa))
+    except RPCError as err:
+        if sa is not None and _is_unregistered_task_family_sa_error(err):
+            _UNSUPPORTED_SA_CLIENTS.add(client)
+            handle = await client.create_schedule(schedule_id, _build_schedule(None))
+        else:
+            raise
     if paused:
         await handle.pause(note="Created in paused state")
     return handle
@@ -322,6 +444,7 @@ async def run_backfill(
     resource_manager_id: str | None = None,
     fail_workflow_on_task_error: bool = False,
     max_attempts: int = 1,
+    check_max_attempts: int = 3,
     activity_timeout_seconds: int = 3600,
     heartbeat_timeout_seconds: int = 30,
 ) -> dict[str, ExecutionSummary]:
@@ -348,6 +471,7 @@ async def run_backfill(
                     resource_manager_id=resource_manager_id,
                     fail_workflow_on_task_error=fail_workflow_on_task_error,
                     max_attempts=max_attempts,
+                    check_max_attempts=check_max_attempts,
                     activity_timeout_seconds=activity_timeout_seconds,
                     heartbeat_timeout_seconds=heartbeat_timeout_seconds,
                 )

@@ -1781,7 +1781,12 @@ function setRunStatusFilter(st, { persist = true, refresh = true } = {}) {
 }
 
 async function fetchJson(url, opts) {
-  const resp = await fetch(url, opts);
+  const init = opts ? { ...opts } : {};
+  const method = (init.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    init.headers = { 'X-Gooigi-Request': '1', ...(init.headers || {}) };
+  }
+  const resp = await fetch(url, init);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
   return data;

@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from temporalio import workflow
+from temporalio.exceptions import ApplicationError
 
 DEFAULT_RESOURCE_MANAGER_ID = "resource-manager"
 
@@ -162,6 +163,14 @@ class ResourceManagerWorkflow:
                 return True
         return False
 
+    def _exceeds_capacity(self, req: dict[str, int]) -> tuple[str, int, int] | None:
+        """Return ``(name, amount, cap)`` if ``req`` can no longer fit in current capacity."""
+        for name, amount in req.items():
+            cap = self._state.capacity.get(name, 0)
+            if amount > cap:
+                return (name, amount, cap)
+        return None
+
     def _can_allocate_for(self, lease_id: str, req: dict[str, int]) -> bool:
         return not self._blocked_by_earlier_waiter(
             lease_id, req
@@ -178,6 +187,8 @@ class ResourceManagerWorkflow:
           immediately without double-charging.
         * FIFO-fair: overlapping resource requests are granted in arrival order
           so large multi-unit requests cannot be starved.
+        * Fails immediately if ``set_capacity`` lowers capacity below the
+          request (including capacity ``0``) while waiting.
         """
         self._ops += 1
         self._reap_expired_leases()
@@ -200,6 +211,14 @@ class ResourceManagerWorkflow:
         try:
             while lease_id not in self._state.leases:
                 self._reap_expired_leases()
+                exceeded = self._exceeds_capacity(req)
+                if exceeded is not None:
+                    name, amount, cap = exceeded
+                    raise ApplicationError(
+                        f"Requested {amount} of resource {name!r}, exceeding updated capacity {cap}",
+                        type="CapacityReducedError",
+                        non_retryable=True,
+                    )
                 if self._can_allocate_for(lease_id, req):
                     break
                 if self._should_continue_as_new():
@@ -209,6 +228,7 @@ class ResourceManagerWorkflow:
                     await workflow.wait_condition(
                         lambda: (
                             lease_id in self._state.leases
+                            or self._exceeds_capacity(req) is not None
                             or self._can_allocate_for(lease_id, req)
                             or self._should_continue_as_new()
                         ),
@@ -262,6 +282,18 @@ class ResourceManagerWorkflow:
         if ttl is not None and ttl > 0:
             self._ops += 1
             self._state.lease_expires_at[lease_id] = workflow.time() + ttl
+
+    @workflow.update
+    def renew_lease(self, lease_id: str, ttl_seconds: float | None = None) -> bool:
+        """Extend the TTL for an active ``lease_id`` and return whether it is still held."""
+        self._reap_expired_leases()
+        if lease_id not in self._state.leases:
+            return False
+        ttl = ttl_seconds if ttl_seconds is not None else self._state.lease_ttl_seconds
+        if ttl is not None and ttl > 0:
+            self._ops += 1
+            self._state.lease_expires_at[lease_id] = workflow.time() + ttl
+        return True
 
     @workflow.signal
     def set_capacity(self, capacity: dict[str, int]) -> None:

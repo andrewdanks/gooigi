@@ -53,27 +53,16 @@
   --gooigi-accent-soft: rgba(46, 168, 126, 0.12);
 }
 
-/* Header & tabs */
+/* Header & tabs — preserve Zensical modern frosted surface */
 .md-header {
   border-bottom: 1px solid var(--gooigi-border);
   box-shadow: none;
 }
 
-[data-md-color-scheme="default"] .md-header,
-[data-md-color-scheme="default"] .md-tabs {
-  background-color: #064e3b;
-  color: #ecfdf5;
-}
-
-[data-md-color-scheme="slate"] .md-header,
-[data-md-color-scheme="slate"] .md-tabs {
-  background-color: #0d1411;
-  border-bottom: 1px solid var(--gooigi-border);
-}
-
 .md-tabs__link--active,
 .md-tabs__link:hover {
-  color: #6ee7b7;
+  color: var(--md-accent-fg-color);
+  font-weight: 600;
 }
 
 /* Typography & reading rhythm */

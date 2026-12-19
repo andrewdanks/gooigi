@@ -15,11 +15,13 @@
 
 Target-driven Python data pipelines backed by **[Temporal](https://github.com/temporalio/temporal)** durable execution — a modern re-implementation of Spotify's **[Luigi](https://github.com/spotify/luigi)**.
 
-Gooigi keeps Luigi's `requires()` / `output()` / `input()` / `run()` mental model and runs it on Temporal's horizontally scalable runtime. You write plain `@dataclass(frozen=True)` tasks with zero `temporalio` imports; Temporal provides distributed worker pools, durable crash recovery, retries, heartbeats, global resource leases, and execution history.
+### Why Gooigi?
+- **Luigi's mental model, without `luigid`**: Keep `requires()` / `output()` / `input()` / `run()` and target-driven backward pruning while replacing the single-process scheduler with Temporal's horizontally scalable runtime.
+- **Plain Python tasks**: Write `@dataclass(frozen=True)` tasks with zero `temporalio` imports, native `async def` or sync methods, and dynamic `yield` fan-out that releases worker slots and resource leases.
+- **No metadata database to operate**: Workflow history, global resource leases, retries, heartbeats, and the stateless Web UI all run directly on Temporal.
+- **Built for real pipelines**: Fenced cluster-wide resource leases, opt-in cascading Merkle versioning, Temporal Schedules with logical date injection, and local zero-setup testing via `gooigi ... --local --ui`.
 
-![Gooigi Web UI showing an interactive DAG graph, dynamic yields, and task inspector](docs/images/ui-screenshot.jpg)
-
-> **[Watch the Web UI demo (`docs/images/gooigi-demo.mp4`)](docs/images/gooigi-demo.mp4)** — live task progress, dynamic `yield` fan-out, global resource pool contention, and failure stack-trace inspection.
+![Gooigi Web UI demo showing live task progress, dynamic yield fan-out, resource contention, and traceback inspection](docs/images/gooigi-demo.gif)
 
 ## Example
 

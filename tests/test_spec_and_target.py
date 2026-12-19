@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from unittest.mock import patch
+import uuid
 
 import pytest
 
@@ -303,3 +305,172 @@ def test_fsspec_target_missing_dependency_raises_helpful_import_error() -> None:
         pytest.raises(ImportError, match="gooigi\\[storage\\]"),
     ):
         target.exists()
+
+
+def test_local_target_atomic_open_and_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "atomic.txt"
+    target = LocalTarget(str(path))
+    target.write_text("original")
+
+    # Exception inside open("w") must leave original content untouched and clean up temp file
+    def _fail_write() -> None:
+        with target.open("w") as fh:
+            fh.write("partial-corrupt-data")
+            raise RuntimeError("abort")
+
+    with pytest.raises(RuntimeError, match="abort"):
+        _fail_write()
+
+    assert target.read_text() == "original"
+    assert list(tmp_path.iterdir()) == [path]
+
+    # Normal close commits atomically
+    with target.open("w") as fh:
+        fh.write("updated")
+    assert target.read_text() == "updated"
+
+    # Binary read_bytes / write_bytes
+    bin_target = LocalTarget(str(tmp_path / "sub" / "blob.bin"))
+    assert bin_target.write_bytes(b"\x00\x01\xff") == 3
+    assert bin_target.read_bytes() == b"\x00\x01\xff"
+
+
+def test_base_target_version_matches_fails_closed() -> None:
+    from gooigi import Target
+
+    class UnversionedTarget(Target):
+        def exists(self) -> bool:
+            return True
+
+    t = UnversionedTarget()
+    assert t.exists() is True
+    assert t.version_matches("v1") is False
+
+
+@dataclass(frozen=True)
+class FinanceTask(Task):
+    run_id: uuid.UUID
+    amount: Decimal
+
+
+def test_codec_uuid_and_decimal_roundtrip() -> None:
+    uid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    dec = Decimal("12345.6789")
+    task = FinanceTask(run_id=uid, amount=dec)
+    spec = TaskSpec.from_task(task)
+    assert spec.params == {
+        "run_id": "12345678-1234-5678-1234-567812345678",
+        "amount": "12345.6789",
+    }
+    restored = spec.instantiate()
+    assert restored == task
+    assert isinstance(restored, FinanceTask)
+    assert restored.run_id == uid
+    assert restored.amount == dec
+
+    with pytest.raises(ValueError, match="badly formed hexadecimal UUID"):
+        decode_param("not-a-uuid", uuid.UUID)
+    with pytest.raises(ValueError, match="Expected Decimal"):
+        decode_param("not-a-decimal", Decimal)
+    with pytest.raises(ValueError, match="Expected Decimal"):
+        decode_param(True, Decimal)
+
+
+def test_fsspec_target_direct_put_vs_temp_mv_and_bytes(tmp_path: Path) -> None:
+    import io
+    from unittest.mock import MagicMock
+
+    # 1. Direct single PUT on object-store protocols (s3://) — no temp object or mv
+    s3_store: dict[str, bytes] = {}
+
+    class FakeObjectFS:
+        protocol = ("s3", "s3a")
+        mv_called = False
+
+        def open(self, path: str, mode: str = "rb", **kwargs: object) -> object:
+            if "w" in mode:
+
+                class _Buf(io.BytesIO):
+                    def close(self) -> None:
+                        s3_store[path] = self.getvalue()
+                        super().close()
+
+                return _Buf()
+            if "b" not in mode:
+                return io.StringIO(s3_store[path].decode("utf-8"))
+            return io.BytesIO(s3_store[path])
+
+        def exists(self, path: str) -> bool:
+            return path in s3_store
+
+        def mv(self, src: str, dst: str) -> None:
+            self.mv_called = True
+            s3_store[dst] = s3_store.pop(src)
+
+        def rm(self, path: str) -> None:
+            s3_store.pop(path, None)
+
+        def makedirs(self, path: str, exist_ok: bool = True) -> None:
+            pass
+
+    fake_s3 = FakeObjectFS()
+    fake_fsspec = MagicMock()
+    fake_fsspec.core.url_to_fs.return_value = (fake_s3, "bucket/data.bin")
+
+    with patch.dict("sys.modules", {"fsspec": fake_fsspec}):
+        t = FsspecTarget("s3://bucket/data.bin")
+        t.write_bytes(b"hello-s3")
+        assert fake_s3.mv_called is False
+        assert t.read_bytes() == b"hello-s3"
+        t.write_text("hello-text")
+        assert t.read_text() == "hello-text"
+        assert fake_s3.mv_called is False
+
+    # 2. Rename-capable backend (e.g. file://) uses temp + mv and cleans up without double-write on failure
+    local_store: dict[str, bytes] = {}
+    rm_paths: list[str] = []
+
+    class FakePosixFS:
+        protocol = "file"
+        fail_mv = False
+
+        def open(self, path: str, mode: str = "rb", **kwargs: object) -> object:
+            if "w" in mode:
+
+                class _Buf(io.BytesIO):
+                    def close(self) -> None:
+                        local_store[path] = self.getvalue()
+                        super().close()
+
+                return _Buf()
+            return io.BytesIO(local_store[path])
+
+        def exists(self, path: str) -> bool:
+            return path in local_store
+
+        def mv(self, src: str, dst: str) -> None:
+            if self.fail_mv:
+                raise OSError("rename failed")
+            local_store[dst] = local_store.pop(src)
+
+        def rm(self, path: str) -> None:
+            rm_paths.append(path)
+            local_store.pop(path, None)
+
+        def makedirs(self, path: str, exist_ok: bool = True) -> None:
+            pass
+
+    fake_posix = FakePosixFS()
+    fake_fsspec2 = MagicMock()
+    fake_fsspec2.core.url_to_fs.return_value = (fake_posix, "/data/out.txt")
+
+    with patch.dict("sys.modules", {"fsspec": fake_fsspec2}):
+        t2 = FsspecTarget("file:///data/out.txt")
+        t2.write_text("ok")
+        assert local_store == {"/data/out.txt": b"ok"}
+
+        fake_posix.fail_mv = True
+        with pytest.raises(OSError, match="rename failed"):
+            t2.write_text("should-not-overwrite")
+        assert local_store == {"/data/out.txt": b"ok"}
+        assert len(rm_paths) == 1

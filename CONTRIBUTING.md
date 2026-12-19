@@ -26,7 +26,7 @@ uv run mypy src tests examples
 uv run pytest --cov=gooigi --cov-report=term-missing
 
 # Documentation build (strict mode catches broken links/docstrings)
-uv run mkdocs build --strict
+uv run zensical build --clean --strict
 ```
 
 To auto-format code:
@@ -39,7 +39,7 @@ uv run ruff check --fix .
 To preview documentation locally with live reload:
 
 ```bash
-uv run mkdocs serve
+uv run zensical serve
 ```
 
 ## Design Principles
@@ -52,4 +52,4 @@ uv run mkdocs serve
 
 - Keep PRs focused and include tests for new behavior or bug fixes.
 - Update `CHANGELOG.md` under `[Unreleased]` for user-visible changes.
-- Ensure `ruff`, `mypy`, `pytest`, and `mkdocs build --strict` all pass.
+- Ensure `ruff`, `mypy`, `pytest`, and `zensical build --clean --strict` all pass.

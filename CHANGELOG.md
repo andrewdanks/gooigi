@@ -5,24 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-18
 
 ### Added
 - `param(significant=False)` field helper to exclude non-identity parameters from `TaskSpec.task_id()` and `display_name()` while preserving them on task instantiation.
 - `ExternalTask` and `WrapperTask` base classes matching classic Luigi semantics.
-- `FsspecTarget` (via optional `gooigi[storage]` extra) for S3, GCS, Azure, HDFS, and in-memory targets with atomic temp-sibling writes where supported.
+- `FsspecTarget` (via optional `gooigi[storage]` extra) for S3, GCS, Azure, HDFS, and in-memory targets, plus `read_bytes()` / `write_bytes()` on both `LocalTarget` and `FsspecTarget`.
+- `UUID` and `Decimal` parameter serialization in `gooigi.codec` and UI task field introspection.
 - `TaskConfig` fields: `non_retryable_error_types`, `auto_heartbeat`, and `verify_complete` (post-`run()` target verification raising non-retryable `IncompleteTargetError` if `output()` is still incomplete).
-- `ResourceManagerWorkflow` FIFO waiter fairness, configurable lease TTLs (`lease_ttl_seconds`) with automatic reaping of orphaned leases, `renew` signal, and `ensure_resource_manager(..., sync_capacity=True)`.
-- Production client & worker helpers: `connect_client()` (Temporal Cloud API keys, TLS, mTLS, env var fallbacks), `schedule_task()`, `run_backfill()`, and extended `create_worker()` tuning (`max_concurrent_workflow_tasks`, `graceful_shutdown_timeout`, `activity_executor`, `interceptors`).
-- `gooigi worker` CLI subcommand and shared TLS/mTLS/API-key flags across `gooigi`, `gooigi worker`, and `gooigi ui`.
-- Web UI hardening: `--read-only` mode, `--allowed-modules` import allowlist, same-origin CSRF `Origin` validation on mutating `POST` routes, non-localhost security warning, single-quote HTML escaping, delegated event handlers, and modern emerald + slate palette matching the MkDocs documentation.
+- `ResourceManagerWorkflow` FIFO waiter fairness, configurable lease TTLs (`lease_ttl_seconds`) with automatic reaping of orphaned leases, `renew_lease` update for fenced lease renewal, and `ensure_resource_manager(..., sync_capacity=True)`.
+- Production client & worker helpers: `connect_client()` (Temporal Cloud API keys, TLS, mTLS, env var fallbacks), `deterministic_workflow_id()`, `run_task(..., deduplicate=True)`, `schedule_task()` (default `ScheduleOverlapPolicy.SKIP` and `logical_date_param` injection), `run_backfill()`, `GOOIGI_TASK_FAMILY_ATTR` search attribute, and worker `allowed_modules` + `activity_executor` wiring.
+- `gooigi worker` CLI subcommand (with `--allowed-modules`) and shared TLS/mTLS/API-key flags across `gooigi`, `gooigi worker`, and `gooigi ui`.
+- Web UI hardening: refuses non-loopback binds unless `--read-only`, `--allowed-modules`, or `--unsafe-allow-all-modules` is set; rejects `Origin: null` and requires `X-Gooigi-Request` on mutating `POST` routes; single-quote HTML escaping and delegated event handlers.
+- `SECURITY.md` documenting Temporal namespace IAM, worker module imports, and Web UI trust boundaries.
+- Recorded `DAGWorkflow` and `ResourceManagerWorkflow` histories (`tests/histories/`) with Temporal `Replayer` determinism tests in CI (`tests/test_replay.py`).
 - Production Deployment guide (`docs/guides/production.md`) and refreshed documentation suite with a cohesive emerald + slate Material theme.
 
 ### Fixed
+- **Fenced resource leases**: `DAGWorkflow` now renews leases via the `renew_lease` update activity and cancels/fails the running task (`ResourceLeaseLost`) if a lease expires or is revoked instead of swallowing renewal errors.
+- **Missing resource manager errors**: Tasks declaring `resources` without a configured `resource_manager_id` now fail immediately with a clear error; missing `ResourceManagerWorkflow` instances fail fast with non-retryable `ResourceManagerNotFound`.
+- **Capacity reduction unblocking**: `ResourceManagerWorkflow.set_capacity` now immediately fails waiting `acquire` calls whose requests can never fit the updated capacity (including capacity `0`).
+- **Default check retries**: Transient `is_complete()` and `requires()` failures now retry by default (`check_max_attempts=3`), while `run()` continues to default to `1` attempt (`max_attempts=1`).
+- **CLI `--param` parsing**: Typed dataclass annotations now take precedence over eager JSON parsing so numeric strings stay `str` while `list`, `dict`, and `bool` accept JSON/boolean syntax.
+- **UI rerun & history parsing**: `rerun_run` and `_parse_spec_dict` now preserve `insignificant_params` (keeping `task_id()` identical), retry backoff settings, `max_dynamic_waves`, `lease_renew_interval_seconds`, `check_max_attempts`, and `logical_date_param`.
+- **Atomic `LocalTarget.open("w")` & `FsspecTarget` writes**: `LocalTarget.open("w"/"wb"/"x"/"xb")` now writes atomically via a sibling temp file + `os.replace()` on close; `FsspecTarget` performs single PUT writes on `s3`/`gs`/`gcs`/`az`/`abfs` and cleans up + reraises on rename-capable backends without double-writing.
+- **Fail-closed `Target.version_matches()`**: Base `Target.version_matches()` now returns `False` instead of silently ignoring the version and returning `exists()`.
+- **Worker `activity_executor`**: Synchronous task methods now execute on the configured `activity_executor` (preserving `contextvars`).
 - `ResourceManagerWorkflow` Continue-As-New deadlock under active contention: `acquire()` now yields `False` when CAN rotation is pending and `acquire_resources` retries cleanly.
 - `DAGWorkflow` cascading Merkle version propagation through unversioned intermediate tasks (`A(v2) -> B(version=None) -> C(v1)`).
 - Shielded resource lease release (`asyncio.shield`) on task cancellation and bounded Temporal UI Current Details Markdown summaries (capped at 100 tasks / 100 edges).
-- Loosened `temporalio` lower bound from `>=1.37.0` to `>=1.10.0` in `pyproject.toml`.
+- Pinned `temporalio>=1.37.0,<2` in `pyproject.toml`.
 
 ## [0.1.0] - 2026-12-08
 
