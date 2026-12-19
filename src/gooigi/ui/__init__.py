@@ -37,6 +37,7 @@ def create_ui_app(
     target_host: str | None = None,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> Starlette:
     """Create the Gooigi Starlette ASGI application."""
     ui_app = _import_app_module()
@@ -45,6 +46,7 @@ def create_ui_app(
         target_host=target_host,
         read_only=read_only,
         allowed_modules=allowed_modules,
+        allowed_hosts=allowed_hosts,
     )
     return app
 
@@ -63,6 +65,7 @@ def run_ui_server(
     open_browser: bool = False,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
     unsafe_allow_all_modules: bool = False,
 ) -> None:
     """Launch the standalone Gooigi Web UI server."""
@@ -80,6 +83,7 @@ def run_ui_server(
         open_browser=open_browser,
         read_only=read_only,
         allowed_modules=allowed_modules,
+        allowed_hosts=allowed_hosts,
         unsafe_allow_all_modules=unsafe_allow_all_modules,
     )
 
@@ -92,6 +96,8 @@ def running_ui_server(
     target_host: str | None = None,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    unsafe_allow_all_modules: bool = False,
 ) -> AbstractAsyncContextManager[str]:
     """Run the Gooigi UI server in the active asyncio event loop."""
     ui_app = _import_app_module()
@@ -102,6 +108,8 @@ def running_ui_server(
         target_host=target_host,
         read_only=read_only,
         allowed_modules=allowed_modules,
+        allowed_hosts=allowed_hosts,
+        unsafe_allow_all_modules=unsafe_allow_all_modules,
     )
     return ctx
 

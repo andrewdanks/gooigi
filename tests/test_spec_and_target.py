@@ -474,3 +474,23 @@ def test_fsspec_target_direct_put_vs_temp_mv_and_bytes(tmp_path: Path) -> None:
             t2.write_text("should-not-overwrite")
         assert local_store == {"/data/out.txt": b"ok"}
         assert len(rm_paths) == 1
+
+
+@dataclass(frozen=True)
+class FloatIdentityTask(Task):
+    ratio: float
+
+
+def test_task_id_normalizes_int_for_float_fields_and_fsspec_hashable() -> None:
+    a = TaskSpec.from_task(FloatIdentityTask(ratio=1))
+    b = TaskSpec.from_task(FloatIdentityTask(ratio=1.0))
+    assert a.params == {"ratio": 1.0}
+    assert a.task_id() == b.task_id()
+
+    t1 = FsspecTarget("s3://bucket/key", storage_options={"anon": True})
+    t2 = FsspecTarget("s3://bucket/key", storage_options={"anon": True})
+    assert t1 == t2
+    assert hash(t1) == hash(t2)
+    assert len({t1, t2}) == 1
+    with pytest.raises(TypeError):
+        t1.storage_options["anon"] = False  # type: ignore[index]

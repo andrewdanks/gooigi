@@ -7,6 +7,8 @@ resource manager state directly from Temporal via :class:`temporalio.client.Clie
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 import contextlib
@@ -17,10 +19,12 @@ from enum import Enum
 import importlib
 import inspect
 import json
+import logging
 import os
 from pathlib import PurePath
 import re
 import sys
+import time
 from types import UnionType
 from typing import Any, Union, get_args, get_origin, get_type_hints
 import uuid
@@ -78,6 +82,42 @@ _RUN_ACTIVITY_TYPES = frozenset({"run"})
 
 _DEFAULT_WF_ID_RE = re.compile(r"^gooigi-(.+)-[0-9a-f]{8}$")
 _CLOSED_CACHE_MAX = 128
+_UNAVAILABLE_CACHE_TTL_SECONDS = 5.0
+_MAX_HISTORY_EVENTS = 10_000
+_HISTORY_PAGE_SIZE = 250
+_MAX_LIST_RESOURCES = 50
+_MAX_CONCURRENT_RM_QUERIES = 8
+
+_logger = logging.getLogger(__name__)
+_CWD_ADDED = False
+
+
+def _ensure_cwd_on_path() -> None:
+    """Ensure the current working directory is on ``sys.path`` (at most once)."""
+    global _CWD_ADDED
+    if _CWD_ADDED:
+        return
+    cwd = os.getcwd()
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
+    _CWD_ADDED = True
+
+
+def _decode_page_token(raw_token: str | None) -> bytes | None:
+    if not raw_token:
+        return None
+    try:
+        return base64.b64decode(
+            raw_token.encode("ascii"), altchars=b"-_", validate=True
+        )
+    except (ValueError, binascii.Error) as err:
+        raise ValueError("Invalid next_page_token cursor.") from err
+
+
+def _encode_page_token(raw_token: bytes | None) -> str | None:
+    if not raw_token:
+        return None
+    return base64.urlsafe_b64encode(raw_token).decode("ascii")
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -358,6 +398,8 @@ class GooigiInspector:
             tuple(allowed_modules) if allowed_modules is not None else None
         )
         self._closed_cache: OrderedDict[tuple[str, str], DAGSnapshot] = OrderedDict()
+        self._unavailable_cache: dict[tuple[str, str], tuple[float, str]] = {}
+        _ensure_cwd_on_path()
 
     def _cache_get(self, key: tuple[str, str]) -> DAGSnapshot | None:
         snap = self._closed_cache.get(key)
@@ -366,17 +408,38 @@ class GooigiInspector:
         return snap
 
     def _cache_put(self, key: tuple[str, str], snap: DAGSnapshot) -> None:
+        self._unavailable_cache.pop(key, None)
         self._closed_cache[key] = snap
         self._closed_cache.move_to_end(key)
         while len(self._closed_cache) > _CLOSED_CACHE_MAX:
             self._closed_cache.popitem(last=False)
+
+    def _unavailable_get(self, key: tuple[str, str]) -> str | None:
+        entry = self._unavailable_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, reason = entry
+        if time.monotonic() >= expires_at:
+            self._unavailable_cache.pop(key, None)
+            return None
+        return reason
+
+    def _unavailable_put(self, key: tuple[str, str], reason: str) -> None:
+        self._unavailable_cache[key] = (
+            time.monotonic() + _UNAVAILABLE_CACHE_TTL_SECONDS,
+            reason,
+        )
+        if len(self._unavailable_cache) > _CLOSED_CACHE_MAX:
+            oldest = next(iter(self._unavailable_cache))
+            self._unavailable_cache.pop(oldest, None)
 
     async def _decode_payloads(self, payloads: Any) -> list[Any]:
         if not payloads:
             return []
         try:
             return await self.client.data_converter.decode(list(payloads))
-        except Exception:
+        except Exception as err:
+            _logger.warning("Failed to decode Temporal payload(s): %s", err)
             return []
 
     async def _extract_workflow_summary(self, wf: WorkflowExecution) -> str | None:
@@ -391,10 +454,14 @@ class GooigiInspector:
                 return val
         return None
 
-    async def list_runs(
-        self, *, limit: int = 50, status: str | None = None
-    ) -> list[dict[str, Any]]:
-        """List recent :class:`DAGWorkflow` executions from Temporal Visibility."""
+    async def list_runs_page(
+        self,
+        *,
+        limit: int = 50,
+        status: str | None = None,
+        next_page_token: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """List a single page of :class:`DAGWorkflow` executions from Temporal Visibility."""
         clauses = ['WorkflowType = "DAGWorkflow"']
         if status:
             mapped = _STATUS_QUERY_MAP.get(status.upper())
@@ -403,9 +470,28 @@ class GooigiInspector:
                 raise ValueError(f"Invalid status {status!r}. Expected one of: {valid}")
             clauses.append(f'ExecutionStatus = "{mapped}"')
         query = " AND ".join(clauses)
+        token_bytes = _decode_page_token(next_page_token)
+
+        iterator = self.client.list_workflows(
+            query=query,
+            limit=limit,
+            page_size=limit,
+            next_page_token=token_bytes,
+        )
+        if hasattr(iterator, "fetch_next_page"):
+            await iterator.fetch_next_page(page_size=limit)
+            executions = list(iterator.current_page or ())
+            out_token = _encode_page_token(iterator.next_page_token)
+        else:
+            executions = []
+            async for wf in iterator:
+                executions.append(wf)
+                if len(executions) >= limit:
+                    break
+            out_token = None
 
         runs: list[dict[str, Any]] = []
-        async for wf in self.client.list_workflows(query=query):
+        for wf in executions:
             static_summary = await self._extract_workflow_summary(wf)
             display_title = static_summary or _friendly_title_from_wf_id(wf.id)
             if display_title.startswith("Gooigi DAG: "):
@@ -428,19 +514,40 @@ class GooigiInspector:
             if len(runs) >= limit:
                 break
 
+        return runs, out_token
+
+    async def list_runs(
+        self, *, limit: int = 50, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List recent :class:`DAGWorkflow` executions from Temporal Visibility."""
+        runs, _ = await self.list_runs_page(limit=limit, status=status)
         return runs
+
+    async def _iter_history_events_bounded(
+        self, handle: WorkflowHandle[Any, Any], max_events: int = _MAX_HISTORY_EVENTS
+    ) -> tuple[list[Any], bool]:
+        """Fetch workflow history events up to ``max_events`` using paged iteration."""
+        events: list[Any] = []
+        truncated = False
+        async for ev in handle.fetch_history_events(page_size=_HISTORY_PAGE_SIZE):
+            events.append(ev)
+            if len(events) >= max_events:
+                truncated = True
+                break
+        return events, truncated
 
     async def _reconstruct_snapshot_from_history(
         self,
         handle: WorkflowHandle[Any, Any],
         default_task_queue: str,
-    ) -> DAGSnapshot:
-        """Reconstruct a complete :class:`DAGSnapshot` directly from Temporal event history.
+        *,
+        wf_status: WorkflowExecutionStatus | None = None,
+    ) -> tuple[DAGSnapshot, bool]:
+        """Reconstruct a :class:`DAGSnapshot` from bounded Temporal event history.
 
-        This requires zero running workers and works for both current and historical
-        workflows in a single fast server RPC.
+        Requires zero running workers. Returns ``(snapshot, truncated)``.
         """
-        history = await handle.fetch_history()
+        events, truncated = await self._iter_history_events_bounded(handle)
 
         root_task_id = ""
         resource_manager_id: str | None = None
@@ -460,6 +567,8 @@ class GooigiInspector:
         scheduled_run: dict[int, str] = {}
 
         final_summary: ExecutionSummary | None = None
+        closed_reason: str | None = None
+        closed_at: str | None = None
 
         def _register_spec(spec: TaskSpec) -> str:
             tid = spec.task_id()
@@ -467,7 +576,7 @@ class GooigiInspector:
             statuses.setdefault(tid, TaskStatus.PENDING)
             return tid
 
-        for ev in history.events:
+        for ev in events:
             ev_type = ev.WhichOneof("attributes")
             ev_time = _event_iso(ev)
 
@@ -598,6 +707,42 @@ class GooigiInspector:
                     if ev_time:
                         finished_at[tid_opt] = ev_time
 
+            elif ev_type == "activity_task_canceled_event_attributes":
+                cancel_attr = ev.activity_task_canceled_event_attributes
+                sched_id = cancel_attr.scheduled_event_id
+                tid_opt = (
+                    scheduled_run.get(sched_id)
+                    or scheduled_requires.get(sched_id)
+                    or scheduled_complete.get(sched_id)
+                )
+                if tid_opt is not None and statuses.get(tid_opt) in (
+                    TaskStatus.PENDING,
+                    TaskStatus.RUNNING,
+                    TaskStatus.PENDING_DYNAMIC,
+                ):
+                    statuses[tid_opt] = TaskStatus.FAILED
+                    errors.setdefault(tid_opt, "Activity canceled")
+                    if ev_time:
+                        finished_at[tid_opt] = ev_time
+
+            elif ev_type == "workflow_execution_canceled_event_attributes":
+                closed_reason = "Workflow canceled"
+                closed_at = ev_time
+
+            elif ev_type == "workflow_execution_terminated_event_attributes":
+                term_attr = ev.workflow_execution_terminated_event_attributes
+                reason_txt = term_attr.reason.strip() if term_attr.reason else ""
+                closed_reason = (
+                    f"Workflow terminated: {reason_txt}"
+                    if reason_txt
+                    else "Workflow terminated"
+                )
+                closed_at = ev_time
+
+            elif ev_type == "workflow_execution_timed_out_event_attributes":
+                closed_reason = "Workflow timed out"
+                closed_at = ev_time
+
             elif ev_type == "workflow_execution_completed_event_attributes":
                 wf_comp_attr = ev.workflow_execution_completed_event_attributes
                 res = await self._decode_payloads(wf_comp_attr.result.payloads)
@@ -628,6 +773,24 @@ class GooigiInspector:
                 statuses[tid] = outcome.status
                 if outcome.error is not None:
                     errors[tid] = outcome.error
+
+        # Mark remaining in-flight tasks terminal when the workflow itself closed
+        # via cancellation, termination, or timeout so snapshots never stay stuck RUNNING.
+        if closed_reason is None:
+            if wf_status == WorkflowExecutionStatus.CANCELED:
+                closed_reason = "Workflow canceled"
+            elif wf_status == WorkflowExecutionStatus.TERMINATED:
+                closed_reason = "Workflow terminated"
+            elif wf_status == WorkflowExecutionStatus.TIMED_OUT:
+                closed_reason = "Workflow timed out"
+        if closed_reason is not None:
+            for tid, st in list(statuses.items()):
+                if st in (TaskStatus.RUNNING, TaskStatus.PENDING_DYNAMIC):
+                    statuses[tid] = TaskStatus.FAILED
+                    if not errors.get(tid):
+                        errors[tid] = closed_reason
+                    if closed_at and tid not in finished_at:
+                        finished_at[tid] = closed_at
 
         all_task_ids = set(specs) | set(statuses)
         nodes: dict[str, TaskNodeSnapshot] = {}
@@ -685,11 +848,14 @@ class GooigiInspector:
             for (src, tgt), is_dyn in sorted(edge_flags.items())
         ]
 
-        return DAGSnapshot(
-            root_task_id=root_task_id,
-            nodes=nodes,
-            edges=edges,
-            resource_manager_id=resource_manager_id,
+        return (
+            DAGSnapshot(
+                root_task_id=root_task_id,
+                nodes=nodes,
+                edges=edges,
+                resource_manager_id=resource_manager_id,
+            ),
+            truncated,
         )
 
     async def _extract_live_activities(
@@ -760,7 +926,16 @@ class GooigiInspector:
                 "worker_identity": pa.last_worker_identity or None,
                 "waiting_for_resources": phase == "acquiring_resources",
             }
-            live_by_task[task_id] = live_info
+            existing = live_by_task.get(task_id)
+            if existing is None:
+                live_by_task[task_id] = live_info
+            elif phase == "running":
+                # Keep `run` as the primary live entry while preserving queue state.
+                if existing.get("waiting_for_resources"):
+                    live_info["waiting_for_resources"] = True
+                live_by_task[task_id] = live_info
+            elif phase == "acquiring_resources":
+                existing["waiting_for_resources"] = True
 
         return live_by_task
 
@@ -771,36 +946,53 @@ class GooigiInspector:
         wf_run_id: str,
         wf_status: WorkflowExecutionStatus | None,
         task_queue: str,
-    ) -> tuple[DAGSnapshot, str]:
+    ) -> tuple[DAGSnapshot, str, str | None, bool]:
         """Load the full ``DAGSnapshot`` using the fastest reliable source.
 
-        * Closed workflows are reconstructed directly from Temporal event history
-          (zero worker required, instant, cached immutably).
-        * Running workflows query ``get_dag_snapshot`` directly (with fallback to
-          event history if no worker is polling or the workflow runs an older version).
+        Returns ``(snapshot, query_source, snapshot_error, history_truncated)``.
         """
+        cache_key = (wf_id, wf_run_id)
         if wf_status != WorkflowExecutionStatus.RUNNING:
-            cache_key = (wf_id, wf_run_id)
             cached = self._cache_get(cache_key)
             if cached is not None:
-                return cached, "history"
+                return cached, "history", None, False
+            unavail_reason = self._unavailable_get(cache_key)
+            if unavail_reason is not None:
+                return (
+                    DAGSnapshot(root_task_id=""),
+                    "unavailable",
+                    unavail_reason,
+                    False,
+                )
 
+            last_err: str | None = None
             try:
-                snap = await self._reconstruct_snapshot_from_history(handle, task_queue)
+                snap, truncated = await self._reconstruct_snapshot_from_history(
+                    handle, task_queue, wf_status=wf_status
+                )
                 if snap.nodes:
-                    self._cache_put(cache_key, snap)
-                    return snap, "history"
-            except Exception:
-                pass
+                    if not truncated:
+                        self._cache_put(cache_key, snap)
+                    return snap, "history", None, truncated
+            except Exception as err:
+                last_err = f"{type(err).__name__}: {err}"
+                _logger.warning(
+                    "History reconstruction failed for workflow %s: %s", wf_id, err
+                )
 
             if wf_status == WorkflowExecutionStatus.COMPLETED:
                 try:
                     raw_res = await handle.result()
                     snap = _summary_to_snapshot(_coerce_summary(raw_res))
                     self._cache_put(cache_key, snap)
-                    return snap, "result"
-                except Exception:
-                    pass
+                    return snap, "result", None, False
+                except Exception as err:
+                    last_err = f"{type(err).__name__}: {err}"
+                    _logger.warning(
+                        "Failed to read result for completed workflow %s: %s",
+                        wf_id,
+                        err,
+                    )
             elif wf_status == WorkflowExecutionStatus.FAILED:
                 try:
                     await handle.result()
@@ -809,30 +1001,53 @@ class GooigiInspector:
                     if extracted is not None:
                         snap = _summary_to_snapshot(extracted)
                         self._cache_put(cache_key, snap)
-                        return snap, "error"
-                except Exception:
-                    pass
+                        return snap, "error", None, False
+                    last_err = str(err.cause or err)
+                except Exception as err:
+                    last_err = f"{type(err).__name__}: {err}"
+                    _logger.warning(
+                        "Failed to read failure summary for workflow %s: %s", wf_id, err
+                    )
 
-            return DAGSnapshot(root_task_id=""), "unavailable"
+            reason = last_err or "No DAG snapshot or event history available."
+            self._unavailable_put(cache_key, reason)
+            return DAGSnapshot(root_task_id=""), "unavailable", reason, False
 
-        # Running workflow: live query first, fallback to event history
+        # Running workflow: live query first, fallback to bounded event history
+        query_err: str | None = None
         try:
             raw_snap = await handle.query(
                 DAGWorkflow.get_dag_snapshot,
                 rpc_timeout=timedelta(seconds=2),
             )
-            return _coerce_snapshot(raw_snap), "snapshot"
-        except Exception:
-            pass
+            return _coerce_snapshot(raw_snap), "snapshot", None, False
+        except Exception as err:
+            query_err = f"{type(err).__name__}: {err}"
+            _logger.debug(
+                "Live snapshot query failed for running workflow %s (falling back to history): %s",
+                wf_id,
+                err,
+            )
+
+        unavail_reason = self._unavailable_get(cache_key)
+        if unavail_reason is not None:
+            return DAGSnapshot(root_task_id=""), "unavailable", unavail_reason, False
 
         try:
-            snap = await self._reconstruct_snapshot_from_history(handle, task_queue)
+            snap, truncated = await self._reconstruct_snapshot_from_history(
+                handle, task_queue, wf_status=wf_status
+            )
             if snap.nodes:
-                return snap, "history"
-        except Exception:
-            pass
+                return snap, "history", None, truncated
+        except Exception as err:
+            _logger.warning(
+                "History fallback failed for running workflow %s: %s", wf_id, err
+            )
+            query_err = f"{type(err).__name__}: {err}"
 
-        return DAGSnapshot(root_task_id=""), "unavailable"
+        reason = query_err or "Workflow snapshot is not yet available."
+        self._unavailable_put(cache_key, reason)
+        return DAGSnapshot(root_task_id=""), "unavailable", reason, False
 
     async def get_run_detail(
         self, workflow_id: str, run_id: str | None = None
@@ -843,7 +1058,12 @@ class GooigiInspector:
         )
         desc = await handle.describe()
         static_summary = await desc.static_summary()
-        snapshot, query_source = await self._load_snapshot(
+        (
+            snapshot,
+            query_source,
+            snapshot_error,
+            history_truncated,
+        ) = await self._load_snapshot(
             handle, desc.id, desc.run_id, desc.status, desc.task_queue
         )
 
@@ -904,6 +1124,8 @@ class GooigiInspector:
             "edges": serialized_edges,
             "summary_ascii": summary.format_ascii() if serialized_nodes else "",
             "query_source": query_source,
+            "snapshot_error": snapshot_error,
+            "history_truncated": history_truncated,
         }
 
     async def _inspect_resource_manager(self, wf: WorkflowExecution) -> dict[str, Any]:
@@ -987,24 +1209,40 @@ class GooigiInspector:
         }
 
     async def list_resources(self) -> list[dict[str, Any]]:
-        """Discover all running :class:`ResourceManagerWorkflow` instances and their state."""
+        """Discover running :class:`ResourceManagerWorkflow` instances with bounded concurrency."""
         query = (
             'WorkflowType = "ResourceManagerWorkflow" AND ExecutionStatus = "Running"'
         )
-        executions: list[WorkflowExecution] = [
-            wf async for wf in self.client.list_workflows(query=query)
-        ]
+        iterator = self.client.list_workflows(
+            query=query,
+            limit=_MAX_LIST_RESOURCES,
+            page_size=_MAX_LIST_RESOURCES,
+        )
+        executions: list[WorkflowExecution] = []
+        async for wf in iterator:
+            executions.append(wf)
+            if len(executions) >= _MAX_LIST_RESOURCES:
+                break
         if not executions:
             return []
-        return list(
-            await asyncio.gather(
-                *(self._inspect_resource_manager(wf) for wf in executions)
-            )
-        )
+
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_RM_QUERIES)
+
+        async def _bounded_inspect(wf: WorkflowExecution) -> dict[str, Any]:
+            async with sem:
+                return await self._inspect_resource_manager(wf)
+
+        return list(await asyncio.gather(*(_bounded_inspect(wf) for wf in executions)))
 
     async def cancel_run(self, workflow_id: str, run_id: str | None = None) -> None:
         """Request cancellation of a running :class:`DAGWorkflow`."""
         handle = self.client.get_workflow_handle(workflow_id, run_id=run_id)
+        desc = await handle.describe()
+        if desc.workflow_type != "DAGWorkflow":
+            raise ValueError(
+                f"Refusing to cancel workflow {workflow_id!r} of type {desc.workflow_type!r}; "
+                "expected 'DAGWorkflow'."
+            )
         await handle.cancel()
 
     async def _start_dag_workflow(
@@ -1049,10 +1287,14 @@ class GooigiInspector:
             workflow_id, run_id=run_id
         )
         desc = await handle.describe()
-        history = await handle.fetch_history()
+        if desc.workflow_type != "DAGWorkflow":
+            raise ValueError(
+                f"Refusing to re-run workflow {workflow_id!r} of type {desc.workflow_type!r}; "
+                "expected 'DAGWorkflow'."
+            )
 
         started_cfg: Mapping[str, Any] | None = None
-        for ev in history.events:
+        async for ev in handle.fetch_history_events(page_size=1):
             if (
                 ev.WhichOneof("attributes")
                 == "workflow_execution_started_event_attributes"
@@ -1062,7 +1304,7 @@ class GooigiInspector:
                 )
                 if args and isinstance(args[0], Mapping):
                     started_cfg = args[0]
-                break
+            break
 
         if started_cfg is None:
             raise ValueError(
@@ -1073,6 +1315,10 @@ class GooigiInspector:
         if root_spec is None:
             raise ValueError(
                 f"Workflow {workflow_id!r} does not contain a valid root TaskSpec."
+            )
+        if not is_module_allowed(root_spec.module, self.allowed_modules):
+            raise PermissionError(
+                f"Module {root_spec.module!r} is not permitted by allowed_modules."
             )
 
         if params_override is not None:
@@ -1159,7 +1405,7 @@ class GooigiInspector:
     ) -> dict[str, Any]:
         """Start a new :class:`DAGWorkflow` from an ad-hoc ``module:Class`` spec."""
         module_name, class_name = _parse_task_spec_str(task)
-        if not _is_module_allowed(module_name, self.allowed_modules):
+        if not is_module_allowed(module_name, self.allowed_modules):
             raise PermissionError(
                 f"Module {module_name!r} is not permitted by allowed_modules."
             )
@@ -1169,32 +1415,48 @@ class GooigiInspector:
         if isinstance(max_attempts, bool) or max_attempts < 1:
             raise ValueError("max_attempts must be a positive integer.")
 
-        cwd = os.getcwd()
-        if cwd not in sys.path:
-            sys.path.insert(0, cwd)
+        _ensure_cwd_on_path()
 
-        instantiated_locally = False
-        spec: TaskSpec
-        try:
-            mod = importlib.import_module(module_name)
-            task_cls = getattr(mod, class_name)
-        except (ImportError, AttributeError):
-            cfg = _parse_task_config_override(config_override)
-            spec = TaskSpec(
-                module=module_name,
-                class_name=class_name,
-                params=clean_params,
-                config=cfg,
-            )
-        else:
+        def _load_local_spec() -> tuple[TaskSpec, bool]:
+            try:
+                mod = importlib.import_module(module_name)
+                task_cls = getattr(mod, class_name)
+            except (ImportError, AttributeError):
+                cfg = _parse_task_config_override(config_override)
+                return (
+                    TaskSpec(
+                        module=module_name,
+                        class_name=class_name,
+                        params=clean_params,
+                        config=cfg,
+                    ),
+                    False,
+                )
+            except Exception as err:
+                raise ValueError(
+                    f"Failed to import {module_name}:{class_name}: {type(err).__name__}: {err}"
+                ) from err
+
             if not isinstance(task_cls, type) or not issubclass(task_cls, Task):
                 raise ValueError(f"{module_name}.{class_name} is not a Task subclass.")
             try:
                 instance = instantiate_task_class(task_cls, clean_params)
             except (TypeError, ValueError) as err:
                 raise ValueError(f"Invalid parameters for {class_name}: {err}") from err
-            spec = TaskSpec.from_task(instance)
-            instantiated_locally = True
+            local_spec = TaskSpec.from_task(instance)
+            if config_override:
+                local_spec = TaskSpec(
+                    module=local_spec.module,
+                    class_name=local_spec.class_name,
+                    params=local_spec.params,
+                    config=_parse_task_config_override(
+                        config_override, base=local_spec.config
+                    ),
+                    insignificant_params=local_spec.insignificant_params,
+                )
+            return local_spec, True
+
+        spec, instantiated_locally = await asyncio.to_thread(_load_local_spec)
 
         clean_queue = (task_queue or "default").strip() or "default"
         clean_rm = (resource_manager_id or "").strip() or None
@@ -1233,12 +1495,13 @@ class GooigiInspector:
                 )
             clean[name] = limit
         handle = self.client.get_workflow_handle(workflow_id)
+        desc = await handle.describe()
+        if desc.workflow_type != "ResourceManagerWorkflow":
+            raise ValueError(
+                f"Refusing to update capacity on workflow {workflow_id!r} of type "
+                f"{desc.workflow_type!r}; expected 'ResourceManagerWorkflow'."
+            )
         await handle.signal(ResourceManagerWorkflow.set_capacity, clean)
-
-
-def _is_module_allowed(module_name: str, allowed_modules: Sequence[str] | None) -> bool:
-    """Return ``True`` if ``module_name`` is permitted under ``allowed_modules``."""
-    return is_module_allowed(module_name, allowed_modules)
 
 
 def _parse_task_spec_str(spec_str: str) -> tuple[str, str]:
@@ -1380,13 +1643,11 @@ def inspect_task_spec(
     can fall back to manual JSON parameter entry.
     """
     module_name, class_name = _parse_task_spec_str(spec_str)
-    if not _is_module_allowed(module_name, allowed_modules):
+    if not is_module_allowed(module_name, allowed_modules):
         raise PermissionError(
             f"Module {module_name!r} is not permitted by allowed_modules."
         )
-    cwd = os.getcwd()
-    if cwd not in sys.path:
-        sys.path.insert(0, cwd)
+    _ensure_cwd_on_path()
 
     try:
         mod = importlib.import_module(module_name)
@@ -1397,7 +1658,19 @@ def inspect_task_spec(
             "module": module_name,
             "class_name": class_name,
             "importable": False,
-            "reason": str(err),
+            "reason": type(err).__name__,
+            "doc": None,
+            "fields": [],
+            "default_config": None,
+        }
+    except Exception as err:
+        _logger.warning("Error importing task %s:%s: %s", module_name, class_name, err)
+        return {
+            "spec": f"{module_name}:{class_name}",
+            "module": module_name,
+            "class_name": class_name,
+            "importable": False,
+            "reason": f"{type(err).__name__} during module import",
             "doc": None,
             "fields": [],
             "default_config": None,
@@ -1496,25 +1769,43 @@ def inspect_task_spec(
     }
 
 
-def _parse_task_config_override(raw: Any) -> TaskConfig:
+def _parse_task_config_override(
+    raw: Any, *, base: TaskConfig | None = None
+) -> TaskConfig:
+    defaults = base or TaskConfig()
     if not isinstance(raw, Mapping):
-        return TaskConfig()
+        return defaults
     res_raw = raw.get("resources")
-    resources: dict[str, int] = {}
+    resources: dict[str, int] = dict(defaults.resources)
     if isinstance(res_raw, Mapping):
+        resources = {}
         for k, v in res_raw.items():
             if isinstance(v, bool) or not isinstance(v, int) or v < 0:
                 raise ValueError(
                     f"Resource requirement for {k!r} must be a non-negative integer"
                 )
             resources[str(k)] = v
+    raw_max_attempts = raw.get("max_attempts", defaults.max_attempts)
+    if raw_max_attempts is not None and (
+        isinstance(raw_max_attempts, bool) or not isinstance(raw_max_attempts, int)
+    ):
+        raise ValueError("'max_attempts' in config must be an integer")
+    raw_queue = raw.get("task_queue")
+    if raw_queue is not None and not isinstance(raw_queue, str):
+        raise ValueError("'task_queue' in config must be a string")
+    raw_version = raw.get("version", defaults.version)
     return TaskConfig(
-        task_queue=str(raw.get("task_queue", "default") or "default"),
+        task_queue=(raw_queue or defaults.task_queue or "default"),
         resources=resources,
-        version=str(raw["version"]) if raw.get("version") is not None else None,
-        max_attempts=int(raw["max_attempts"])
-        if raw.get("max_attempts") is not None
-        else None,
+        version=str(raw_version) if raw_version is not None else None,
+        max_attempts=raw_max_attempts,
+        timeout_seconds=defaults.timeout_seconds,
+        heartbeat_timeout_seconds=defaults.heartbeat_timeout_seconds,
+        retry_initial_interval_seconds=defaults.retry_initial_interval_seconds,
+        retry_backoff_coefficient=defaults.retry_backoff_coefficient,
+        non_retryable_error_types=list(defaults.non_retryable_error_types),
+        auto_heartbeat=defaults.auto_heartbeat,
+        verify_complete=defaults.verify_complete,
     )
 
 

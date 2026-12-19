@@ -15,6 +15,7 @@ from typing import Any
 
 from gooigi.codec import (
     _METADATA_FIELDS,
+    _safe_type_hints,
     copy_task_config,
     encode_param,
     instantiate_task_class,
@@ -39,11 +40,19 @@ class TaskSpec:
         task_obj: Any = task
         insignificant: list[str] = []
         if is_dataclass(task_obj):
+            hints = _safe_type_hints(task_cls)
             params: dict[str, Any] = {}
             for f in fields(task_obj):
                 if not f.init or f.name in _METADATA_FIELDS:
                     continue
-                params[f.name] = encode_param(getattr(task, f.name))
+                val = getattr(task, f.name)
+                if (
+                    hints.get(f.name) is float
+                    and isinstance(val, int)
+                    and not isinstance(val, bool)
+                ):
+                    val = float(val)
+                params[f.name] = encode_param(val)
                 if f.metadata.get("significant") is False:
                     insignificant.append(f.name)
         else:
@@ -82,7 +91,13 @@ class TaskSpec:
         return {k: v for k, v in self.params.items() if k not in excluded}
 
     def task_id(self) -> str:
-        """Return a canonical, deterministic identifier for this task and significant params."""
+        """Return a canonical, deterministic identifier for this task and significant params.
+
+        Note: parameters are canonicalized via JSON serialization (``sort_keys=True``).
+        ``float``-annotated fields coerce ``int`` values to ``float`` during
+        :meth:`from_task`, while ``tuple`` and ``list`` both serialize as JSON arrays
+        and dict keys are coerced to strings.
+        """
         canonical = json.dumps(
             self.significant_params(), sort_keys=True, separators=(",", ":")
         )

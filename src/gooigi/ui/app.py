@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 import contextlib
 from importlib import resources as importlib_resources
 from importlib.metadata import PackageNotFoundError, version
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -16,9 +17,13 @@ from urllib.parse import urlparse
 import webbrowser
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 from temporalio.client import Client, TLSConfig
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
@@ -32,6 +37,20 @@ from gooigi.ui.service import (
 from gooigi.worker import connect_client
 
 _LOCAL_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_BIND_HOSTS = frozenset({"0.0.0.0", "::", ""})
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+_logger = logging.getLogger(__name__)
 
 
 def _package_version() -> str:
@@ -41,12 +60,87 @@ def _package_version() -> str:
         return "0.0.0"
 
 
+def _static_dir() -> Path:
+    return Path(str(importlib_resources.files("gooigi.ui").joinpath("static")))
+
+
 def _load_index_html() -> str:
-    return (
-        importlib_resources.files("gooigi.ui")
-        .joinpath("static", "index.html")
-        .read_text(encoding="utf-8")
-    )
+    return (_static_dir() / "index.html").read_text(encoding="utf-8")
+
+
+def validate_ui_bind(
+    host: str,
+    *,
+    read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
+    unsafe_allow_all_modules: bool = False,
+) -> None:
+    """Refuse unsafe non-loopback UI binds unless explicitly guarded."""
+    if (
+        host not in _LOCAL_BIND_HOSTS
+        and not read_only
+        and allowed_modules is None
+        and not unsafe_allow_all_modules
+    ):
+        raise ValueError(
+            f"Refusing to bind Gooigi UI to non-loopback host {host!r} without "
+            "--read-only, --allowed-modules, or --unsafe-allow-all-modules."
+        )
+    if host not in _LOCAL_BIND_HOSTS and unsafe_allow_all_modules and not read_only:
+        print(
+            "WARNING: Gooigi UI is bound to a non-localhost interface with "
+            "--unsafe-allow-all-modules. Place it behind an authenticating "
+            "reverse proxy.",
+            file=sys.stderr,
+        )
+
+
+def _resolve_trusted_hosts(
+    host: str,
+    *,
+    allowed_hosts: Sequence[str] | None = None,
+    read_only: bool = False,
+    unsafe_allow_all_modules: bool = False,
+) -> tuple[str, ...] | None:
+    if allowed_hosts is not None:
+        cleaned = tuple(h.strip() for h in allowed_hosts if h.strip())
+        if cleaned:
+            return cleaned
+    if host in _LOCAL_BIND_HOSTS:
+        return ("127.0.0.1", "localhost", "::1")
+    if host not in _WILDCARD_BIND_HOSTS:
+        return (host, "127.0.0.1", "localhost", "::1")
+    if read_only or unsafe_allow_all_modules:
+        print(
+            "WARNING: Gooigi UI is bound to a wildcard host without --allowed-hosts. "
+            "Pass --allowed-hosts to protect against DNS rebinding.",
+            file=sys.stderr,
+        )
+        return None
+    return ("127.0.0.1", "localhost", "::1")
+
+
+class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Content-Security-Policy", _CSP_POLICY)
+        return response
+
+
+def _build_middleware(
+    allowed_hosts: Sequence[str] | None = None,
+) -> list[Middleware]:
+    middleware: list[Middleware] = [Middleware(_SecurityHeadersMiddleware)]
+    if allowed_hosts:
+        middleware.append(
+            Middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
+        )
+    return middleware
 
 
 def _get_inspector(request: Request) -> GooigiInspector:
@@ -54,9 +148,14 @@ def _get_inspector(request: Request) -> GooigiInspector:
     return inspector
 
 
-def _check_mutation_allowed(request: Request) -> JSONResponse | None:
-    """Enforce read-only mode, same-origin, and custom-header CSRF checks on POSTs."""
-    if getattr(request.app.state, "read_only", False):
+def _check_access_allowed(
+    request: Request,
+    *,
+    action_label: str = "request",
+    enforce_read_only: bool = True,
+) -> JSONResponse | None:
+    """Enforce read-only mode, same-origin ``Origin``, and ``X-Gooigi-Request`` header."""
+    if enforce_read_only and getattr(request.app.state, "read_only", False):
         return JSONResponse(
             {"error": "Gooigi UI is running in read-only mode."},
             status_code=403,
@@ -68,13 +167,13 @@ def _check_mutation_allowed(request: Request) -> JSONResponse | None:
         stripped = origin.strip()
         if not stripped or stripped.lower() == "null":
             return JSONResponse(
-                {"error": "Cross-origin POST request rejected."},
+                {"error": f"Cross-origin {action_label} rejected."},
                 status_code=403,
             )
         parsed = urlparse(stripped)
         if not parsed.netloc or (host and parsed.netloc.lower() != host.lower()):
             return JSONResponse(
-                {"error": "Cross-origin POST request rejected."},
+                {"error": f"Cross-origin {action_label} rejected."},
                 status_code=403,
             )
 
@@ -84,6 +183,52 @@ def _check_mutation_allowed(request: Request) -> JSONResponse | None:
             status_code=403,
         )
     return None
+
+
+def _rpc_error_response(err: RPCError) -> JSONResponse:
+    _logger.warning("Temporal RPC error in UI request: %s", err)
+    status_name = getattr(err.status, "name", "ERROR")
+    return JSONResponse(
+        {"error": f"Temporal backend error ({status_name})."},
+        status_code=502,
+    )
+
+
+def _workflow_id_from_request(request: Request) -> str | None:
+    wf_id = request.path_params.get("workflow_id") or request.query_params.get(
+        "workflow_id"
+    )
+    if wf_id is None:
+        return None
+    return wf_id.strip() or None
+
+
+def _optional_str_field(body: Mapping[str, Any], key: str) -> str | None:
+    val = body.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"'{key}' must be a string.")
+    return val
+
+
+async def _handle_workflow_error(
+    err: Exception, *, entity: str, workflow_id: str
+) -> JSONResponse:
+    if is_not_found_error(err):
+        return JSONResponse(
+            {"error": f"{entity} {workflow_id!r} not found."},
+            status_code=404,
+        )
+    if isinstance(err, PermissionError):
+        return JSONResponse({"error": str(err)}, status_code=403)
+    if isinstance(err, ValueError):
+        return JSONResponse({"error": str(err)}, status_code=400)
+    if isinstance(err, WorkflowAlreadyStartedError):
+        return JSONResponse({"error": str(err)}, status_code=409)
+    if isinstance(err, RPCError):
+        return _rpc_error_response(err)
+    raise err
 
 
 async def _index(request: Request) -> Response:
@@ -97,7 +242,6 @@ async def _health(request: Request) -> JSONResponse:
         {
             "status": "ok",
             "namespace": inspector.client.namespace,
-            "target_host": request.app.state.target_host,
             "version": _package_version(),
             "read_only": bool(getattr(request.app.state, "read_only", False)),
         }
@@ -116,55 +260,50 @@ async def _list_runs(request: Request) -> JSONResponse:
         )
 
     status = request.query_params.get("status") or None
+    next_page_token = request.query_params.get("next_page_token") or None
     try:
-        runs = await inspector.list_runs(limit=limit, status=status)
+        runs, out_token = await inspector.list_runs_page(
+            limit=limit, status=status, next_page_token=next_page_token
+        )
     except ValueError as err:
         return JSONResponse({"error": str(err)}, status_code=400)
     except RPCError as err:
-        return JSONResponse({"error": str(err)}, status_code=502)
+        return _rpc_error_response(err)
 
-    return JSONResponse({"runs": runs})
+    return JSONResponse({"runs": runs, "next_page_token": out_token})
 
 
 async def _get_run(request: Request) -> JSONResponse:
     inspector = _get_inspector(request)
-    workflow_id = request.path_params["workflow_id"]
+    workflow_id = _workflow_id_from_request(request)
+    if not workflow_id:
+        return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
     run_id = request.query_params.get("run_id") or None
     try:
         detail = await inspector.get_run_detail(workflow_id, run_id=run_id)
     except Exception as err:
-        if is_not_found_error(err):
-            return JSONResponse(
-                {"error": f"Workflow {workflow_id!r} not found."},
-                status_code=404,
-            )
-        if isinstance(err, RPCError):
-            return JSONResponse({"error": str(err)}, status_code=502)
-        raise
-
+        return await _handle_workflow_error(
+            err, entity="Workflow", workflow_id=workflow_id
+        )
     return JSONResponse(detail)
 
 
 async def _cancel_run(request: Request) -> JSONResponse:
-    blocked = _check_mutation_allowed(request)
+    blocked = _check_access_allowed(request, action_label="POST request")
     if blocked is not None:
         return blocked
 
     inspector = _get_inspector(request)
-    workflow_id = request.path_params["workflow_id"]
+    workflow_id = _workflow_id_from_request(request)
+    if not workflow_id:
+        return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
     run_id = request.query_params.get("run_id") or None
     try:
         await inspector.cancel_run(workflow_id, run_id=run_id)
     except Exception as err:
-        if is_not_found_error(err):
-            return JSONResponse(
-                {"error": f"Workflow {workflow_id!r} not found."},
-                status_code=404,
-            )
-        if isinstance(err, RPCError):
-            return JSONResponse({"error": str(err)}, status_code=502)
-        raise
-
+        return await _handle_workflow_error(
+            err, entity="Workflow", workflow_id=workflow_id
+        )
     return JSONResponse({"status": "cancel_requested", "workflow_id": workflow_id})
 
 
@@ -173,18 +312,19 @@ async def _list_resources(request: Request) -> JSONResponse:
     try:
         managers = await inspector.list_resources()
     except RPCError as err:
-        return JSONResponse({"error": str(err)}, status_code=502)
-
+        return _rpc_error_response(err)
     return JSONResponse({"managers": managers})
 
 
 async def _update_capacity(request: Request) -> JSONResponse:
-    blocked = _check_mutation_allowed(request)
+    blocked = _check_access_allowed(request, action_label="POST request")
     if blocked is not None:
         return blocked
 
     inspector = _get_inspector(request)
-    workflow_id = request.path_params["workflow_id"]
+    workflow_id = _workflow_id_from_request(request)
+    if not workflow_id:
+        return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
     try:
         body: Any = await request.json()
     except (json.JSONDecodeError, ValueError):
@@ -198,28 +338,22 @@ async def _update_capacity(request: Request) -> JSONResponse:
 
     try:
         await inspector.update_resource_capacity(workflow_id, body["capacity"])
-    except ValueError as err:
-        return JSONResponse({"error": str(err)}, status_code=400)
     except Exception as err:
-        if is_not_found_error(err):
-            return JSONResponse(
-                {"error": f"Resource manager {workflow_id!r} not found."},
-                status_code=404,
-            )
-        if isinstance(err, RPCError):
-            return JSONResponse({"error": str(err)}, status_code=502)
-        raise
-
+        return await _handle_workflow_error(
+            err, entity="Resource manager", workflow_id=workflow_id
+        )
     return JSONResponse({"status": "updated", "workflow_id": workflow_id})
 
 
 async def _rerun_run(request: Request) -> JSONResponse:
-    blocked = _check_mutation_allowed(request)
+    blocked = _check_access_allowed(request, action_label="POST request")
     if blocked is not None:
         return blocked
 
     inspector = _get_inspector(request)
-    workflow_id = request.path_params["workflow_id"]
+    workflow_id = _workflow_id_from_request(request)
+    if not workflow_id:
+        return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
     run_id = request.query_params.get("run_id") or None
 
     raw_body = await request.body()
@@ -252,33 +386,25 @@ async def _rerun_run(request: Request) -> JSONResponse:
         )
 
     try:
+        task_queue_override = _optional_str_field(body, "task_queue")
+        rm_override = _optional_str_field(body, "resource_manager_id")
         result = await inspector.rerun_run(
             workflow_id,
             run_id=run_id,
             params_override=params_override,
-            task_queue_override=body.get("task_queue"),
-            resource_manager_id_override=body.get("resource_manager_id"),
+            task_queue_override=task_queue_override,
+            resource_manager_id_override=rm_override,
             max_attempts_override=max_attempts,
         )
-    except ValueError as err:
-        return JSONResponse({"error": str(err)}, status_code=400)
-    except WorkflowAlreadyStartedError as err:
-        return JSONResponse({"error": str(err)}, status_code=409)
     except Exception as err:
-        if is_not_found_error(err):
-            return JSONResponse(
-                {"error": f"Workflow {workflow_id!r} not found."},
-                status_code=404,
-            )
-        if isinstance(err, RPCError):
-            return JSONResponse({"error": str(err)}, status_code=502)
-        raise
-
+        return await _handle_workflow_error(
+            err, entity="Workflow", workflow_id=workflow_id
+        )
     return JSONResponse(result, status_code=201)
 
 
 async def _trigger_run(request: Request) -> JSONResponse:
-    blocked = _check_mutation_allowed(request)
+    blocked = _check_access_allowed(request, action_label="POST request")
     if blocked is not None:
         return blocked
 
@@ -312,17 +438,25 @@ async def _trigger_run(request: Request) -> JSONResponse:
             {"error": "'config' must be a JSON object."}, status_code=400
         )
 
+    fail_on_err = body.get("fail_workflow_on_task_error", True)
+    if not isinstance(fail_on_err, bool):
+        return JSONResponse(
+            {"error": "'fail_workflow_on_task_error' must be a boolean."},
+            status_code=400,
+        )
+
     try:
+        task_queue = _optional_str_field(body, "task_queue") or "default"
+        rm_id = _optional_str_field(body, "resource_manager_id")
+        wf_id = _optional_str_field(body, "workflow_id")
         result = await inspector.trigger_run(
             task=body["task"],
             params=params,
-            task_queue=str(body.get("task_queue") or "default"),
-            resource_manager_id=body.get("resource_manager_id"),
-            workflow_id=body.get("workflow_id"),
+            task_queue=task_queue,
+            resource_manager_id=rm_id,
+            workflow_id=wf_id,
             max_attempts=max_attempts,
-            fail_workflow_on_task_error=bool(
-                body.get("fail_workflow_on_task_error", True)
-            ),
+            fail_workflow_on_task_error=fail_on_err,
             config_override=config_override,
         )
     except PermissionError as err:
@@ -332,12 +466,16 @@ async def _trigger_run(request: Request) -> JSONResponse:
     except WorkflowAlreadyStartedError as err:
         return JSONResponse({"error": str(err)}, status_code=409)
     except RPCError as err:
-        return JSONResponse({"error": str(err)}, status_code=502)
+        return _rpc_error_response(err)
 
     return JSONResponse(result, status_code=201)
 
 
 async def _inspect_task(request: Request) -> JSONResponse:
+    blocked = _check_access_allowed(request, action_label="inspect request")
+    if blocked is not None:
+        return blocked
+
     spec_str = request.query_params.get("spec", "").strip()
     if not spec_str:
         return JSONResponse(
@@ -358,23 +496,44 @@ async def _inspect_task(request: Request) -> JSONResponse:
     return JSONResponse(info)
 
 
-def _routes() -> list[Route]:
+def _routes() -> list[Route | Mount]:
+    static_files = StaticFiles(directory=str(_static_dir()))
     return [
         Route("/", _index, methods=["GET"]),
+        Mount("/static", app=static_files, name="static"),
         Route("/api/health", _health, methods=["GET"]),
         Route("/api/tasks/inspect", _inspect_task, methods=["GET"]),
         Route("/api/runs", _list_runs, methods=["GET"]),
         Route("/api/runs/trigger", _trigger_run, methods=["POST"]),
-        Route("/api/runs/{workflow_id}", _get_run, methods=["GET"]),
-        Route("/api/runs/{workflow_id}/cancel", _cancel_run, methods=["POST"]),
-        Route("/api/runs/{workflow_id}/rerun", _rerun_run, methods=["POST"]),
+        Route("/api/runs/detail", _get_run, methods=["GET"]),
+        Route("/api/runs/cancel", _cancel_run, methods=["POST"]),
+        Route("/api/runs/rerun", _rerun_run, methods=["POST"]),
+        Route("/api/runs/{workflow_id:path}/cancel", _cancel_run, methods=["POST"]),
+        Route("/api/runs/{workflow_id:path}/rerun", _rerun_run, methods=["POST"]),
+        Route("/api/runs/{workflow_id:path}", _get_run, methods=["GET"]),
         Route("/api/resources", _list_resources, methods=["GET"]),
+        Route("/api/resources/capacity", _update_capacity, methods=["POST"]),
         Route(
-            "/api/resources/{workflow_id}/capacity",
+            "/api/resources/{workflow_id:path}/capacity",
             _update_capacity,
             methods=["POST"],
         ),
     ]
+
+
+def _init_app_state(
+    app: Starlette,
+    client: Client,
+    *,
+    target_host: str,
+    read_only: bool,
+    allowed_modules: tuple[str, ...] | None,
+) -> None:
+    app.state.inspector = GooigiInspector(client, allowed_modules=allowed_modules)
+    app.state.target_host = target_host
+    app.state.read_only = read_only
+    app.state.allowed_modules = allowed_modules
+    app.state.index_html = _load_index_html()
 
 
 def create_ui_app(
@@ -383,15 +542,21 @@ def create_ui_app(
     target_host: str | None = None,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> Starlette:
     """Create a Starlette ASGI app backed by an existing Temporal :class:`Client`."""
-    app = Starlette(routes=_routes())
     allowed = tuple(allowed_modules) if allowed_modules is not None else None
-    app.state.inspector = GooigiInspector(client, allowed_modules=allowed)
-    app.state.target_host = target_host or "local"
-    app.state.read_only = read_only
-    app.state.allowed_modules = allowed
-    app.state.index_html = _load_index_html()
+    app = Starlette(
+        routes=_routes(),
+        middleware=_build_middleware(allowed_hosts),
+    )
+    _init_app_state(
+        app,
+        client,
+        target_host=target_host or "local",
+        read_only=read_only,
+        allowed_modules=allowed,
+    )
     return app
 
 
@@ -406,6 +571,7 @@ def create_ui_app_from_config(
     tls_server_root_ca: str | Path | None = None,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> Starlette:
     """Create a Starlette ASGI app that connects to Temporal during lifespan startup."""
     allowed = tuple(allowed_modules) if allowed_modules is not None else None
@@ -424,14 +590,20 @@ def create_ui_app_from_config(
             tls_client_key=tls_client_key,
             tls_server_root_ca=tls_server_root_ca,
         )
-        app.state.inspector = GooigiInspector(client, allowed_modules=allowed)
-        app.state.target_host = resolved_host
-        app.state.read_only = read_only
-        app.state.allowed_modules = allowed
-        app.state.index_html = _load_index_html()
+        _init_app_state(
+            app,
+            client,
+            target_host=resolved_host,
+            read_only=read_only,
+            allowed_modules=allowed,
+        )
         yield
 
-    return Starlette(routes=_routes(), lifespan=lifespan)
+    return Starlette(
+        routes=_routes(),
+        middleware=_build_middleware(allowed_hosts),
+        lifespan=lifespan,
+    )
 
 
 @contextlib.asynccontextmanager
@@ -443,13 +615,28 @@ async def running_ui_server(
     target_host: str | None = None,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    unsafe_allow_all_modules: bool = False,
 ) -> AsyncIterator[str]:
     """Run the UI server in the current asyncio loop as an async context manager."""
+    validate_ui_bind(
+        host,
+        read_only=read_only,
+        allowed_modules=allowed_modules,
+        unsafe_allow_all_modules=unsafe_allow_all_modules,
+    )
+    trusted_hosts = _resolve_trusted_hosts(
+        host,
+        allowed_hosts=allowed_hosts,
+        read_only=read_only,
+        unsafe_allow_all_modules=unsafe_allow_all_modules,
+    )
     app = create_ui_app(
         client,
         target_host=target_host,
         read_only=read_only,
         allowed_modules=allowed_modules,
+        allowed_hosts=trusted_hosts,
     )
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
@@ -460,6 +647,9 @@ async def running_ui_server(
         exc = task.exception()
         if exc is not None:
             raise exc
+        raise RuntimeError(
+            f"Gooigi UI server exited before listening on {host}:{port}."
+        )
     url = f"http://{host}:{port}"
     try:
         yield url
@@ -482,27 +672,22 @@ def run_ui_server(
     open_browser: bool = False,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
     unsafe_allow_all_modules: bool = False,
 ) -> None:
     """Start the standalone Gooigi Web UI server."""
-    if (
-        host not in _LOCAL_BIND_HOSTS
-        and not read_only
-        and allowed_modules is None
-        and not unsafe_allow_all_modules
-    ):
-        raise ValueError(
-            f"Refusing to bind Gooigi UI to non-loopback host {host!r} without "
-            "--read-only, --allowed-modules, or --unsafe-allow-all-modules."
-        )
-    if host not in _LOCAL_BIND_HOSTS and unsafe_allow_all_modules and not read_only:
-        print(
-            "WARNING: Gooigi UI is bound to a non-localhost interface with "
-            "--unsafe-allow-all-modules. Place it behind an authenticating "
-            "reverse proxy.",
-            file=sys.stderr,
-        )
-
+    validate_ui_bind(
+        host,
+        read_only=read_only,
+        allowed_modules=allowed_modules,
+        unsafe_allow_all_modules=unsafe_allow_all_modules,
+    )
+    trusted_hosts = _resolve_trusted_hosts(
+        host,
+        allowed_hosts=allowed_hosts,
+        read_only=read_only,
+        unsafe_allow_all_modules=unsafe_allow_all_modules,
+    )
     app = create_ui_app_from_config(
         target_host=target_host,
         namespace=namespace,
@@ -513,6 +698,7 @@ def run_ui_server(
         tls_server_root_ca=tls_server_root_ca,
         read_only=read_only,
         allowed_modules=allowed_modules,
+        allowed_hosts=trusted_hosts,
     )
     resolved_host = (
         target_host or os.environ.get("TEMPORAL_ADDRESS") or "localhost:7233"

@@ -108,6 +108,9 @@ Set `--graceful-shutdown-seconds` (or `graceful_shutdown_timeout=timedelta(...)`
 - **CPU-bound pure-Python tasks** share the GIL inside one process. Run multiple worker OS processes or container replicas with a low `--max-concurrent-activities` per process (e.g., `1`–`2`) instead of relying on threads.
 - **Non-thread-safe or killable external tools** (`dbt`, `ffmpeg`, `spark-submit`) should be invoked via `subprocess.run(..., timeout=...)` inside `run()`.
 
+!!! warning "Sync task retries after timeout can overlap"
+    Python threads cannot be forcibly terminated (`SIGKILL`ed). If a synchronous `run()` blocks past `timeout_seconds` and has `max_attempts > 1`, Temporal can start the retry attempt in a second worker thread while the timed-out thread is still running—temporarily executing both attempts concurrently even if the task declares `resources={...}`. For tasks requiring strict mutual exclusion across retries, set explicit I/O timeouts inside `run()`, run external commands via `subprocess.run(..., timeout=...)`, or keep `max_attempts=1` for non-idempotent sync tasks.
+
 ## 3. Shared Storage Targets
 
 `LocalTarget` writes to the worker's local filesystem — only use it in production when mounted on a shared POSIX filesystem (EFS/NFS). Across distributed worker pools, use `FsspecTarget` (`gooigi[storage]`) or a custom `Target` subclass backed by S3, GCS, Azure Blob Storage, or your data warehouse.
@@ -117,7 +120,7 @@ If you use cascading versioning (`TaskConfig(version=...)`) with a custom `Targe
 ## 4. Tuning `ResourceManagerWorkflow`
 
 - **Syncing capacity on deploy**: Call `ensure_resource_manager(client, capacity=..., sync_capacity=True)` on startup so capacity changes in config apply to an already-running `ResourceManagerWorkflow` without manual UI edits.
-- **Lease TTLs & automatic renewal**: Leases default to `lease_ttl_seconds=3600.0` and `DAGWorkflow` automatically sends `renew` signals every `lease_renew_interval_seconds` (default `1200.0` — 20 minutes) while a task is actively running. If a workflow is hard-terminated, expired leases are reaped automatically once their TTL elapses.
+- **Lease TTLs & automatic renewal**: Leases default to `lease_ttl_seconds=3600.0` and `DAGWorkflow` automatically renews them every `lease_renew_interval_seconds` (default `1200.0` — 20 minutes) while a task is actively running. **Keep `lease_renew_interval_seconds` strictly less than `lease_ttl_seconds` (ideally `<= lease_ttl_seconds / 2`)** — lowering `--lease-ttl-seconds` without lowering `lease_renew_interval_seconds` on callers will cause active tasks to lose their leases and fail with `ResourceLeaseLost`. If a workflow is hard-terminated, expired leases are reaped automatically once their TTL elapses; cancelling a workflow while it is waiting to acquire a lease cancels the queued waiter immediately so capacity is not leaked.
 - **Sharding hot pools**: A single `ResourceManagerWorkflow` handles tens of lease operations per second comfortably. If unrelated workloads contend heavily, give them separate `--resource-manager-id` workflows (for example `rm-warehouse` and `rm-ml`).
 
 ## 5. Recurring Schedules & Backfills
@@ -167,29 +170,36 @@ failed = [tid for tid, s in summaries.items() if s.has_failures()]
 
 ## 6. Securing the Web UI (`gooigi[ui]`)
 
-The Gooigi Web UI is a stateless Starlette server that reads directly from Temporal. Before binding it to a non-localhost interface (`--host 0.0.0.0`), apply these controls:
+The Gooigi Web UI is a stateless Starlette server that reads directly from Temporal. Both standalone `gooigi ui` and embedded `gooigi --local --ui` enforce the same non-loopback bind guard. Before binding to a non-localhost interface (`--host 0.0.0.0`), apply these controls:
 
 1. **Put authentication in front of it**: The UI does not implement user login; deploy it behind an authenticating reverse proxy (OAuth2 Proxy, Tailscale, IAP, or internal VPN).
-2. **Restrict local Python imports (`--allowed-modules`)**: `/api/tasks/inspect` and `/api/runs/trigger` import `module:Class` to inspect dataclass fields and decode typed parameters. Always lock this down to your pipeline packages:
+2. **Restrict local Python imports (`--allowed-modules`)**: `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/*/rerun` enforce `allowed_modules` so only approved package prefixes can be imported or re-run:
    ```bash
    gooigi ui \
      --host 0.0.0.0 --port 8082 \
-     --allowed-modules my_company.pipelines
+     --allowed-modules my_company.pipelines \
+     --allowed-hosts gooigi.internal
    ```
-3. **Use `--read-only` for shared dashboards**: Disables all mutating endpoints (`POST` trigger, cancel, rerun, and resource capacity edits) with `403 Forbidden` and hides mutation controls in the UI:
+3. **Use `--read-only` for shared dashboards**: Disables all mutating `POST` endpoints (`trigger`, `cancel`, `rerun`, and resource capacity edits) **and** disables `GET /api/tasks/inspect` (no module imports) with `403 Forbidden`, and hides mutation controls in the UI:
    ```bash
-   gooigi ui --host 0.0.0.0 --port 8082 --read-only
+   gooigi ui --host 0.0.0.0 --port 8082 --read-only --allowed-hosts gooigi.internal
    ```
-4. **Built-in CSRF protection**: All mutating `POST` routes verify that the request `Origin` header matches the `Host` header, rejecting cross-origin browser requests with `403 Forbidden`.
+4. **Built-in CSRF, Host, and browser hardening**:
+   - All mutating `POST` routes and `GET /api/tasks/inspect` require the `X-Gooigi-Request` custom header and reject cross-origin or `Origin: null` requests (requests with no `Origin` header, such as `curl`, are still permitted if they include `X-Gooigi-Request`).
+   - `TrustedHostMiddleware` restricts allowed `Host` headers to loopback (`127.0.0.1`, `localhost`, `::1`) by default to block DNS rebinding attacks. Pass `--allowed-hosts` when serving via a hostname or reverse proxy (note: if your proxy rewrites `Host`, ensure it also forwards the matching `Origin` or configures the external host in `--allowed-hosts`).
+   - Responses include `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a strict `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`).
+   - Mutations verify Temporal `workflow_type` (`DAGWorkflow` for cancel/rerun; `ResourceManagerWorkflow` for capacity updates).
+5. **History & pagination limits**: The runs list uses cursor pagination (`next_page_token`, up to 200 per request) with a "Load more runs" button in the sidebar. Event-history reconstruction is bounded (10,000 events) to keep memory and latency predictable; truncated snapshots are flagged in the UI response.
 
-!!! warning "Startup warning on unrestricted non-localhost binds"
-    If you bind `gooigi ui` to a non-loopback address without `--read-only` and without `--allowed-modules`, Gooigi logs a security warning on startup.
+!!! warning "Non-loopback binds are refused without guards"
+    Both `gooigi ui` and embedded `gooigi --local --ui` **refuse to start** on a non-loopback host unless you pass `--read-only`, `--allowed-modules`, or `--unsafe-allow-all-modules` (the last option logs a warning on startup and should only be used behind an authenticating proxy).
 
 ## 7. Production Checklist
 
 - [ ] Workers connect over TLS/mTLS or Temporal Cloud API key (`connect_client()` / `--tls`).
 - [ ] All shared targets use cloud/shared storage (`FsspecTarget` or custom `Target`), not local container disk.
+- [ ] Tasks under cascading versioning use `LocalTarget`, `FsspecTarget`, or a custom `Target` implementing both `version_matches()` and `record_version()`.
 - [ ] Tasks that can fail on bad input declare `non_retryable_error_types` in `TaskConfig`.
 - [ ] Long-running tasks set explicit I/O timeouts and `heartbeat_timeout_seconds`, and use `set_checkpoint()` for idempotent resume.
-- [ ] `ResourceManagerWorkflow` is initialized with `lease_ttl_seconds` and `sync_capacity=True`.
-- [ ] Web UI is behind auth and runs with `--read-only` or `--allowed-modules`.
+- [ ] `ResourceManagerWorkflow` is initialized with `lease_ttl_seconds` (greater than `2 * lease_renew_interval_seconds`) and `sync_capacity=True`.
+- [ ] Web UI is behind auth, passes `--allowed-hosts` when proxied, and runs with `--read-only` or `--allowed-modules`.

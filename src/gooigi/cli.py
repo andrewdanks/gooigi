@@ -158,6 +158,10 @@ async def _run_cli(args: argparse.Namespace) -> ExecutionSummary:
                     host=args.ui_host,
                     port=args.ui_port,
                     target_host="local-ephemeral",
+                    read_only=args.ui_read_only,
+                    allowed_modules=args.ui_allowed_modules,
+                    allowed_hosts=args.ui_allowed_hosts,
+                    unsafe_allow_all_modules=args.ui_unsafe_allow_all_modules,
                 ) as ui_url:
                     print(f"Gooigi UI running at {ui_url}", flush=True)
                     summary: ExecutionSummary | None = None
@@ -378,6 +382,16 @@ def build_ui_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allowed-hosts",
+        action="append",
+        default=None,
+        metavar="HOST",
+        help=(
+            "Allowed HTTP Host header values for DNS rebinding protection "
+            "(repeatable, e.g. 'gooigi.internal')."
+        ),
+    )
+    parser.add_argument(
         "--unsafe-allow-all-modules",
         action="store_true",
         help=(
@@ -436,6 +450,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=8082,
         help="Port for embedded --ui server (default: 8082).",
     )
+    parser.add_argument(
+        "--ui-read-only",
+        action="store_true",
+        help="Run the embedded --ui server in read-only mode.",
+    )
+    parser.add_argument(
+        "--ui-allowed-modules",
+        action="append",
+        default=None,
+        metavar="PREFIX",
+        help="Restrict module imports in the embedded --ui server (repeatable).",
+    )
+    parser.add_argument(
+        "--ui-allowed-hosts",
+        action="append",
+        default=None,
+        metavar="HOST",
+        help="Allowed HTTP Host header values for the embedded --ui server (repeatable).",
+    )
+    parser.add_argument(
+        "--ui-unsafe-allow-all-modules",
+        action="store_true",
+        help="Explicitly allow binding embedded --ui to a non-loopback host without guards.",
+    )
     _add_connection_args(parser)
     parser.add_argument(
         "--task-queue",
@@ -465,16 +503,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_root_parser() -> argparse.ArgumentParser:
+    """Build the top-level parser exposing ``run``, ``worker``, and ``ui`` subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="gooigi",
+        description=(
+            "Run Gooigi tasks, workers, or the stateless Web UI. "
+            "Shorthand: `gooigi module.path:ClassName --param KEY=VALUE`."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {_package_version()}",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    sub.add_parser("run", help="Run a Gooigi task (also the default command).")
+    sub.add_parser("worker", help="Run a Temporal worker polling for Gooigi tasks.")
+    sub.add_parser("ui", help="Launch the stateless Gooigi Web UI server.")
+    return parser
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for the ``gooigi`` CLI."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
-    if raw_argv and raw_argv[0] == "worker":
+    if not raw_argv or raw_argv[0] in ("-h", "--help", "--version"):
+        build_root_parser().parse_args(raw_argv)
+        return 0
+
+    if raw_argv[0] == "worker":
         worker_args = build_worker_parser().parse_args(raw_argv[1:])
         asyncio.run(_run_worker_cli(worker_args))
         return 0
 
-    if raw_argv and raw_argv[0] == "ui":
+    if raw_argv[0] == "ui":
         ui_args = build_ui_parser().parse_args(raw_argv[1:])
         try:
             from gooigi.ui import run_ui_server
@@ -495,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                 open_browser=ui_args.open_browser,
                 read_only=ui_args.read_only,
                 allowed_modules=ui_args.allowed_modules,
+                allowed_hosts=ui_args.allowed_hosts,
                 unsafe_allow_all_modules=ui_args.unsafe_allow_all_modules,
             )
         except (ImportError, ValueError) as err:
@@ -502,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
 
-    if raw_argv and raw_argv[0] == "run":
+    if raw_argv[0] == "run":
         raw_argv = raw_argv[1:]
 
     parser = build_parser()
@@ -511,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--ui requires --local (or run `gooigi ui` standalone).")
     try:
         summary = asyncio.run(_run_cli(args))
-    except ImportError as err:
+    except (ImportError, ValueError) as err:
         print(str(err), file=sys.stderr)
         return 1
     except WorkflowFailureError as err:

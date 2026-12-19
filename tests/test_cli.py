@@ -302,3 +302,34 @@ def test_cli_worker_and_ui_parsers() -> None:
     assert run_args.tls is True
     assert run_args.api_key == "abc"
     assert run_args.namespace == "prod"
+
+
+def test_cli_root_help_and_ui_host_guards(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+    assert exc_info.value.code == 0
+    out = capsys.readouterr().out
+    assert "worker" in out
+    assert "ui" in out
+    assert "run" in out
+
+    ui_args = build_ui_parser().parse_args(
+        ["--allowed-hosts", "gooigi.internal", "--allowed-hosts", "localhost"]
+    )
+    assert ui_args.allowed_hosts == ["gooigi.internal", "localhost"]
+
+    run_args = build_parser().parse_args(
+        [
+            "mod:Task",
+            "--local",
+            "--ui",
+            "--ui-read-only",
+            "--ui-allowed-modules",
+            "pkg.a",
+            "--ui-allowed-hosts",
+            "localhost",
+        ]
+    )
+    assert run_args.ui_read_only is True
+    assert run_args.ui_allowed_modules == ["pkg.a"]
+    assert run_args.ui_allowed_hosts == ["localhost"]

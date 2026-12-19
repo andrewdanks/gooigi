@@ -25,6 +25,7 @@ from gooigi.models import RunResult
 from gooigi.spec import TaskSpec
 from gooigi.task import (
     _UNSET,
+    Target,
     Task,
     _iter_targets,
     _maybe_await,
@@ -100,6 +101,31 @@ async def _check_task_complete(
     if _targets_have_async_check(output, effective_version):
         return await _targets_complete_async(output, effective_version)
     return await _run_sync(executor, _targets_complete, output, effective_version)
+
+
+def _ensure_targets_support_versioning(
+    task: Task, output: Any, spec: TaskSpec, effective_version: str
+) -> None:
+    """Fail fast with a clear error if a versioned task uses an unversioned custom Target."""
+    if (
+        type(task).complete_for_version is not Task.complete_for_version
+        or type(task).record_output_version is not Task.record_output_version
+    ):
+        return
+    for target in _iter_targets(output):
+        target_cls = type(target)
+        missing_match = target_cls.version_matches is Target.version_matches
+        missing_record = target_cls.record_version is Target.record_version
+        if missing_match or missing_record:
+            raise ApplicationError(
+                f"Task {spec.display_name()} has effective_version {effective_version!r}, "
+                f"but output target {target_cls.__name__} does not implement "
+                "version_matches() and record_version(). Implement both methods on "
+                f"{target_cls.__name__} (or use LocalTarget/FsspecTarget), or override "
+                "complete_for_version()/record_output_version() on the task.",
+                type="UnversionedTargetError",
+                non_retryable=True,
+            )
 
 
 async def _record_task_output_version(
@@ -263,6 +289,14 @@ class GooigiActivities:
         """
         self._ensure_module_allowed(spec)
         task = await _run_sync(self._executor, spec.instantiate)
+        # Fail fast if a task under cascading versioning uses a custom Target
+        # that does not implement version_matches() / record_version().
+        if effective_version is not None:
+            initial_output = await _run_sync(self._executor, task.output)
+            _ensure_targets_support_versioning(
+                task, initial_output, spec, effective_version
+            )
+
         # Version-aware idempotency guard: skip re-running if output already matches.
         if await _check_task_complete(task, effective_version, executor=self._executor):
             return RunResult(done=True)
@@ -348,20 +382,43 @@ class GooigiActivities:
                         run_result = RunResult(done=True)
 
             if run_result.done:
+                declared_output = await _run_sync(self._executor, task.output)
+                # Verify outputs exist BEFORE writing version sidecars so a task
+                # that forgot to write its output never leaves orphan metadata.
+                if (
+                    spec.config.verify_complete
+                    and declared_output is not None
+                    and type(task).complete_for_version is Task.complete_for_version
+                    and not await _check_task_complete(
+                        task, None, executor=self._executor
+                    )
+                ):
+                    raise ApplicationError(
+                        f"Task {spec.display_name()} finished run() but its output target is not complete.",
+                        type="IncompleteTargetError",
+                        non_retryable=True,
+                    )
                 if effective_version is not None:
                     await _record_task_output_version(
                         task, effective_version, executor=self._executor
                     )
-                if spec.config.verify_complete:
-                    declared_output = await _run_sync(self._executor, task.output)
-                    if declared_output is not None and not await _check_task_complete(
+                if (
+                    spec.config.verify_complete
+                    and declared_output is not None
+                    and (
+                        effective_version is not None
+                        or type(task).complete_for_version
+                        is not Task.complete_for_version
+                    )
+                    and not await _check_task_complete(
                         task, effective_version, executor=self._executor
-                    ):
-                        raise ApplicationError(
-                            f"Task {spec.display_name()} finished run() but its output target is not complete.",
-                            type="IncompleteTargetError",
-                            non_retryable=True,
-                        )
+                    )
+                ):
+                    raise ApplicationError(
+                        f"Task {spec.display_name()} finished run() but its output target is not complete.",
+                        type="IncompleteTargetError",
+                        non_retryable=True,
+                    )
             return run_result
         finally:
             if heartbeat_task is not None:
@@ -398,9 +455,14 @@ class GooigiActivities:
                     raise
                 except WorkflowUpdateFailedError as err:
                     detail = str(err.cause) if err.cause else str(err)
+                    err_type = (
+                        err.cause.type
+                        if isinstance(err.cause, ApplicationError) and err.cause.type
+                        else "InvalidResourceRequest"
+                    )
                     raise ApplicationError(
                         detail,
-                        type="InvalidResourceRequest",
+                        type=err_type,
                         non_retryable=True,
                     ) from err
                 if acquired is False:

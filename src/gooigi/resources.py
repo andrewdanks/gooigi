@@ -26,6 +26,7 @@ from temporalio import workflow
 from temporalio.exceptions import ApplicationError
 
 DEFAULT_RESOURCE_MANAGER_ID = "resource-manager"
+_MAX_CANCELLED_LEASES = 2000
 
 
 @dataclass
@@ -38,6 +39,7 @@ class ResourceState:
     waiters: dict[str, dict[str, int]] = field(default_factory=dict)
     lease_ttl_seconds: float | None = 3600.0
     lease_expires_at: dict[str, float] = field(default_factory=dict)
+    cancelled_leases: list[str] = field(default_factory=list)
 
 
 @workflow.defn
@@ -55,7 +57,16 @@ class ResourceManagerWorkflow:
         )
         self._waiters: dict[str, dict[str, int]] = {}
         self._waiter_queue: list[str] = []
+        self._cancelled_leases: dict[str, None] = dict.fromkeys(
+            state.cancelled_leases[-_MAX_CANCELLED_LEASES:]
+        )
         self._ops: int = 0
+
+    def _mark_lease_cancelled(self, lease_id: str) -> None:
+        self._cancelled_leases[lease_id] = None
+        while len(self._cancelled_leases) > _MAX_CANCELLED_LEASES:
+            oldest = next(iter(self._cancelled_leases))
+            self._cancelled_leases.pop(oldest, None)
 
     def _should_continue_as_new(self) -> bool:
         return (
@@ -137,6 +148,7 @@ class ResourceManagerWorkflow:
             self._ops,
             len(self._state.leases),
         )
+        self._state.cancelled_leases = list(self._cancelled_leases)
         workflow.continue_as_new(self._state)
 
     def _used(self, name: str) -> int:
@@ -193,6 +205,18 @@ class ResourceManagerWorkflow:
         self._ops += 1
         self._reap_expired_leases()
 
+        if lease_id in self._cancelled_leases:
+            self._cancelled_leases.pop(lease_id, None)
+            self._waiters.pop(lease_id, None)
+            if lease_id in self._waiter_queue:
+                self._waiter_queue.remove(lease_id)
+            self._update_current_details()
+            raise ApplicationError(
+                f"Resource lease {lease_id!r} was released before acquisition completed.",
+                type="LeaseCancelled",
+                non_retryable=True,
+            )
+
         if lease_id in self._state.leases:
             if self._state.lease_ttl_seconds is not None:
                 self._state.lease_expires_at[lease_id] = (
@@ -210,6 +234,13 @@ class ResourceManagerWorkflow:
 
         try:
             while lease_id not in self._state.leases:
+                if lease_id in self._cancelled_leases:
+                    self._cancelled_leases.pop(lease_id, None)
+                    raise ApplicationError(
+                        f"Resource lease {lease_id!r} was released before acquisition completed.",
+                        type="LeaseCancelled",
+                        non_retryable=True,
+                    )
                 self._reap_expired_leases()
                 exceeded = self._exceeds_capacity(req)
                 if exceeded is not None:
@@ -228,12 +259,21 @@ class ResourceManagerWorkflow:
                     await workflow.wait_condition(
                         lambda: (
                             lease_id in self._state.leases
+                            or lease_id in self._cancelled_leases
                             or self._exceeds_capacity(req) is not None
                             or self._can_allocate_for(lease_id, req)
                             or self._should_continue_as_new()
                         ),
                         timeout=timeout,
                     )
+
+            if lease_id in self._cancelled_leases:
+                self._cancelled_leases.pop(lease_id, None)
+                raise ApplicationError(
+                    f"Resource lease {lease_id!r} was released before acquisition completed.",
+                    type="LeaseCancelled",
+                    non_retryable=True,
+                )
 
             if lease_id not in self._state.leases:
                 self._state.leases[lease_id] = dict(req)
@@ -265,12 +305,24 @@ class ResourceManagerWorkflow:
 
     @workflow.signal
     def release(self, lease_id: str) -> None:
-        """Release all resources associated with ``lease_id``."""
+        """Release all resources associated with ``lease_id`` (or cancel a waiting acquire)."""
         self._ops += 1
         self._state.lease_expires_at.pop(lease_id, None)
         removed = self._state.leases.pop(lease_id, None)
+        waiter_removed = self._waiters.pop(lease_id, None)
+        if lease_id in self._waiter_queue:
+            self._waiter_queue.remove(lease_id)
         if removed is not None:
             workflow.logger.debug("Released lease %s: %s", lease_id, removed)
+        elif waiter_removed is not None:
+            workflow.logger.debug(
+                "Cancelled waiting lease %s: %s", lease_id, waiter_removed
+            )
+            self._mark_lease_cancelled(lease_id)
+        else:
+            # Guard against a release signal arriving before an in-flight acquire
+            # update (for example, when a DAG is cancelled while waiting to enqueue).
+            self._mark_lease_cancelled(lease_id)
         self._update_current_details()
 
     @workflow.signal

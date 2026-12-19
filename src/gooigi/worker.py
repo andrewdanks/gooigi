@@ -441,12 +441,17 @@ async def run_backfill(
     *,
     max_concurrency: int = 4,
     task_queue: str = "default",
+    deduplicate: bool = False,
+    id_conflict_policy: WorkflowIDConflictPolicy | None = None,
+    id_reuse_policy: WorkflowIDReusePolicy | None = None,
     resource_manager_id: str | None = None,
     fail_workflow_on_task_error: bool = False,
     max_attempts: int = 1,
     check_max_attempts: int = 3,
     activity_timeout_seconds: int = 3600,
     heartbeat_timeout_seconds: int = 30,
+    max_dynamic_waves: int = 100,
+    lease_renew_interval_seconds: float | None = 1200.0,
 ) -> dict[str, ExecutionSummary]:
     """Run a batch of :class:`Task` DAGs (e.g., date partitions) with bounded concurrency.
 
@@ -468,12 +473,17 @@ async def run_backfill(
                     client,
                     task,
                     task_queue=task_queue,
+                    deduplicate=deduplicate,
+                    id_conflict_policy=id_conflict_policy,
+                    id_reuse_policy=id_reuse_policy,
                     resource_manager_id=resource_manager_id,
                     fail_workflow_on_task_error=fail_workflow_on_task_error,
                     max_attempts=max_attempts,
                     check_max_attempts=check_max_attempts,
                     activity_timeout_seconds=activity_timeout_seconds,
                     heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+                    max_dynamic_waves=max_dynamic_waves,
+                    lease_renew_interval_seconds=lease_renew_interval_seconds,
                 )
             except WorkflowFailureError as err:
                 extracted = extract_summary_from_error(err)

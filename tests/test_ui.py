@@ -282,7 +282,7 @@ async def test_ui_health_index_and_completed_dag_snapshot(
         health = await http.get("/api/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
-        assert health.json()["target_host"] == "local-test"
+        assert "target_host" not in health.json()
 
         # Execute a DAG with static deps, dynamic yield, and versioning
         root = UiRootTask(work_dir=str(tmp_path))
@@ -1072,23 +1072,175 @@ async def test_ui_allowed_modules_restricts_inspect_and_trigger() -> None:
 
 
 def test_ui_index_html_theme_filter_counts_and_xss_hardening() -> None:
-    html = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "gooigi"
-        / "ui"
-        / "static"
-        / "index.html"
-    ).read_text(encoding="utf-8")
+    static_dir = (
+        Path(__file__).resolve().parents[1] / "src" / "gooigi" / "ui" / "static"
+    )
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "app.css").read_text(encoding="utf-8")
+    js = (static_dir / "app.js").read_text(encoding="utf-8")
 
-    assert "--accent: #2ea87e;" in html
-    assert "--accent: #059669;" in html
-    assert "updateRunFilterCounts" in html
+    assert "/static/app.css" in html
+    assert "/static/app.js" in html
+    assert "<script>" not in html
+    assert "<style>" not in html
+    assert "onclick=" not in html.lower()
+    assert "onchange=" not in html.lower()
+    assert "oninput=" not in html.lower()
+    assert "onclick=" not in js.lower()
+    assert "--accent: #2ea87e;" in css
+    assert "--accent: #059669;" in css
+    assert "updateRunFilterCounts" in js
     assert 'class="chip-count"' in html
-    assert ".replace(/'/g, '&#39;')" in html
-    assert "onclick=\"selectRun('${" not in html
-    assert "onclick=\"toggleFamilyGroup('${" not in html
-    assert "onclick=\"selectTask('${" not in html
-    assert "onclick=\"openCapModal('${" not in html
+    assert ".replace(/'/g, '&#39;')" in js
     assert 'id="readOnlyBadge"' in html
-    assert "const PREFS_KEY = 'gooigi-ui-prefs';" in html
+    assert "const PREFS_KEY = 'gooigi-ui-prefs';" in js
+
+
+async def test_ui_security_headers_trusted_host_and_inspect_guards() -> None:
+    from gooigi.ui import running_ui_server
+
+    # Embedded server refuses non-loopback bind without guards
+    with pytest.raises(ValueError, match="Refusing to bind Gooigi UI"):
+        async with running_ui_server(_make_fake_ui_client(), host="0.0.0.0"):
+            pass
+
+    # GET /api/tasks/inspect blocked in read-only mode
+    ro_app = create_ui_app(_make_fake_ui_client(), read_only=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ro_app),
+        base_url="http://testserver",
+        headers={"X-Gooigi-Request": "1"},
+    ) as client:
+        resp = await client.get("/api/tasks/inspect", params={"spec": "os:PathLike"})
+        assert resp.status_code == 403
+        assert "read-only" in resp.json()["error"].lower()
+
+    # Security headers, TrustedHostMiddleware, static assets, and inspect CSRF checks
+    app = create_ui_app(
+        _make_fake_ui_client(),
+        read_only=False,
+        allowed_hosts=("127.0.0.1", "localhost"),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1:8082",
+    ) as client:
+        index_resp = await client.get("/")
+        assert index_resp.status_code == 200
+        assert index_resp.headers["x-frame-options"] == "DENY"
+        assert index_resp.headers["x-content-type-options"] == "nosniff"
+        assert "script-src 'self'" in index_resp.headers["content-security-policy"]
+
+        assert (await client.get("/static/app.css")).status_code == 200
+        assert (await client.get("/static/app.js")).status_code == 200
+
+        # DNS rebinding Host rejected
+        rebind = await client.get("/api/health", headers={"Host": "evil.example"})
+        assert rebind.status_code == 400
+
+        # Cross-origin and missing X-Gooigi-Request rejected on /api/tasks/inspect
+        assert (
+            await client.get("/api/tasks/inspect", params={"spec": "os:PathLike"})
+        ).status_code == 403
+        assert (
+            await client.get(
+                "/api/tasks/inspect",
+                params={"spec": "os:PathLike"},
+                headers={"Origin": "https://evil.example", "X-Gooigi-Request": "1"},
+            )
+        ).status_code == 403
+
+        # Non-string workflow_id/task_queue rejected with 400 instead of 500
+        bad_trig = await client.post(
+            "/api/runs/trigger",
+            json={"task": "mod:Cls", "task_queue": 123},
+            headers={"X-Gooigi-Request": "1"},
+        )
+        assert bad_trig.status_code == 400
+
+
+async def test_ui_slash_workflow_id_type_checks_and_cancelled_history(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"ui-slash-q-{run_key}"
+    wf_id = f"team/pipeline/{run_key}"
+    rm_id = f"rm-slash-{run_key}"
+    gate_key = f"ui-slash-cancel-{run_key}"
+
+    app = create_ui_app(temporal_env.client)
+    async with (
+        create_worker(temporal_env.client, task_queue=queue),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
+    ):
+        rm = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
+        # Refuse cancelling a ResourceManagerWorkflow via /api/runs/cancel
+        bad_cancel = await http.post("/api/runs/cancel", params={"workflow_id": rm_id})
+        assert bad_cancel.status_code == 400
+        assert "DAGWorkflow" in bad_cancel.json()["error"]
+
+        # Start a workflow whose ID contains '/'
+        task = UiProgressTask(gate_key=gate_key, work_dir=str(tmp_path))
+        handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(root=TaskSpec.from_task(task)),
+            id=wf_id,
+            task_queue=queue,
+        )
+        # Wait until task starts running
+        assert await asyncio.to_thread(_reached(gate_key).wait, 10.0)
+
+        # Refuse updating capacity on a DAGWorkflow
+        bad_cap = await http.post(
+            "/api/resources/capacity",
+            params={"workflow_id": wf_id},
+            json={"capacity": {"db": 2}},
+        )
+        assert bad_cap.status_code == 400
+        assert "ResourceManagerWorkflow" in bad_cap.json()["error"]
+
+        # Fetch detail and cancel using slash-safe query-param routes
+        detail_live = await http.get("/api/runs/detail", params={"workflow_id": wf_id})
+        assert detail_live.status_code == 200
+        assert detail_live.json()["workflow_id"] == wf_id
+
+        cancel_resp = await http.post("/api/runs/cancel", params={"workflow_id": wf_id})
+        assert cancel_resp.status_code == 200
+        _gate(gate_key).set()
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+
+        # Cancelled workflow history reconstruction must NOT leave tasks stuck RUNNING
+        detail_done = await http.get("/api/runs/detail", params={"workflow_id": wf_id})
+        assert detail_done.status_code == 200
+        nodes = detail_done.json()["nodes"]
+        assert nodes
+        assert all(n["status"] != "RUNNING" for n in nodes.values())
+
+        # Invalid pagination cursor returns 400
+        bad_cursor = await http.get("/api/runs", params={"next_page_token": "!!!"})
+        assert bad_cursor.status_code == 400
+
+        # allowed_modules is enforced on rerun_run
+        restricted_app = create_ui_app(
+            temporal_env.client, allowed_modules=("some.other.pkg",)
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=restricted_app),
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as restricted:
+            rr = await restricted.post("/api/runs/rerun", params={"workflow_id": wf_id})
+            assert rr.status_code == 403
+            assert "allowed" in rr.json()["error"].lower()
+
+        await rm.terminate()

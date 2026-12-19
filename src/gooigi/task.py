@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import MappingProxyType
 from typing import IO, Any
 import uuid
 
@@ -312,7 +313,21 @@ class FsspecTarget(Target):
     """
 
     path: str
-    storage_options: dict[str, Any] = field(default_factory=dict)
+    storage_options: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "storage_options", MappingProxyType(dict(self.storage_options))
+        )
+
+    def __hash__(self) -> int:
+        opts_key = json.dumps(
+            dict(self.storage_options),
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hash((self.path, opts_key))
 
     def _fs_and_path(self) -> tuple[Any, str]:
         try:

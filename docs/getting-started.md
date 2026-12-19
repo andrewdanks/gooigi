@@ -276,6 +276,9 @@ class ResumableBatchJob(gooigi.Task):
 
 Opt into Merkle-hashed invalidation by setting `TaskConfig(version=...)` on your versioned tasks (including the root/downstream task you run). When an upstream task bumps its version (`"1"` -> `"2"`), Gooigi automatically invalidates and recomputes versioned downstream targets — even across unversioned intermediate tasks — while untouched branches remain `ALREADY_DONE`:
 
+!!! note "Set `version` on the root task you execute"
+    Cascading invalidation only activates when the task being checked sets `TaskConfig(version=...)`. An unversioned root task (`version=None`) preserves classic $O(1)$ root-only pruning and will **not** detect an upstream version bump. All tasks under a propagated version must also use a version-aware `Target` (`LocalTarget`, `FsspecTarget`, or a custom subclass implementing `version_matches()` and `record_version()`).
+
 ```python
 @dataclass(frozen=True)
 class ExtractUsers(gooigi.Task):

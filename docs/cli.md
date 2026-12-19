@@ -32,8 +32,12 @@ gooigi MODULE:CLASS [OPTIONS]
 | `--param KEY=VALUE` | `[]` | Task parameter (JSON-parsed if valid JSON, otherwise kept as a string, then decoded against the task's type annotations). Repeatable. |
 | `--local` | `False` | Run against an ephemeral local Temporal dev server and embedded worker. |
 | `--ui` | `False` | With `--local`, launch the optional Web UI server and keep it open after completion. |
-| `--ui-host HOST` | `127.0.0.1` | Host interface for the embedded `--ui` server. |
+| `--ui-host HOST` | `127.0.0.1` | Host interface for the embedded `--ui` server (non-loopback binds require guards). |
 | `--ui-port PORT` | `8082` | Port for the embedded `--ui` server. |
+| `--ui-read-only` | `False` | Run the embedded `--ui` server in read-only mode. |
+| `--ui-allowed-modules PREFIX` | `None` | Restrict local Python imports in the embedded `--ui` server. Repeatable. |
+| `--ui-allowed-hosts HOST` | `None` | Allowed HTTP `Host` header values for the embedded `--ui` server. Repeatable. |
+| `--ui-unsafe-allow-all-modules` | `False` | Explicitly allow binding embedded `--ui` to a non-loopback host without guards. |
 | `--task-queue QUEUE` | `default` | Temporal task queue. |
 | `--resource NAME=CAPACITY` | `[]` | Configure global logical resource capacity (non-negative integer). Repeatable. |
 | `--resource-manager-id ID` | `resource-manager` | Workflow ID for `ResourceManagerWorkflow`. |
@@ -78,6 +82,7 @@ gooigi worker [OPTIONS]
 | `--resource NAME=CAPACITY` | `[]` | Ensure `ResourceManagerWorkflow` with these capacities. Repeatable. |
 | `--resource-manager-id ID` | `resource-manager` | Workflow ID for `ResourceManagerWorkflow`. |
 | `--lease-ttl-seconds SEC` | `3600.0` | Lease TTL for `ResourceManagerWorkflow` when initialized by this worker. |
+| `--allowed-modules PREFIX` | `None` | Restrict Python module imports on this worker to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
 
 ### Examples
 
@@ -109,8 +114,10 @@ gooigi ui [OPTIONS]
 | `--host HOST` | `127.0.0.1` | Interface to bind the HTTP server to. |
 | `--port PORT` | `8082` | HTTP port for the Web UI. |
 | `--open` | `False` | Open the Web UI in your default browser on startup. |
-| `--read-only` | `False` | Disable mutating UI endpoints (`trigger`, `cancel`, `rerun`, capacity edits) with HTTP `403`. |
-| `--allowed-modules PREFIX` | `None` | Restrict local Python imports in `/api/tasks/inspect` and `/api/runs/trigger` to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
+| `--read-only` | `False` | Disable mutating UI endpoints (`trigger`, `cancel`, `rerun`, capacity edits) and `GET /api/tasks/inspect` with HTTP `403`. |
+| `--allowed-modules PREFIX` | `None` | Restrict local Python imports in `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/*/rerun` to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
+| `--allowed-hosts HOST` | `None` | Allowed HTTP `Host` header values for DNS rebinding protection (defaults to loopback on loopback binds). Repeatable. |
+| `--unsafe-allow-all-modules` | `False` | Explicitly allow binding to a non-loopback interface without `--read-only` or `--allowed-modules` (unsafe without external auth). |
 
 ### Examples
 

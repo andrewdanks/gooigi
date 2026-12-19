@@ -11,6 +11,7 @@ from temporalio.testing import WorkflowEnvironment
 
 from gooigi import (
     LocalTarget,
+    Target,
     Task,
     TaskConfig,
     TaskSpec,
@@ -239,3 +240,113 @@ async def test_version_bump_propagates_through_unversioned_intermediate(
             s2.outcomes[TaskSpec.from_task(down).task_id()].status
             == TaskStatus.SUCCEEDED
         )
+
+
+@dataclass(frozen=True)
+class UnversionedCustomTargetTask(Task):
+    out_path: str
+    run_key: str
+
+    def output(self) -> Target:
+        class MarkerTarget(Target):
+            def __init__(self, path: str) -> None:
+                self.path = path
+
+            def exists(self) -> bool:
+                return Path(self.path).exists()
+
+        return MarkerTarget(self.out_path)
+
+    def requires(self) -> Task:
+        return VersionedExtract(
+            work_dir=str(Path(self.out_path).parent),
+            run_key=self.run_key,
+            config=TaskConfig(version="1"),
+        )
+
+    def run(self) -> None:
+        _bump_run(f"{self.run_key}:marker")
+        Path(self.out_path).write_text("should-not-run")
+
+
+@dataclass(frozen=True)
+class VersionedDownstreamOfMarker(Task):
+    work_dir: str
+    run_key: str
+    config = TaskConfig(version="1")
+
+    def requires(self) -> Task:
+        return UnversionedCustomTargetTask(
+            out_path=f"{self.work_dir}/marker.txt", run_key=self.run_key
+        )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/after_marker.json")
+
+    def run(self) -> None:
+        self.output().write_json({"ok": True})
+
+
+@dataclass(frozen=True)
+class VersionedForgotToWrite(Task):
+    work_dir: str
+    config = TaskConfig(version="1")
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/missing.json")
+
+    def run(self) -> None:
+        # Intentionally forgets to write self.output()
+        return None
+
+
+async def test_unversioned_custom_target_under_propagated_version_fails_fast(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    import pytest
+    from temporalio.client import WorkflowFailureError
+
+    from gooigi import extract_summary_from_error
+
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"unver-tgt-q-{run_key}"
+    root = VersionedDownstreamOfMarker(work_dir=str(tmp_path), run_key=run_key)
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(temporal_env.client, root, task_queue=queue)
+        summary = extract_summary_from_error(exc_info.value)
+        assert summary is not None
+        mid_id = TaskSpec.from_task(
+            UnversionedCustomTargetTask(
+                out_path=f"{tmp_path}/marker.txt", run_key=run_key
+            )
+        ).task_id()
+        assert summary.outcomes[mid_id].status == TaskStatus.FAILED
+        assert "UnversionedTargetError" in (summary.outcomes[mid_id].error or "")
+        # Failed fast before executing run()
+        assert _RUNS.get(f"{run_key}:marker", 0) == 0
+
+
+async def test_versioned_task_missing_output_leaves_no_orphan_meta_sidecar(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    import pytest
+    from temporalio.client import WorkflowFailureError
+
+    from gooigi import extract_summary_from_error
+
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"orphan-meta-q-{run_key}"
+    task = VersionedForgotToWrite(work_dir=str(tmp_path))
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(temporal_env.client, task, task_queue=queue)
+        summary = extract_summary_from_error(exc_info.value)
+        assert summary is not None
+        tid = TaskSpec.from_task(task).task_id()
+        assert summary.outcomes[tid].status == TaskStatus.FAILED
+        assert "IncompleteTargetError" in (summary.outcomes[tid].error or "")
+        assert not task.output().exists()
+        assert not task.output().meta_path().exists()
