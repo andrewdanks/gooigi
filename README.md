@@ -10,13 +10,24 @@ Target-driven Python data pipelines backed by **[Temporal](https://github.com/te
 
 Gooigi keeps Luigi's `requires()` / `output()` / `input()` / `run()` mental model and runs it on Temporal's horizontally scalable runtime. You write plain `@dataclass(frozen=True)` tasks with zero `temporalio` imports; Temporal provides distributed worker pools, durable crash recovery, retries, heartbeats, global resource leases, and execution history.
 
-![Gooigi Web UI showing the nightly ice hockey analytics DAG, dynamic yields, and ComputeSkaterXG inspector](docs/images/ui-screenshot.jpg)
+![Gooigi Web UI showing an interactive DAG graph, dynamic yields, and task inspector](docs/images/ui-screenshot.jpg)
 
-> **[Watch the 15-second silent Web UI demo (`docs/images/gooigi-demo.mp4`)](docs/images/gooigi-demo.mp4)** — live box-score ingestion, dynamic `yield` fan-out, `ResourceManagerWorkflow` pool contention, and failure stack-trace inspection.
+> **[Watch the Web UI demo (`docs/images/gooigi-demo.mp4`)](docs/images/gooigi-demo.mp4)** — live task progress, dynamic `yield` fan-out, global resource pool contention, and failure stack-trace inspection.
 
-## Example: Nightly Ice Hockey Analytics
+## Install
 
-A condensed excerpt from [`examples/hockey_stats.py`](examples/hockey_stats.py) — fetching nightly game box scores with period checkpoints, dynamically yielding per-game tasks, enforcing global API/DB resource limits, and cascading version bumps:
+```bash
+pip install "gooigi[ui]"
+# With cloud storage targets (S3, GCS, Azure via fsspec):
+pip install "gooigi[ui,storage]"
+
+# Or launch the Web UI / CLI directly without installing globally:
+uvx --from "gooigi[ui]" gooigi ui --target-host localhost:7233
+```
+
+## Example
+
+From [`examples/hockey_stats.py`](examples/hockey_stats.py) — period checkpoints via heartbeats, dynamic `yield` fan-out, cluster-wide resource limits, and cascading version bumps:
 
 ```python
 from collections.abc import Generator
@@ -41,7 +52,7 @@ class FetchBoxScore(gooigi.Task):
         return gooigi.LocalTarget(f"{self.data_dir}/boxscore_{self.game_id}.json")
 
     def run(self) -> None:
-        # Resume mid-game from Temporal Heartbeat checkpoints on retry
+        # Resume mid-work from Temporal Heartbeat checkpoints on retry
         last_period: int = self.get_last_checkpoint(default=0)
         for period in range(last_period + 1, 4):
             self.set_status_message(f"{self.matchup}: ingesting period {period}/3")
@@ -55,7 +66,7 @@ class ComputeSkaterXG(gooigi.Task):
     game_date: datetime.date
     data_dir: str = "/tmp/hockey"
     config = gooigi.TaskConfig(
-        version="2",  # Bumping xG model version invalidates downstream reports
+        version="2",  # Bumping version invalidates downstream targets automatically
         resources={"analytics_db": 1},
     )
 
@@ -67,15 +78,17 @@ class ComputeSkaterXG(gooigi.Task):
 
     def run(self) -> Generator[list[gooigi.Task], list[gooigi.LocalTarget], None]:
         games = self.input().read_json()["games"]
-        # Dynamically fan out per game; releases worker slot & DB lease while waiting
+        # Dynamically fan out; releases worker slot & DB lease while waiting
         box_targets = yield [
-            FetchBoxScore(game_id=g["game_id"], matchup=g["matchup"], data_dir=self.data_dir)
+            FetchBoxScore(
+                game_id=g["game_id"], matchup=g["matchup"], data_dir=self.data_dir
+            )
             for g in games
         ]
         self.output().write_json([t.read_json() for t in box_targets])
 ```
 
-Run the full hockey analytics pipeline locally with zero external setup and watch it live in the Web UI (re-running skips completed branches as `ALREADY_DONE`):
+Run it locally with zero external setup and watch it live in the Web UI (re-running skips completed branches as `ALREADY_DONE`):
 
 ```bash
 uv run gooigi examples.hockey_stats:PublishNightlyReport --local --ui \
@@ -99,7 +112,7 @@ uv sync
 # Run the test suite (zero external setup via WorkflowEnvironment.start_local())
 uv run pytest
 
-# Run the ice hockey analytics example (with --include-failure to demo partial failure)
+# Run the example pipeline locally (pass --include-failure to see partial failure isolation)
 uv run python examples/hockey_stats.py --include-failure
 
 # Run it via the CLI with the live Web UI (requires `uv sync --extra ui`)

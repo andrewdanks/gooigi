@@ -18,7 +18,7 @@ Most newer orchestrators trade away that model:
 
 Gooigi separates the two concerns: **user code stays inside Temporal Activities** (normal Python, sync or `async def`), while a single deterministic `DAGWorkflow` manages graph resolution, pruning, retries, and resource leases.
 
-## Quick Example: Nightly Ice Hockey Analytics
+## Quick Example
 
 ```python
 from collections.abc import Generator
@@ -56,7 +56,7 @@ class ComputeSkaterXG(gooigi.Task):
     game_date: datetime.date
     data_dir: str = "/tmp/hockey"
     config = gooigi.TaskConfig(
-        version="2",  # Bumping xG model version invalidates downstream reports
+        version="2",  # Bumping version invalidates downstream targets automatically
         resources={"analytics_db": 1},
     )
 
@@ -69,13 +69,15 @@ class ComputeSkaterXG(gooigi.Task):
     def run(self) -> Generator[list[gooigi.Task], list[gooigi.LocalTarget], None]:
         games = self.input().read_json()["games"]
         box_targets = yield [
-            FetchBoxScore(game_id=g["game_id"], matchup=g["matchup"], data_dir=self.data_dir)
+            FetchBoxScore(
+                game_id=g["game_id"], matchup=g["matchup"], data_dir=self.data_dir
+            )
             for g in games
         ]
         self.output().write_json([t.read_json() for t in box_targets])
 ```
 
-Run the full pipeline (`examples/hockey_stats.py`) locally with zero external setup and inspect the DAG live in the Web UI:
+Run the full example (`examples/hockey_stats.py`) locally with zero external setup and inspect the DAG live in the Web UI:
 
 ```bash
 gooigi examples.hockey_stats:PublishNightlyReport --local --ui \
@@ -84,7 +86,7 @@ gooigi examples.hockey_stats:PublishNightlyReport --local --ui \
 
 Re-running the same command skips all completed tasks as `ALREADY_DONE`.
 
-![Gooigi Web UI showing the nightly ice hockey analytics DAG, dynamic yields, and ComputeSkaterXG inspector](images/ui-screenshot.jpg)
+![Gooigi Web UI showing an interactive DAG graph, dynamic yields, and task inspector](images/ui-screenshot.jpg)
 
 <video controls muted loop playsinline width="100%" poster="images/ui-screenshot.jpg">
   <source src="images/gooigi-demo.mp4" type="video/mp4">
