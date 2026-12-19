@@ -274,7 +274,7 @@ class ResumableBatchJob(gooigi.Task):
 
 ## 6. Cascading Target Versioning
 
-Opt into Merkle-hashed invalidation by setting `TaskConfig(version=...)`. When an upstream task bumps its version (`"1"` -> `"2"`), Gooigi automatically invalidates and recomputes downstream targets — even across unversioned intermediate tasks — while untouched branches remain `ALREADY_DONE`:
+Opt into Merkle-hashed invalidation by setting `TaskConfig(version=...)` on your versioned tasks (including the root/downstream task you run). When an upstream task bumps its version (`"1"` -> `"2"`), Gooigi automatically invalidates and recomputes versioned downstream targets — even across unversioned intermediate tasks — while untouched branches remain `ALREADY_DONE`:
 
 ```python
 @dataclass(frozen=True)

@@ -109,3 +109,11 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - `async def` task methods (`run`, `requires`, `complete`, and async `Target` checks) run directly on the worker's `asyncio` event loop.
 - Synchronous task methods run in worker threads via `asyncio.to_thread()` so blocking I/O does not stall heartbeats or Temporal gRPC polling.
 - Threads within one worker process share memory and the Python GIL and cannot be `SIGKILL`ed on timeout. Scale CPU-bound Python work horizontally with multiple worker OS processes/containers, and isolate non-thread-safe or killable external tools with `subprocess.run(..., timeout=...)`.
+
+## Limitations
+
+- **Single-DAG history limit (~50k events)**: One `DAGWorkflow` comfortably fits ~1,500–2,500 tasks before approaching Temporal's 50,000-event limit; split larger backfills across separate workflows with `run_backfill()`.
+- **Single-DAG deduplication**: `_in_flight` deduplicates tasks within one `DAGWorkflow` run, not across two separate concurrent DAG runs targeting overlapping tasks. Keep `run()` idempotent and use atomic target writes or `resources` locks when concurrent schedules can overlap.
+- **Thread-based sync execution (`asyncio.to_thread`)**: `async def` task methods run natively on the worker event loop, while synchronous methods run in worker threads (sharing the GIL and unable to `SIGKILL` hung threads). Scale CPU-bound Python horizontally with multiple worker processes and set explicit I/O timeouts (or use `subprocess.run(..., timeout=...)` for external CLIs).
+- **Static schedule parameters**: `schedule_task()` serializes the task's parameters at schedule creation time; recurring tasks should compute rolling windows or dates at runtime rather than hardcoding a single date partition.
+- **Opt-in versioning at root/downstream tasks**: Cascading Merkle versioning only runs when a downstream/root task sets `TaskConfig(version=...)` (and dynamic `yield` dependencies are not included in the pre-run static hash).

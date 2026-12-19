@@ -35,7 +35,7 @@ class ResourceState:
     leases: dict[str, dict[str, int]] = field(default_factory=dict)
     continue_as_new_threshold: int = 500
     waiters: dict[str, dict[str, int]] = field(default_factory=dict)
-    lease_ttl_seconds: float | None = None
+    lease_ttl_seconds: float | None = 3600.0
     lease_expires_at: dict[str, float] = field(default_factory=dict)
 
 

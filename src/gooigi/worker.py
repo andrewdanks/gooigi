@@ -52,8 +52,9 @@ async def connect_client(
     """Connect a Temporal :class:`Client` with optional TLS, mTLS, or Temporal Cloud API key.
 
     Falls back to standard environment variables when arguments are omitted:
-    ``TEMPORAL_ADDRESS``, ``TEMPORAL_NAMESPACE``, ``TEMPORAL_API_KEY``, and
-    ``TEMPORAL_TLS``.
+    ``TEMPORAL_ADDRESS``, ``TEMPORAL_NAMESPACE``, ``TEMPORAL_API_KEY``,
+    ``TEMPORAL_TLS``, ``TEMPORAL_TLS_CERT``, ``TEMPORAL_TLS_KEY``, and
+    ``TEMPORAL_TLS_CA``.
     """
     resolved_host = (
         target_host or os.environ.get("TEMPORAL_ADDRESS") or "localhost:7233"
@@ -62,14 +63,17 @@ async def connect_client(
     resolved_api_key = (
         api_key if api_key is not None else os.environ.get("TEMPORAL_API_KEY")
     )
+    resolved_cert = tls_client_cert or os.environ.get("TEMPORAL_TLS_CERT")
+    resolved_key = tls_client_key or os.environ.get("TEMPORAL_TLS_KEY")
+    resolved_ca = tls_server_root_ca or os.environ.get("TEMPORAL_TLS_CA")
 
     resolved_tls: bool | TLSConfig = False
     if isinstance(tls, TLSConfig):
         resolved_tls = tls
-    elif tls_client_cert or tls_client_key or tls_server_root_ca:
-        client_cert = Path(tls_client_cert).read_bytes() if tls_client_cert else None
-        client_key = Path(tls_client_key).read_bytes() if tls_client_key else None
-        root_ca = Path(tls_server_root_ca).read_bytes() if tls_server_root_ca else None
+    elif resolved_cert or resolved_key or resolved_ca:
+        client_cert = Path(resolved_cert).read_bytes() if resolved_cert else None
+        client_key = Path(resolved_key).read_bytes() if resolved_key else None
+        root_ca = Path(resolved_ca).read_bytes() if resolved_ca else None
         resolved_tls = TLSConfig(
             server_root_ca_cert=root_ca,
             client_cert=client_cert,
@@ -144,7 +148,7 @@ async def ensure_resource_manager(
     workflow_id: str = DEFAULT_RESOURCE_MANAGER_ID,
     task_queue: str = "default",
     continue_as_new_threshold: int = 500,
-    lease_ttl_seconds: float | None = None,
+    lease_ttl_seconds: float | None = 3600.0,
     sync_capacity: bool = False,
 ) -> WorkflowHandle[ResourceManagerWorkflow, None]:
     """Start the global :class:`ResourceManagerWorkflow` if not already running.
@@ -218,6 +222,7 @@ async def run_task(
     activity_timeout_seconds: int = 3600,
     heartbeat_timeout_seconds: int = 30,
     max_dynamic_waves: int = 100,
+    lease_renew_interval_seconds: float | None = 1200.0,
 ) -> ExecutionSummary:
     """Execute a :class:`Task` DAG via :class:`DAGWorkflow`.
 
@@ -237,6 +242,7 @@ async def run_task(
             activity_timeout_seconds=activity_timeout_seconds,
             heartbeat_timeout_seconds=heartbeat_timeout_seconds,
             max_dynamic_waves=max_dynamic_waves,
+            lease_renew_interval_seconds=lease_renew_interval_seconds,
         ),
         id=wf_id,
         task_queue=task_queue,
@@ -264,6 +270,7 @@ async def schedule_task(
     activity_timeout_seconds: int = 3600,
     heartbeat_timeout_seconds: int = 30,
     max_dynamic_waves: int = 100,
+    lease_renew_interval_seconds: float | None = 1200.0,
     paused: bool = False,
 ) -> ScheduleHandle:
     """Create a Temporal Schedule that runs a :class:`Task` on a recurring cadence.
@@ -284,6 +291,7 @@ async def schedule_task(
         activity_timeout_seconds=activity_timeout_seconds,
         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
         max_dynamic_waves=max_dynamic_waves,
+        lease_renew_interval_seconds=lease_renew_interval_seconds,
     )
     intervals = [ScheduleIntervalSpec(every=interval)] if interval is not None else []
     schedule = Schedule(

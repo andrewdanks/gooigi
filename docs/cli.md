@@ -14,7 +14,7 @@ All three commands accept the same Temporal connection flags (with environment v
 |---|---|---|---|
 | `--target-host HOST` | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal frontend address. |
 | `--namespace NS` | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace. |
-| `--tls` | — | `False` | Enable TLS when connecting to Temporal. |
+| `--tls` | `TEMPORAL_TLS` | `False` | Enable TLS when connecting to Temporal (`1`/`true`/`yes`, or auto-enabled with `--api-key`). |
 | `--api-key TOKEN` | `TEMPORAL_API_KEY` | `None` | Temporal Cloud API key (implicitly enables TLS). |
 | `--tls-cert PATH` | `TEMPORAL_TLS_CERT` | `None` | Client TLS certificate PEM file (mTLS). |
 | `--tls-key PATH` | `TEMPORAL_TLS_KEY` | `None` | Client TLS private key PEM file (mTLS). |

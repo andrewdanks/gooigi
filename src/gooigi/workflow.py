@@ -12,7 +12,7 @@ from typing import Any
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
 
 from gooigi.models import (
     DAGEdge,
@@ -40,6 +40,7 @@ class DAGRunInput:
     activity_timeout_seconds: int = 3600
     heartbeat_timeout_seconds: int = 30
     max_dynamic_waves: int = 100
+    lease_renew_interval_seconds: float | None = 1200.0
 
 
 def _format_activity_error(err: ActivityError) -> str:
@@ -125,6 +126,9 @@ class DAGWorkflow:
         self._activity_timeout_seconds: int = config.activity_timeout_seconds
         self._heartbeat_timeout_seconds: int = config.heartbeat_timeout_seconds
         self._max_dynamic_waves: int = config.max_dynamic_waves
+        self._lease_renew_interval_seconds: float | None = (
+            config.lease_renew_interval_seconds
+        )
 
     @workflow.run
     async def run(self, config: DAGRunInput) -> ExecutionSummary:
@@ -323,6 +327,15 @@ class DAGWorkflow:
         with contextlib.suppress(Exception):
             await asyncio.shield(rm_handle.signal("release", lease_id))
 
+    async def _renew_lease_loop(self, lease_id: str, interval_seconds: float) -> None:
+        if not self._resource_manager_id or interval_seconds <= 0:
+            return
+        rm_handle = workflow.get_external_workflow_handle(self._resource_manager_id)
+        while True:
+            await asyncio.sleep(interval_seconds)
+            with contextlib.suppress(Exception):
+                await rm_handle.signal("renew", lease_id)
+
     async def _execute_task(self, spec: TaskSpec) -> bool:
         task_id = spec.task_id()
         label = spec.display_name()
@@ -354,6 +367,8 @@ class DAGWorkflow:
             try:
                 effective_version = await self._resolve_effective_version(spec)
             except ActivityError as err:
+                if isinstance(err.cause, CancelledError):
+                    raise
                 error_msg = _format_activity_error(err)
                 workflow.logger.warning(
                     "requires() failed while resolving version for %s: %s",
@@ -383,6 +398,8 @@ class DAGWorkflow:
                 summary=f"complete? {label}",
             )
         except ActivityError as err:
+            if isinstance(err.cause, CancelledError):
+                raise
             error_msg = _format_activity_error(err)
             workflow.logger.warning(
                 "complete() check failed for %s: %s", task_id, error_msg
@@ -404,6 +421,8 @@ class DAGWorkflow:
         try:
             deps = await self._fetch_requires(spec)
         except ActivityError as err:
+            if isinstance(err.cause, CancelledError):
+                raise
             error_msg = _format_activity_error(err)
             workflow.logger.warning("requires() failed for %s: %s", task_id, error_msg)
             self._set_outcome(
@@ -446,10 +465,12 @@ class DAGWorkflow:
             self._set_outcome(task_id, TaskStatus.RUNNING)
             wave_suffix = "" if wave == 0 else f"#w{wave}"
             lease_id = f"{workflow.info().workflow_id}:{task_id}#w{wave}"
-            acquired = False
+            acquire_attempted = False
+            renew_task: asyncio.Task[None] | None = None
 
             try:
                 if cfg.resources and self._resource_manager_id:
+                    acquire_attempted = True
                     await workflow.execute_activity(
                         "acquire_resources",
                         args=[self._resource_manager_id, lease_id, cfg.resources],
@@ -463,7 +484,15 @@ class DAGWorkflow:
                         retry_policy=RetryPolicy(maximum_attempts=3),
                         summary=f"acquire {cfg.resources} for {label}",
                     )
-                    acquired = True
+                    if (
+                        self._lease_renew_interval_seconds is not None
+                        and self._lease_renew_interval_seconds > 0
+                    ):
+                        renew_task = asyncio.create_task(
+                            self._renew_lease_loop(
+                                lease_id, self._lease_renew_interval_seconds
+                            )
+                        )
 
                 run_result: RunResult = await workflow.execute_activity(
                     "run",
@@ -481,6 +510,8 @@ class DAGWorkflow:
                     ),
                 )
             except ActivityError as err:
+                if isinstance(err.cause, CancelledError):
+                    raise
                 error_msg = _format_activity_error(err)
                 workflow.logger.warning("Task %s failed: %s", task_id, error_msg)
                 self._set_outcome(
@@ -491,7 +522,11 @@ class DAGWorkflow:
                 )
                 return False
             finally:
-                if acquired and self._resource_manager_id:
+                if renew_task is not None:
+                    renew_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await renew_task
+                if acquire_attempted and self._resource_manager_id:
                     await self._release_lease_shielded(lease_id)
 
             if run_result.done:

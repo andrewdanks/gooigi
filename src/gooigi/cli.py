@@ -238,13 +238,18 @@ async def _run_worker_cli(args: argparse.Namespace) -> None:
 
     resources_capacity = dict(args.resource)
     if resources_capacity:
+        lease_ttl = (
+            args.lease_ttl_seconds
+            if args.lease_ttl_seconds is not None and args.lease_ttl_seconds > 0
+            else None
+        )
         await ensure_resource_manager(
             client,
             resources_capacity,
             workflow_id=args.resource_manager_id,
             task_queue=args.task_queue,
             sync_capacity=True,
-            lease_ttl_seconds=args.lease_ttl_seconds,
+            lease_ttl_seconds=lease_ttl,
         )
 
     shutdown_timeout = (
@@ -321,8 +326,8 @@ def build_worker_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--lease-ttl-seconds",
         type=float,
-        default=None,
-        help="Optional TTL in seconds for resource leases so terminated workflows self-heal.",
+        default=3600.0,
+        help="TTL in seconds for resource leases so terminated workflows self-heal (default: 3600.0; <=0 disables).",
     )
     return parser
 

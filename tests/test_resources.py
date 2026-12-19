@@ -10,10 +10,16 @@ import time
 import uuid
 
 import pytest
-from temporalio.client import WorkflowFailureError, WorkflowUpdateFailedError
+from temporalio.client import (
+    WorkflowExecutionStatus,
+    WorkflowFailureError,
+    WorkflowUpdateFailedError,
+)
 from temporalio.testing import WorkflowEnvironment
 
 from gooigi import (
+    DAGRunInput,
+    DAGWorkflow,
     LocalTarget,
     ResourceManagerWorkflow,
     ResourceState,
@@ -346,3 +352,118 @@ async def test_resource_manager_lease_ttl_expiry_and_renew(
         assert "orphan" not in state.leases
         assert state.leases == {"successor": {"db": 1}}
         await rm.signal("release", "successor")
+
+
+async def test_dag_workflow_auto_renews_resource_lease_past_ttl(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"rm-autorenew-q-{run_key}"
+    rm_id = f"rm-autorenew-{run_key}"
+
+    async with create_worker(
+        temporal_env.client, task_queue=queue, heartbeat_interval_seconds=0.2
+    ):
+        rm = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+            lease_ttl_seconds=0.7,
+        )
+        # Task sleeps 1.4s (> 0.7s TTL), while DAGWorkflow renews every 0.25s.
+        # A competing task running concurrently must NOT overlap.
+        t1 = DbTask(
+            slot_id=1,
+            work_dir=str(tmp_path),
+            run_key=run_key,
+            sleep_seconds=1.4,
+            config=TaskConfig(resources={"db": 1}),
+        )
+        t2 = DbTask(
+            slot_id=2,
+            work_dir=str(tmp_path),
+            run_key=run_key,
+            sleep_seconds=0.1,
+            config=TaskConfig(resources={"db": 1}),
+        )
+        s1, s2 = await asyncio.gather(
+            run_task(
+                temporal_env.client,
+                t1,
+                task_queue=queue,
+                resource_manager_id=rm_id,
+                lease_renew_interval_seconds=0.25,
+            ),
+            run_task(
+                temporal_env.client,
+                t2,
+                task_queue=queue,
+                resource_manager_id=rm_id,
+                lease_renew_interval_seconds=0.25,
+            ),
+        )
+        assert s1.succeeded()
+        assert s2.succeeded()
+        assert _MAX_DB[run_key] == 1
+        state: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
+        assert state.leases == {}
+
+
+async def test_dag_workflow_cancellation_propagates_and_releases_lease(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"rm-cancel-q-{run_key}"
+    rm_id = f"rm-cancel-{run_key}"
+
+    async with create_worker(
+        temporal_env.client, task_queue=queue, heartbeat_interval_seconds=0.2
+    ):
+        rm = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
+        long_task = DbTask(
+            slot_id=1,
+            work_dir=str(tmp_path),
+            run_key=run_key,
+            sleep_seconds=10.0,
+            config=TaskConfig(resources={"db": 1}, heartbeat_timeout_seconds=2),
+        )
+        handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(
+                root=TaskSpec.from_task(long_task),
+                resource_manager_id=rm_id,
+            ),
+            id=f"gooigi-cancel-{run_key}",
+            task_queue=queue,
+        )
+
+        # Wait until the lease is acquired in ResourceManagerWorkflow
+        for _ in range(50):
+            st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
+            if st.leases:
+                break
+            await asyncio.sleep(0.05)
+        assert st.leases
+
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+
+        desc = await handle.describe()
+        assert desc.status == WorkflowExecutionStatus.CANCELED
+
+        # Lease must be released immediately via shielded finally block
+        for _ in range(40):
+            final_state: ResourceState = await rm.query(
+                ResourceManagerWorkflow.get_state
+            )
+            if not final_state.leases:
+                break
+            await asyncio.sleep(0.05)
+        assert final_state.leases == {}

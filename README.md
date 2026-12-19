@@ -21,17 +21,6 @@ Gooigi keeps Luigi's `requires()` / `output()` / `input()` / `run()` mental mode
 
 > **[Watch the Web UI demo (`docs/images/gooigi-demo.mp4`)](docs/images/gooigi-demo.mp4)** — live task progress, dynamic `yield` fan-out, global resource pool contention, and failure stack-trace inspection.
 
-## Install
-
-```bash
-pip install "gooigi[ui]"
-# With cloud storage targets (S3, GCS, Azure via fsspec):
-pip install "gooigi[ui,storage]"
-
-# Or launch the Web UI / CLI directly without installing globally:
-uvx --from "gooigi[ui]" gooigi ui --target-host localhost:7233
-```
-
 ## Example
 
 From [`examples/hockey_stats.py`](examples/hockey_stats.py) — period checkpoints via heartbeats, dynamic `yield` fan-out, cluster-wide resource limits, and cascading version bumps:
@@ -104,12 +93,24 @@ uv run gooigi examples.hockey_stats:PublishNightlyReport --local --ui \
 
 ## Features
 
-- **Typed Dataclass Tasks**: Plain `@dataclass(frozen=True)` tasks with automatic serialization for `date`, `datetime`, `timedelta`, `Path`, `Enum`, `list`/`tuple`/`dict`, nested dataclasses, and `param(significant=False)` for non-identity parameters.
-- **Target-Driven Execution**: `LocalTarget` (atomic temp-sibling writes), `FsspecTarget` (`gooigi[storage]` for S3/GCS/Azure/HDFS), `ExternalTask`, `WrapperTask`, and automatic post-`run()` target verification (`verify_complete=True`).
-- **Dynamic `yield` & First-Class `async def`**: Yield tasks mid-`run()` (sync or `async def`) and receive their outputs directly (`a, b = yield [TaskA(), TaskB()]`), releasing both the worker activity slot and any held resource leases while yielded tasks execute.
-- **Fair Global Resource Leases**: `ResourceManagerWorkflow` enforces cluster-wide concurrency limits (`resources={"stats_api": 2}`) with atomic multi-resource acquisition, FIFO waiter fairness, lease TTLs + renewal, and safe Continue-As-New under contention.
-- **Cascading Merkle Versioning**: Set `TaskConfig(version="2")` on an upstream task to automatically invalidate and recompute downstream targets (including across unversioned intermediates) while untouched branches stay `ALREADY_DONE`.
-- **Production Operations**: `connect_client()` (Temporal Cloud API keys, TLS, mTLS), `gooigi worker` pools with queue routing and graceful shutdown, `schedule_task()` (Temporal Schedules), `run_backfill()`, and a hardened stateless Web UI (`gooigi ui --read-only --allowed-modules ...`).
+- **Typed Dataclass Tasks**: Plain `@dataclass(frozen=True)` tasks with zero `temporalio` imports, automatic stdlib type serialization, and `param(significant=False)`.
+- **Target-Driven Execution**: Atomic `LocalTarget`, cloud storage via `FsspecTarget` (S3, GCS, Azure), `ExternalTask`, `WrapperTask`, and automatic post-run target verification.
+- **Dynamic `yield` & Native `async def`**: Fan out dynamic dependencies mid-`run()` (sync or async) while releasing worker slots and resource leases until they finish.
+- **Global Resource Leases**: Cluster-wide concurrency limits (`resources={"db": 2}`) with atomic multi-resource acquisition, FIFO fairness, and self-healing lease TTLs.
+- **Opt-In Cascading Versioning**: Versioned tasks hash their upstream dependency versions so bumping an upstream task recomputes only affected branches.
+- **Zero-DB Production Ops**: Temporal Cloud/mTLS support, dedicated worker pools (`task_queue="gpu"`), schedules, backfills, and a stateless Web UI.
+
+
+## Install
+
+```bash
+pip install "gooigi[ui]"
+# With cloud storage targets (S3, GCS, Azure via fsspec):
+pip install "gooigi[ui,storage]"
+
+# Or launch the Web UI / CLI directly without installing globally:
+uvx --from "gooigi[ui]" gooigi ui --target-host localhost:7233
+```
 
 ## Quickstart
 
@@ -136,13 +137,7 @@ uv run gooigi ui --target-host localhost:7233 --port 8082
 ## Documentation
 
 - [Getting Started](docs/getting-started.md)
-- [Architecture & Tradeoffs](docs/architecture.md)
+- [Architecture & Tradeoffs](docs/architecture.md) (including [Limitations](docs/architecture.md#limitations))
 - [Production Deployment](docs/guides/production.md)
 - [Migrating from Classic Luigi](docs/migration-from-luigi.md)
 - [CLI Reference](docs/cli.md) & [API Reference](docs/reference.md)
-
-## Known Boundaries
-
-- **Single-DAG history limit (~50k events)**: One `DAGWorkflow` comfortably fits ~1,500–2,500 tasks; split larger backfills across separate workflows with `run_backfill()`.
-- **Single-DAG deduplication**: `_in_flight` deduplicates tasks within one `DAGWorkflow` run, not across two separate concurrent DAG runs targeting overlapping tasks.
-- **Thread-based sync execution (`asyncio.to_thread`)**: `async def` task methods run natively on the worker event loop, while synchronous methods run in worker threads (sharing the GIL and unable to `SIGKILL` hung threads). Scale CPU-bound Python horizontally with multiple worker processes and set explicit I/O timeouts (or use `subprocess.run(..., timeout=...)` for external CLIs).

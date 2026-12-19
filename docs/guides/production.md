@@ -38,9 +38,9 @@ Use `gooigi.connect_client()` in Python — or the shared connection flags on `g
     client = await connect_client(
         "temporal.internal:7233",
         namespace="analytics",
-        tls_client_cert_path="/etc/certs/client.pem",
-        tls_client_key_path="/etc/certs/client.key",
-        tls_root_ca_path="/etc/certs/ca.pem",
+        tls_client_cert="/etc/certs/client.pem",
+        tls_client_key="/etc/certs/client.key",
+        tls_server_root_ca="/etc/certs/ca.pem",
     )
     ```
 
@@ -117,7 +117,7 @@ If you use cascading versioning (`TaskConfig(version=...)`) with a custom `Targe
 ## 4. Tuning `ResourceManagerWorkflow`
 
 - **Syncing capacity on deploy**: Call `ensure_resource_manager(client, capacity=..., sync_capacity=True)` on startup so capacity changes in config apply to an already-running `ResourceManagerWorkflow` without manual UI edits.
-- **Lease TTLs**: Set `lease_ttl_seconds` (default `3600s`) higher than your longest expected task execution, or send periodic `renew` signals for multi-hour jobs. If a workflow is hard-terminated, expired leases are reaped automatically once their TTL elapses.
+- **Lease TTLs & automatic renewal**: Leases default to `lease_ttl_seconds=3600.0` and `DAGWorkflow` automatically sends `renew` signals every `lease_renew_interval_seconds` (default `1200.0` — 20 minutes) while a task is actively running. If a workflow is hard-terminated, expired leases are reaped automatically once their TTL elapses.
 - **Sharding hot pools**: A single `ResourceManagerWorkflow` handles tens of lease operations per second comfortably. If unrelated workloads contend heavily, give them separate `--resource-manager-id` workflows (for example `rm-warehouse` and `rm-ml`).
 
 ## 5. Recurring Schedules & Backfills
@@ -127,20 +127,22 @@ If you use cascading versioning (`TaskConfig(version=...)`) with a custom `Targe
 Use Temporal Schedules instead of external cron daemons:
 
 ```python
-import datetime
 from gooigi import connect_client, schedule_task
-from my_pipelines import DailyRollup
+from my_pipelines import RefreshWarehouse
 
 client = await connect_client()
 await schedule_task(
     client,
-    DailyRollup(date=datetime.date(2026, 1, 15)),
-    schedule_id="daily-rollup-utc",
+    RefreshWarehouse(lookback_hours=24),
+    schedule_id="daily-warehouse-refresh-utc",
     cron_expressions=["0 6 * * *"],
     task_queue="default",
     resource_manager_id="resource-manager",
 )
 ```
+
+!!! note "Static schedule parameters"
+    `schedule_task()` serializes the task's parameters when the schedule is created. For recurring pipelines, use a task that resolves its date/window at runtime (or computes a rolling lookback) rather than hardcoding a single date partition.
 
 ### Bounded-Concurrency Backfills (`run_backfill`)
 
