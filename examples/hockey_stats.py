@@ -8,7 +8,7 @@ goalie Goals Saved Above Expected / GSAx, and standings) while showcasing:
 - Automatic deduplication when two downstream tasks yield the same ``FetchBoxScore``
 - Global logical resource leases (``stats_api``, ``analytics_db``)
 - Heartbeat progress bars and checkpoint/resume across periods
-- Cascading Merkle versioning (``ComputeSkaterXG`` v2)
+- Cascading output versioning via ``Task.fingerprint()`` (``ComputeSkaterXG`` v2)
 - Idempotent re-runs (``ALREADY_DONE``) and partial failure isolation
 
 Run directly with zero external setup::
@@ -271,7 +271,7 @@ class FetchTeamRosters(Task):
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config = TaskConfig(version="1", resources={"stats_api": 1})
+    config = TaskConfig(resources={"stats_api": 1})
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.data_dir}/rosters_{self.season}.json")
@@ -292,7 +292,7 @@ class FetchGameSchedule(Task):
     game_date: datetime.date
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config = TaskConfig(version="1", resources={"stats_api": 1})
+    config = TaskConfig(resources={"stats_api": 1})
 
     def output(self) -> LocalTarget:
         return LocalTarget(
@@ -330,7 +330,6 @@ class FetchBoxScore(Task):
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
     config = TaskConfig(
-        version="1",
         resources={"stats_api": 1},
         max_attempts=3,
         heartbeat_timeout_seconds=10,
@@ -358,11 +357,9 @@ class ComputeSkaterXG(Task):
     game_date: datetime.date
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
+    model_version: str = "2"  # Bumping xG model version cascades via fingerprint()
     step_delay: float = param(default=0.05, significant=False)
-    config = TaskConfig(
-        version="2",  # Bumping xG model version cascades to PublishNightlyReport
-        resources={"analytics_db": 1},
-    )
+    config = TaskConfig(resources={"analytics_db": 1})
 
     def requires(self) -> dict[str, Task]:
         return {
@@ -380,7 +377,7 @@ class ComputeSkaterXG(Task):
 
     def output(self) -> LocalTarget:
         return LocalTarget(
-            f"{self.data_dir}/skater_xg_{self.game_date.isoformat()}.json"
+            f"{self.data_dir}/skater_xg_{self.game_date.isoformat()}_{self.fingerprint()}.json"
         )
 
     def run(self) -> Generator[list[Task], list[LocalTarget], None]:
@@ -417,7 +414,7 @@ class ComputeSkaterXG(Task):
         self.output().write_json(
             {
                 "game_date": self.game_date.isoformat(),
-                "model_version": self.config.version,
+                "model_version": self.model_version,
                 "leaders": skaters,
             }
         )
@@ -432,10 +429,7 @@ class ComputeGoalieMetrics(Task):
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config = TaskConfig(
-        version="1",
-        resources={"analytics_db": 1},
-    )
+    config = TaskConfig(resources={"analytics_db": 1})
 
     def requires(self) -> dict[str, Task]:
         return {
@@ -502,7 +496,6 @@ class BuildStandingsSnapshot(Task):
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config = TaskConfig(version="1")
 
     def requires(self) -> dict[str, Task]:
         return {
@@ -585,7 +578,6 @@ class PublishNightlyReport(Task):
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
     simulate_outage: bool = param(default=False, significant=False)
-    config = TaskConfig(version="1")
 
     def requires(self) -> dict[str, Task]:
         deps: dict[str, Task] = {
@@ -618,7 +610,7 @@ class PublishNightlyReport(Task):
 
     def output(self) -> LocalTarget:
         return LocalTarget(
-            f"{self.data_dir}/nightly_report_{self.game_date.isoformat()}.json"
+            f"{self.data_dir}/nightly_report_{self.game_date.isoformat()}_{self.fingerprint()}.json"
         )
 
     def run(self) -> None:

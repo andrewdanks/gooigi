@@ -21,6 +21,7 @@ from collections.abc import (
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import MISSING, dataclass, field
+import hashlib
 import inspect
 import json
 import os
@@ -130,9 +131,7 @@ class Target(ABC):
     """Abstract base class representing a materialized output of a `Task`.
 
     Subclass `Target` for custom stores (databases, warehouses, APIs) and
-    implement `exists()`. To participate in cascading Merkle versioning
-    (`TaskConfig(version=...)`), also implement `version_matches()` and
-    `record_version()`.
+    implement `exists()`.
     """
 
     @abstractmethod
@@ -141,32 +140,6 @@ class Target(ABC):
 
         Subclasses may implement this as either a regular `def` or an
         `async def` method.
-        """
-
-    def version_matches(self, expected_version: str) -> bool | Awaitable[bool]:
-        """Return `True` if this target exists and matches `expected_version`.
-
-        Fails closed (returns `False`) by default when a `Target` subclass does
-        not implement version metadata tracking so versioned tasks never
-        silently ignore `expected_version`.
-
-        Subclasses may implement this as either a regular `def` or an
-        `async def` method.
-
-        Args:
-            expected_version: Effective Merkle version hash computed by
-                `DAGWorkflow`.
-        """
-        return False
-
-    def record_version(self, version: str) -> Awaitable[None] | None:  # noqa: B027
-        """Persist `version` metadata for this target (optional no-op by default).
-
-        Subclasses may implement this as either a regular `def` or an
-        `async def` method.
-
-        Args:
-            version: Effective Merkle version hash to stamp onto the target.
         """
 
 
@@ -290,7 +263,7 @@ class _AtomicFsspecFile(_AtomicFileProxy):
 
 @dataclass(frozen=True)
 class LocalTarget(Target):
-    """Filesystem-backed `Target` with atomic write helpers and version metadata.
+    """Filesystem-backed `Target` with atomic write helpers.
 
     `open("w")` (and `"wb"`, `"x"`, `"xb"`), `write_text()`, `write_bytes()`,
     `write_json()`, and `temporary_path()` write to a temporary sibling file
@@ -308,31 +281,6 @@ class LocalTarget(Target):
     def exists(self) -> bool:
         """Return `True` if `self.path` exists on the local filesystem."""
         return Path(self.path).exists()
-
-    def meta_path(self) -> Path:
-        """Return the hidden sibling path used to store cascading version metadata."""
-        dest = Path(self.path)
-        return dest.with_name(f".{dest.name}.gooigi-meta.json")
-
-    def version_matches(self, expected_version: str) -> bool:
-        """Return `True` if `self.path` and its version sidecar match `expected_version`."""
-        if not self.exists():
-            return False
-        meta_file = self.meta_path()
-        if not meta_file.exists():
-            return False
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
-        return (
-            isinstance(meta, dict) and meta.get("effective_version") == expected_version
-        )
-
-    def record_version(self, version: str) -> None:
-        """Atomically write `version` into the sibling `.gooigi-meta.json` sidecar."""
-        meta_target = LocalTarget(str(self.meta_path()))
-        meta_target.write_json({"effective_version": version})
 
     @contextmanager
     def temporary_path(self) -> Iterator[Path]:
@@ -485,38 +433,6 @@ class FsspecTarget(Target):
         fs, fs_path = self._fs_and_path()
         return bool(fs.exists(fs_path))
 
-    def meta_path(self) -> str:
-        """Return the sibling metadata URI used for cascading target versioning."""
-        clean = self.path.rstrip("/")
-        if "/" in clean:
-            parent, name = clean.rsplit("/", 1)
-            return f"{parent}/.{name}.gooigi-meta.json"
-        return f".{clean}.gooigi-meta.json"
-
-    def version_matches(self, expected_version: str) -> bool:
-        """Return `True` if this target and its sibling sidecar match `expected_version`."""
-        if not self.exists():
-            return False
-        meta_target = FsspecTarget(
-            self.meta_path(), storage_options=dict(self.storage_options)
-        )
-        if not meta_target.exists():
-            return False
-        try:
-            meta = meta_target.read_json()
-        except (OSError, json.JSONDecodeError):
-            return False
-        return (
-            isinstance(meta, dict) and meta.get("effective_version") == expected_version
-        )
-
-    def record_version(self, version: str) -> None:
-        """Atomically write `version` into the sibling `.gooigi-meta.json` sidecar."""
-        meta_target = FsspecTarget(
-            self.meta_path(), storage_options=dict(self.storage_options)
-        )
-        meta_target.write_json({"effective_version": version})
-
     def open(self, mode: str = "r", **kwargs: Any) -> Any:
         """Open the remote file via `fsspec` with atomic write semantics.
 
@@ -650,18 +566,14 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
-def _targets_complete(target: Any, expected_version: str | None = None) -> bool:
+def _targets_complete(target: Any) -> bool:
     if target is None:
         return False
     targets = list(_iter_targets(target))
     if not targets:
         return False
     for t in targets:
-        res = (
-            t.exists()
-            if expected_version is None
-            else t.version_matches(expected_version)
-        )
+        res = t.exists()
         if inspect.isawaitable(res):
             if inspect.iscoroutine(res):
                 res.close()
@@ -674,34 +586,20 @@ def _targets_complete(target: Any, expected_version: str | None = None) -> bool:
     return True
 
 
-async def _targets_complete_async(
-    target: Any, expected_version: str | None = None
-) -> bool:
+async def _targets_complete_async(target: Any) -> bool:
     if target is None:
         return False
     targets = list(_iter_targets(target))
     if not targets:
         return False
     for t in targets:
-        res = (
-            t.exists()
-            if expected_version is None
-            else t.version_matches(expected_version)
-        )
-        if not bool(await _maybe_await(res)):
+        if not bool(await _maybe_await(t.exists())):
             return False
     return True
 
 
-def _targets_have_async_check(target: Any, expected_version: str | None = None) -> bool:
-    for t in _iter_targets(target):
-        if inspect.iscoroutinefunction(t.exists):
-            return True
-        if expected_version is not None and inspect.iscoroutinefunction(
-            t.version_matches
-        ):
-            return True
-    return False
+def _targets_have_async_check(target: Any) -> bool:
+    return any(inspect.iscoroutinefunction(t.exists) for t in _iter_targets(target))
 
 
 class _FrozenDict(dict[str, int]):
@@ -722,7 +620,7 @@ class _FrozenDict(dict[str, int]):
 
 @dataclass(frozen=True)
 class TaskConfig:
-    """Scheduling, retry, timeout, and versioning policy for a `Task`.
+    """Scheduling, retry, and timeout policy for a `Task`.
 
     Attach a `TaskConfig` to a task class as `config = gooigi.TaskConfig(...)`
     so runtime settings stay separate from task identity parameters.
@@ -734,10 +632,6 @@ class TaskConfig:
         resources: Cluster-wide logical resource units required while `run()`
             executes (e.g. `{"postgres": 1, "gpu": 1}`). Enforced atomically by
             `ResourceManagerWorkflow`.
-        version: Opt-in version string for cascading Merkle invalidation. When
-            set, `DAGWorkflow` hashes `(task_id, version, upstream_versions)`
-            and stamps output targets so bumping an upstream task's version
-            automatically invalidates downstream outputs.
         max_attempts: Maximum attempts for this task's `run()` activity. When
             `None`, inherits the DAG run default (`run_task(..., max_attempts=1)`).
         timeout_seconds: Start-to-close timeout in seconds for `run()`. When
@@ -760,7 +654,6 @@ class TaskConfig:
 
     task_queue: str | None = None
     resources: Mapping[str, int] = field(default_factory=dict)
-    version: str | None = None
     max_attempts: int | None = None
     timeout_seconds: int | None = None
     heartbeat_timeout_seconds: int | None = None
@@ -783,7 +676,6 @@ class TaskConfig:
             (
                 self.task_queue,
                 tuple(sorted(self.resources.items())),
-                self.version,
                 self.max_attempts,
                 self.timeout_seconds,
                 self.heartbeat_timeout_seconds,
@@ -805,8 +697,7 @@ class Task:
     `frozenset`, `dict`, `T | None`, or nested dataclasses).
 
     Override `config` with a `TaskConfig` instance to customize `task_queue`,
-    `resources`, `version`, retries, or timeouts without polluting task
-    parameter names.
+    `resources`, retries, or timeouts without polluting task parameter names.
     """
 
     config: TaskConfig = TaskConfig()
@@ -831,6 +722,89 @@ class Task:
     def output(self) -> TaskOutput:
         """Return the `Target` (or sequence/mapping of `Target`s) produced by this task."""
         return None
+
+    def fingerprint(self, *, length: int = 12) -> str:
+        """Return a deterministic short hash of this task and its upstream `requires()` DAG.
+
+        Combines this task's canonical `TaskSpec.task_id()` (module, class, and
+        significant parameters—such as a `version: str` field) with the
+        fingerprints of all static upstream tasks returned by `requires()`.
+        List/tuple dependencies are order-insensitive, while dict/mapping
+        dependencies preserve key names so swapping named inputs produces a
+        distinct fingerprint. Embed the result in `output()` paths or table
+        names for cascading cache invalidation whenever any upstream parameter
+        or version changes.
+
+        Args:
+            length: Hex digest prefix length between `1` and `64` (default `12`).
+
+        Raises:
+            ValueError: If `length` is out of range or a cycle is detected in
+                `requires()`.
+            TypeError: If this task or any upstream dependency implements
+                `async def requires()`.
+        """
+        if not 1 <= length <= 64:
+            raise ValueError(f"length must be between 1 and 64, got {length}")
+
+        from gooigi.spec import TaskSpec
+
+        memo: dict[str, str] = {}
+        visiting: set[str] = set()
+
+        def _hash_dep_structure(value: Any) -> Any:
+            if value is None:
+                return None
+            if isinstance(value, Task):
+                return _compute(value)
+            if isinstance(value, (list, tuple)):
+                deduped: dict[str, Any] = {}
+                for item in value:
+                    hashed = _hash_dep_structure(item)
+                    key = json.dumps(hashed, sort_keys=True, separators=(",", ":"))
+                    deduped[key] = hashed
+                return [deduped[k] for k in sorted(deduped)]
+            if isinstance(value, Mapping):
+                return {str(k): _hash_dep_structure(v) for k, v in value.items()}
+            raise TypeError(
+                "Expected Task, Sequence[Task], Mapping[str, Task], or None; "
+                f"got {type(value).__name__}"
+            )
+
+        def _compute(task: Task) -> str:
+            tid = TaskSpec.from_task(task).task_id()
+            if tid in memo:
+                return memo[tid]
+            if tid in visiting:
+                raise ValueError(f"Cycle detected while fingerprinting {tid}")
+            visiting.add(tid)
+            try:
+                deps = task.requires()
+                if inspect.isawaitable(deps):
+                    if inspect.iscoroutine(deps):
+                        deps.close()
+                    raise TypeError(
+                        f"{type(task).__name__}.requires() is async; "
+                        "Task.fingerprint() only supports synchronous requires()"
+                    )
+                if deps is None:
+                    dep_repr: Any = []
+                elif isinstance(deps, Task):
+                    dep_repr = [_compute(deps)]
+                else:
+                    dep_repr = _hash_dep_structure(deps)
+                payload = json.dumps(
+                    {"task_id": tid, "deps": dep_repr},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                memo[tid] = digest
+                return digest
+            finally:
+                visiting.discard(tid)
+
+        return _compute(self)[:length]
 
     def input(self) -> Any:
         """Return the `output()`(s) of `self.requires()`, preserving structure.
@@ -860,36 +834,6 @@ class Task:
         May be overridden as either a synchronous `def` or an `async def` method.
         """
         return _targets_complete(self.output())
-
-    def complete_for_version(
-        self, expected_version: str | None
-    ) -> bool | Awaitable[bool]:
-        """Return `True` if outputs exist and match `expected_version`.
-
-        Args:
-            expected_version: Effective Merkle version hash, or `None` for
-                unversioned completion checks.
-        """
-        if expected_version is None:
-            return self.complete()
-        return _targets_complete(self.output(), expected_version=expected_version)
-
-    def record_output_version(self, version: str) -> Awaitable[None] | None:
-        """Stamp `version` metadata onto all declared output targets.
-
-        Args:
-            version: Effective Merkle version hash to record.
-        """
-        for target in _iter_targets(self.output()):
-            res = target.record_version(version)
-            if inspect.isawaitable(res):
-                if inspect.iscoroutine(res):
-                    res.close()
-                raise TypeError(
-                    f"{type(target).__name__}.record_version() is async; "
-                    "await it via Gooigi's async execution path"
-                )
-        return None
 
     def set_status_message(self, message: str) -> None:
         """Report a live status message surfaced via Temporal Activity Heartbeats.
@@ -1000,20 +944,6 @@ class WrapperTask(Task):
 
     def output(self) -> TaskOutput:
         return None
-
-    def complete_for_version(
-        self, expected_version: str | None
-    ) -> bool | Awaitable[bool]:
-        """Delegate unversioned checks to `complete()`; versioned checks traverse deps.
-
-        A `WrapperTask` has no output target of its own to store a version
-        sidecar, so when cascading versioning is active (`expected_version` is
-        not `None`), returning `False` causes `DAGWorkflow` to inspect and
-        prune each upstream task against its own Merkle `effective_version`.
-        """
-        if expected_version is None:
-            return self.complete()
-        return False
 
     def complete(self) -> bool | Awaitable[bool]:
         deps = self.requires()

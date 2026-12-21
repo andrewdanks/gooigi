@@ -6,8 +6,6 @@ import asyncio
 import contextlib
 from dataclasses import dataclass
 from datetime import timedelta
-import hashlib
-import json
 from typing import Any
 
 from temporalio import workflow
@@ -125,11 +123,6 @@ class DAGWorkflow:
 
     * **Backward traversal with pruning**: skips upstream work if `complete()`
       is `True`.
-    * **Cascading target versioning**: when a task sets `version`, computes a
-      deterministic Merkle hash over `(task_id, version, upstream_versions)`
-      (propagating through unversioned intermediates) so bumping an upstream
-      task's version automatically invalidates downstream outputs while leaving
-      untouched branches `ALREADY_DONE`.
     * **Diamond deduplication**: shared upstream tasks run at most once per DAG
       run.
     * **Dynamic dependencies**: tasks may `yield` new dependencies mid-`run()`;
@@ -166,9 +159,6 @@ class DAGWorkflow:
         self._finished_at: dict[str, str] = {}
         self._requires_cache: dict[str, list[TaskSpec]] = {}
         self._requires_in_flight: dict[str, asyncio.Task[list[TaskSpec]]] = {}
-        self._version_in_flight: dict[str, asyncio.Task[str | None]] = {}
-        self._effective_versions: dict[str, str | None] = {}
-        self._executed_versions: dict[str, str | None] = {}
         self._resource_manager_id: str | None = config.resource_manager_id
         self._max_attempts: int = config.max_attempts
         self._check_max_attempts: int = max(1, config.check_max_attempts)
@@ -224,9 +214,20 @@ class DAGWorkflow:
         """Execute the DAG rooted at `config.root` and return its `ExecutionSummary`."""
         if config.resolve_root_spec:
             try:
+                override_queue = (
+                    config.root_config_override.get("task_queue")
+                    if isinstance(config.root_config_override, dict)
+                    else None
+                )
+                resolve_queue = (
+                    override_queue.strip()
+                    if isinstance(override_queue, str) and override_queue.strip()
+                    else self._task_queue_for(self._effective_root)
+                )
                 resolved: TaskSpec = await workflow.execute_activity(
                     "resolve_spec",
                     args=[self._effective_root, config.root_config_override],
+                    task_queue=resolve_queue,
                     start_to_close_timeout=timedelta(seconds=60),
                     retry_policy=RetryPolicy(maximum_attempts=self._check_max_attempts),
                     result_type=TaskSpec,
@@ -344,96 +345,14 @@ class DAGWorkflow:
         self._requires_in_flight.pop(task_id, None)
         return deps
 
-    async def _resolve_effective_version(
-        self,
-        spec: TaskSpec,
-        visiting: set[str] | None = None,
-        *,
-        traverse_unversioned: bool = False,
-    ) -> str | None:
-        """Compute deterministic Merkle version hash across static upstream deps."""
-        task_id = spec.task_id()
-        if task_id in self._effective_versions:
-            cached = self._effective_versions[task_id]
-            if cached is not None or not traverse_unversioned:
-                return cached
-
-        if spec.config.version is None and not traverse_unversioned:
-            self._effective_versions[task_id] = None
-            return None
-
-        active = set(visiting or ())
-        if task_id in active:
-            raise ValueError(f"Cycle detected while resolving version for {task_id}")
-        active.add(task_id)
-
-        in_flight = self._version_in_flight.get(task_id)
-        if in_flight is not None:
-            return await in_flight
-
-        async def _compute() -> str | None:
-            deps = await self._fetch_requires(spec)
-            dep_versions: list[tuple[str, str | None]] = []
-            if deps:
-                resolved = await asyncio.gather(
-                    *(
-                        self._resolve_effective_version(
-                            d, active, traverse_unversioned=True
-                        )
-                        for d in deps
-                    )
-                )
-                dep_versions = [
-                    (d.task_id(), v) for d, v in zip(deps, resolved, strict=True)
-                ]
-
-            if spec.config.version is None and all(v is None for _, v in dep_versions):
-                self._effective_versions[task_id] = None
-                return None
-
-            payload = {
-                "task_id": task_id,
-                "version": spec.config.version,
-                "deps": sorted(dep_versions),
-            }
-            digest = hashlib.sha256(
-                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
-                    "utf-8"
-                )
-            ).hexdigest()[:16]
-            self._effective_versions[task_id] = digest
-            return digest
-
-        task = asyncio.create_task(_compute())
-        self._version_in_flight[task_id] = task
-        try:
-            return await task
-        finally:
-            if self._version_in_flight.get(task_id) is task:
-                self._version_in_flight.pop(task_id, None)
-
     def _ensure(self, spec: TaskSpec) -> asyncio.Task[bool]:
         """Schedule `spec` once and return its shared `asyncio.Task` handle."""
         task_id = spec.task_id()
-        desired_version = self._effective_versions.get(task_id)
         if task_id in self._in_flight:
-            if (
-                desired_version is not None
-                and self._executed_versions.get(task_id) is None
-            ):
-                prev_task = self._in_flight[task_id]
-                self._executed_versions[task_id] = desired_version
-
-                async def _rerun_versioned() -> bool:
-                    await prev_task
-                    return await self._execute_task(spec)
-
-                self._in_flight[task_id] = asyncio.create_task(_rerun_versioned())
             return self._in_flight[task_id]
 
         self._specs[task_id] = spec
         self._labels[task_id] = spec.display_name()
-        self._executed_versions[task_id] = desired_version
         self._set_outcome(task_id, TaskStatus.PENDING)
         self._in_flight[task_id] = asyncio.create_task(self._execute_task(spec))
         return self._in_flight[task_id]
@@ -504,36 +423,15 @@ class DAGWorkflow:
         )
         return retry_policy, task_timeout_seconds, task_heartbeat_timeout_seconds
 
-    async def _resolve_version_or_fail(self, spec: TaskSpec) -> tuple[bool, str | None]:
-        """Resolve cascading Merkle version for `spec`, returning `(ok, effective_version)`."""
-        task_id = spec.task_id()
-        effective_version: str | None = self._effective_versions.get(task_id)
-        if effective_version is None and spec.config.version is not None:
-            try:
-                effective_version = await self._resolve_effective_version(spec)
-            except ActivityError as err:
-                return (
-                    self._fail_from_activity_error(
-                        task_id, "requires() failed while resolving version", err
-                    ),
-                    None,
-                )
-            except ValueError as err:
-                workflow.logger.warning("%s", err)
-                self._set_outcome(task_id, TaskStatus.FAILED, str(err))
-                return False, None
-        self._executed_versions[task_id] = effective_version
-        return True, effective_version
-
     async def _check_complete_or_fail(
-        self, spec: TaskSpec, effective_version: str | None, run_queue: str
+        self, spec: TaskSpec, run_queue: str
     ) -> tuple[bool, bool]:
         """Run `is_complete` activity, returning `(ok, is_already_complete)`."""
         task_id = spec.task_id()
         try:
             is_complete: bool = await workflow.execute_activity(
                 "is_complete",
-                args=[spec, effective_version],
+                spec,
                 task_queue=run_queue,
                 start_to_close_timeout=timedelta(seconds=60),
                 retry_policy=RetryPolicy(maximum_attempts=self._check_max_attempts),
@@ -575,7 +473,6 @@ class DAGWorkflow:
         self,
         spec: TaskSpec,
         *,
-        effective_version: str | None,
         run_queue: str,
         run_retry_policy: RetryPolicy,
         task_timeout_seconds: int,
@@ -635,7 +532,7 @@ class DAGWorkflow:
 
             run_handle = workflow.start_activity(
                 "run",
-                args=[spec, effective_version, resolved_dep_ids, prior_progress],
+                args=[spec, resolved_dep_ids, prior_progress],
                 activity_id=f"run:{task_id}{wave_suffix}",
                 task_queue=run_queue,
                 start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
@@ -729,17 +626,10 @@ class DAGWorkflow:
             task_heartbeat_timeout_seconds,
         ) = self._build_run_execution_policy(spec)
 
-        # 0. Compute cascading Merkle version hash when versioned.
-        ok, effective_version = await self._resolve_version_or_fail(spec)
-        if not ok:
-            return False
-
         run_queue = self._task_queue_for(spec)
 
         # 1. Backward pruning: skip upstream traversal if already complete.
-        ok, is_complete = await self._check_complete_or_fail(
-            spec, effective_version, run_queue
-        )
+        ok, is_complete = await self._check_complete_or_fail(spec, run_queue)
         if not ok:
             return False
         if is_complete:
@@ -771,7 +661,6 @@ class DAGWorkflow:
         while True:
             run_result = await self._run_activity_wave(
                 spec,
-                effective_version=effective_version,
                 run_queue=run_queue,
                 run_retry_policy=run_retry_policy,
                 task_timeout_seconds=task_timeout_seconds,
@@ -838,8 +727,6 @@ class DAGWorkflow:
                     error_traceback=self._error_tracebacks.get(tid),
                     task_queue=effective_queue,
                     resources=dict(spec.config.resources),
-                    version=spec.config.version,
-                    effective_version=self._effective_versions.get(tid),
                     started_at=self._started_at.get(tid),
                     finished_at=self._finished_at.get(tid),
                     is_dynamic=tid in self._dynamic_tasks,

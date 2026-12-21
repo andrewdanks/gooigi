@@ -500,7 +500,6 @@ def copy_task_config(cfg: TaskConfig) -> TaskConfig:
     return TaskConfig(
         task_queue=cfg.task_queue,
         resources=dict(cfg.resources),
-        version=cfg.version,
         max_attempts=cfg.max_attempts,
         timeout_seconds=cfg.timeout_seconds,
         heartbeat_timeout_seconds=cfg.heartbeat_timeout_seconds,
@@ -556,7 +555,6 @@ _ALLOWED_CONFIG_OVERRIDE_KEYS = frozenset(
     {
         "task_queue",
         "resources",
-        "version",
         "max_attempts",
         "timeout_seconds",
         "heartbeat_timeout_seconds",
@@ -674,11 +672,9 @@ def apply_task_config_override(
     else:
         resolved_queue = defaults.task_queue
 
-    raw_version = raw.get("version", defaults.version)
     return TaskConfig(
         task_queue=resolved_queue,
         resources=resources,
-        version=str(raw_version) if raw_version is not None else None,
         max_attempts=raw_max_attempts,
         timeout_seconds=raw_timeout,
         heartbeat_timeout_seconds=raw_hb,

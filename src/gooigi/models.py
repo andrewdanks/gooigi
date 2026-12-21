@@ -74,8 +74,6 @@ class TaskNodeSnapshot:
         error_traceback: Formatted Python traceback chain, if available.
         task_queue: Effective Temporal task queue used for the task.
         resources: Logical resource units declared on `TaskConfig.resources`.
-        version: Task's own declared `TaskConfig.version`, if set.
-        effective_version: Computed cascading Merkle version hash, if active.
         started_at: ISO-8601 UTC timestamp when the task entered `RUNNING`.
         finished_at: ISO-8601 UTC timestamp when the task reached a terminal status.
         is_dynamic: `True` if the task was discovered via dynamic `yield`.
@@ -91,8 +89,6 @@ class TaskNodeSnapshot:
     error_traceback: str | None = None
     task_queue: str = "default"
     resources: dict[str, int] = field(default_factory=dict)
-    version: str | None = None
-    effective_version: str | None = None
     started_at: str | None = None
     finished_at: str | None = None
     is_dynamic: bool = False

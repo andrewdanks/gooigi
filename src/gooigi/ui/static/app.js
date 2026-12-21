@@ -891,7 +891,6 @@ async function inspectTriggerTask({ preserveParams = false } = {}) {
       if (cfg.resources && Object.keys(cfg.resources).length) {
         cfgChips.push(`<span class="mini-tag">resources: ${esc(JSON.stringify(cfg.resources))}</span>`);
       }
-      if (cfg.version) cfgChips.push(`<span class="mini-tag">v${esc(cfg.version)}</span>`);
       if (cfg.task_queue && cfg.task_queue !== 'default') {
         cfgChips.push(`<span class="mini-tag">queue:${esc(cfg.task_queue)}</span>`);
       }
@@ -1186,9 +1185,6 @@ function renderGraph(autoFit = false) {
     if (live && live.attempt > 1) {
       tags.push(`<span class="mini-tag wait">try ${live.attempt}</span>`);
     }
-    if (n.version) {
-      tags.push(`<span class="mini-tag">v${esc(n.version)}</span>`);
-    }
 
     let bottomHtml = '';
     if (n.status === 'RUNNING') {
@@ -1357,7 +1353,7 @@ function renderTaskTable() {
 
   const tbody = document.getElementById('taskTableBody');
   if (!nodes.length) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:24px;">No matching tasks.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:24px;">No matching tasks.</td></tr>`;
     return;
   }
 
@@ -1390,7 +1386,6 @@ function renderTaskTable() {
     }
 
     const resEntries = Object.entries(n.resources || {}).map(([k, v]) => `<span class="mini-tag">${esc(k)}:${v}</span>`).join(' ');
-    const verHtml = n.version ? `<span class="mini-tag">v${esc(n.version)}${n.effective_version ? ` · ${esc(n.effective_version.slice(0,8))}` : ''}</span>` : '—';
 
     return `
       <tr class="${n.task_id === state.selectedTaskId ? 'selected' : ''}" data-task-id="${esc(n.task_id)}">
@@ -1401,7 +1396,6 @@ function renderTaskTable() {
         <td><span class="badge badge-${esc(n.status)}">${esc(n.status)}</span></td>
         <td>${progHtml}</td>
         <td>${resEntries} <span class="mini-tag">${esc(n.task_queue)}</span></td>
-        <td>${verHtml}</td>
         <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${n.started_at ? formatDuration(n.started_at, n.finished_at) : '—'}</td>
       </tr>
     `;
@@ -1556,8 +1550,6 @@ function renderInspector() {
           <span class="kv-key">module</span><span class="kv-val">${esc(n.module || '—')}</span>
           <span class="kv-key">task_queue</span><span class="kv-val">${esc(n.task_queue)}</span>
           <span class="kv-key">resources</span><span class="kv-val">${Object.keys(n.resources || {}).length ? esc(JSON.stringify(n.resources)) : 'none'}</span>
-          <span class="kv-key">version</span><span class="kv-val">${n.version ? esc(n.version) : 'unversioned'}</span>
-          ${n.effective_version ? `<span class="kv-key">merkle_hash</span><span class="kv-val">${esc(n.effective_version)}</span>` : ''}
           <span class="kv-key">duration</span><span class="kv-val">${n.started_at ? formatDuration(n.started_at, n.finished_at) : '—'}</span>
         </div>
       </div>

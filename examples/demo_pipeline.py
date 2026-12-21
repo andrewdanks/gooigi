@@ -5,7 +5,7 @@
 3. Global logical resources (``{"db": 2}``) enforced by ``ResourceManagerWorkflow``.
 4. Fault isolation & Luigi's nostalgic ASCII execution summary box.
 5. Per-task retries + checkpoint resumption from Temporal Heartbeat details.
-6. Cascading Merkle-hashed target versioning (invalidating only affected branches).
+6. Cascading target versioning via ``Task.fingerprint()`` (invalidating only affected branches).
 
 Run directly with zero external infrastructure (ephemeral local server)::
 
@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import datetime
 from pathlib import Path
 import tempfile
@@ -245,33 +245,28 @@ class ResumableBatchJob(Task):
 
 
 # ---------------------------------------------------------------------------
-# 5. Cascading Merkle-Hashed Target Versioning
+# 5. Cascading Target Versioning via Task.fingerprint()
 # ---------------------------------------------------------------------------
-
-_SCHEMA_VERSION = "1"
 
 
 @dataclass(frozen=True)
 class VersionedExtract(Task):
     work_dir: str
-    config: TaskConfig = field(
-        default_factory=lambda: TaskConfig(version=_SCHEMA_VERSION)
-    )
+    schema_version: str = "1"
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/ver_extract.json")
+        return LocalTarget(f"{self.work_dir}/ver_extract_{self.fingerprint()}.json")
 
     def run(self) -> None:
-        self.output().write_json({"schema": self.config.version})
+        self.output().write_json({"schema": self.schema_version})
 
 
 @dataclass(frozen=True)
 class StableReference(Task):
     work_dir: str
-    config = TaskConfig(version="1")
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/ver_reference.json")
+        return LocalTarget(f"{self.work_dir}/ver_reference_{self.fingerprint()}.json")
 
     def run(self) -> None:
         self.output().write_json({"ref": "v1"})
@@ -280,16 +275,18 @@ class StableReference(Task):
 @dataclass(frozen=True)
 class VersionedSummary(Task):
     work_dir: str
-    config = TaskConfig(version="1")
+    extract_version: str = "1"
 
     def requires(self) -> dict[str, Task]:
         return {
-            "extract": VersionedExtract(work_dir=self.work_dir),
+            "extract": VersionedExtract(
+                work_dir=self.work_dir, schema_version=self.extract_version
+            ),
             "reference": StableReference(work_dir=self.work_dir),
         }
 
     def output(self) -> LocalTarget:
-        return LocalTarget(f"{self.work_dir}/ver_summary.json")
+        return LocalTarget(f"{self.work_dir}/ver_summary_{self.fingerprint()}.json")
 
     def run(self) -> None:
         inputs = self.input()
@@ -365,20 +362,18 @@ async def _run_demos(
         print(
             "\n--- Demo 5: Cascading target versioning (v1 -> bump extract to v2) ---"
         )
-        global _SCHEMA_VERSION
-        _SCHEMA_VERSION = "1"
-        ver_root = VersionedSummary(work_dir=work_dir)
-        summary5a = await run_task(client, ver_root, task_queue=task_queue)
+        ver_v1 = VersionedSummary(work_dir=work_dir, extract_version="1")
+        summary5a = await run_task(client, ver_v1, task_queue=task_queue)
         print("Initial v1 run:")
         print(summary5a.format_ascii())
 
-        _SCHEMA_VERSION = "2"
-        summary5b = await run_task(client, ver_root, task_queue=task_queue)
+        ver_v2 = VersionedSummary(work_dir=work_dir, extract_version="2")
+        summary5b = await run_task(client, ver_v2, task_queue=task_queue)
         print(
             "After bumping VersionedExtract to v2 (StableReference stays ALREADY_DONE):"
         )
         print(summary5b.format_ascii())
-        print(f"Versioned output: {ver_root.output().read_json()}")
+        print(f"Versioned output: {ver_v2.output().read_json()}")
 
 
 def _parse_args() -> argparse.Namespace:

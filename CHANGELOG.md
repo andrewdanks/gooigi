@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `Task.fingerprint(length=12)`: pure-Python SHA-256 hash of a task's `task_id()` and its static `requires()` subgraph for cascading target invalidation via output paths or table names.
+
+### Removed
+- Sidecar-based target versioning (`TaskConfig.version`, `Target.version_matches()`, `Target.record_version()`, `LocalTarget.meta_path()`, `FsspecTarget.meta_path()`, `Task.complete_for_version()`, `Task.record_output_version()`, `UnversionedTargetError`, and workflow-level Merkle version resolution). Use `Task.fingerprint()` in `output()` instead.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

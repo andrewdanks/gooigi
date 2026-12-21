@@ -30,10 +30,8 @@ from gooigi.task import (
     _UNSET,
     ProgressReaderCallback,
     ProgressUpdateCallback,
-    Target,
     Task,
     WrapperTask,
-    _iter_targets,
     _maybe_await,
     _targets_complete,
     _targets_complete_async,
@@ -90,76 +88,20 @@ def _normalize_tasks(value: Any) -> list[TaskSpec]:
 
 async def _check_task_complete(
     task: Task,
-    effective_version: str | None = None,
     *,
     executor: Executor | None = None,
 ) -> bool:
     """Evaluate completion for `task`, supporting both sync and async overrides."""
-    if type(task).complete_for_version is not Task.complete_for_version:
-        if inspect.iscoroutinefunction(task.complete_for_version):
-            return bool(await task.complete_for_version(effective_version))
-        res = await _run_sync(executor, task.complete_for_version, effective_version)
-        return bool(await _maybe_await(res))
-
-    if effective_version is None and type(task).complete is not Task.complete:
+    if type(task).complete is not Task.complete:
         if inspect.iscoroutinefunction(task.complete):
             return bool(await task.complete())
         res = await _run_sync(executor, task.complete)
         return bool(await _maybe_await(res))
 
     output = await _run_sync(executor, task.output)
-    if _targets_have_async_check(output, effective_version):
-        return await _targets_complete_async(output, effective_version)
-    return await _run_sync(executor, _targets_complete, output, effective_version)
-
-
-def _ensure_targets_support_versioning(
-    task: Task, output: Any, spec: TaskSpec, effective_version: str
-) -> None:
-    """Fail fast with a clear error if a versioned task uses an unversioned custom Target."""
-    if (
-        type(task).complete_for_version is not Task.complete_for_version
-        or type(task).record_output_version is not Task.record_output_version
-    ):
-        return
-    for target in _iter_targets(output):
-        target_cls = type(target)
-        missing_match = target_cls.version_matches is Target.version_matches
-        missing_record = target_cls.record_version is Target.record_version
-        if missing_match or missing_record:
-            raise ApplicationError(
-                f"Task {spec.display_name()} has effective_version {effective_version!r}, "
-                f"but output target {target_cls.__name__} does not implement "
-                "version_matches() and record_version(). Implement both methods on "
-                f"{target_cls.__name__} (or use LocalTarget/FsspecTarget), or override "
-                "complete_for_version()/record_output_version() on the task.",
-                type="UnversionedTargetError",
-                non_retryable=True,
-            )
-
-
-async def _record_task_output_version(
-    task: Task,
-    version: str,
-    *,
-    executor: Executor | None = None,
-) -> None:
-    """Record `version` metadata onto outputs, supporting sync and async targets."""
-    if type(task).record_output_version is not Task.record_output_version:
-        if inspect.iscoroutinefunction(task.record_output_version):
-            await task.record_output_version(version)
-            return
-        res = await _run_sync(executor, task.record_output_version, version)
-        await _maybe_await(res)
-        return
-
-    output = await _run_sync(executor, task.output)
-    for target in _iter_targets(output):
-        if inspect.iscoroutinefunction(target.record_version):
-            await target.record_version(version)
-        else:
-            res = await _run_sync(executor, target.record_version, version)
-            await _maybe_await(res)
+    if _targets_have_async_check(output):
+        return await _targets_complete_async(output)
+    return await _run_sync(executor, _targets_complete, output)
 
 
 def _advance_generator(gen: Generator[Any, Any, Any], send_value: Any) -> Any:
@@ -360,58 +302,27 @@ class GooigiActivities:
             )
         return RunResult(done=True)
 
-    async def _verify_and_record_output(
+    async def _verify_output(
         self,
         task: Task,
         spec: TaskSpec,
-        effective_version: str | None,
     ) -> None:
-        """Verify declared outputs exist and stamp cascading version metadata."""
+        """Verify declared outputs (or custom complete()) after run() finishes."""
         declared_output = await _run_sync(self._executor, task.output)
         has_custom_complete = type(task).complete is not Task.complete
-        has_custom_version_check = (
-            type(task).complete_for_version is not Task.complete_for_version
-        )
         should_verify = (
             spec.config.verify_complete
             and not isinstance(task, WrapperTask)
-            and (
-                declared_output is not None
-                or has_custom_complete
-                or has_custom_version_check
-            )
+            and (declared_output is not None or has_custom_complete)
         )
-        incomplete_detail = (
-            "its output target is not complete."
-            if declared_output is not None
-            else "complete() still returned False."
-        )
-
-        # Verify outputs exist BEFORE writing version sidecars so a task that
-        # forgot to write its output never leaves orphan metadata behind.
-        if (
-            should_verify
-            and not has_custom_version_check
-            and not await _check_task_complete(task, None, executor=self._executor)
-        ):
-            raise ApplicationError(
-                f"Task {spec.display_name()} finished run() but {incomplete_detail}",
-                type="IncompleteTargetError",
-                non_retryable=True,
+        if not should_verify:
+            return
+        if not await _check_task_complete(task, executor=self._executor):
+            incomplete_detail = (
+                "its output target is not complete."
+                if declared_output is not None
+                else "complete() still returned False."
             )
-
-        if effective_version is not None:
-            await _record_task_output_version(
-                task, effective_version, executor=self._executor
-            )
-
-        if (
-            should_verify
-            and (effective_version is not None or has_custom_version_check)
-            and not await _check_task_complete(
-                task, effective_version, executor=self._executor
-            )
-        ):
             raise ApplicationError(
                 f"Task {spec.display_name()} finished run() but {incomplete_detail}",
                 type="IncompleteTargetError",
@@ -441,16 +352,12 @@ class GooigiActivities:
         return resolved
 
     @activity.defn
-    async def is_complete(
-        self, spec: TaskSpec, effective_version: str | None = None
-    ) -> bool:
-        """Check whether `spec` is already complete (and matches `effective_version`)."""
+    async def is_complete(self, spec: TaskSpec) -> bool:
+        """Check whether `spec` is already complete."""
         self._ensure_module_allowed(spec)
         started = time.monotonic()
         task = await _run_sync(self._executor, spec.instantiate)
-        result = await _check_task_complete(
-            task, effective_version, executor=self._executor
-        )
+        result = await _check_task_complete(task, executor=self._executor)
         _logger.debug(
             "is_complete task_id=%s complete=%s duration_s=%.3f",
             spec.task_id(),
@@ -484,11 +391,10 @@ class GooigiActivities:
     async def run(
         self,
         spec: TaskSpec,
-        effective_version: str | None = None,
         resolved_dep_ids: list[str] | None = None,
         prior_progress: dict[str, Any] | None = None,
     ) -> RunResult:
-        """Execute `task.run()` with sync/async, dynamic `yield`, checkpoint, and versioning support."""
+        """Execute `task.run()` with sync/async, dynamic `yield`, and checkpoint support."""
         self._ensure_module_allowed(spec)
         started = time.monotonic()
         info = activity.info()
@@ -501,13 +407,7 @@ class GooigiActivities:
             info.task_queue,
         )
         task = await _run_sync(self._executor, spec.instantiate)
-        if effective_version is not None:
-            initial_output = await _run_sync(self._executor, task.output)
-            _ensure_targets_support_versioning(
-                task, initial_output, spec, effective_version
-            )
-
-        if await _check_task_complete(task, effective_version, executor=self._executor):
+        if await _check_task_complete(task, executor=self._executor):
             _logger.info(
                 "Task skipped (already complete) task_id=%s workflow_id=%s duration_s=%.3f",
                 task_id,
@@ -539,7 +439,7 @@ class GooigiActivities:
                 )
 
             if run_result.done:
-                await self._verify_and_record_output(task, spec, effective_version)
+                await self._verify_output(task, spec)
 
             elapsed = time.monotonic() - started
             if run_result.done:

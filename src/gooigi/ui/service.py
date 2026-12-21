@@ -211,9 +211,6 @@ def _parse_spec_dict(raw: Any) -> TaskSpec | None:
             resources={k: int(v) for k, v in res_raw.items()}
             if isinstance(res_raw, Mapping)
             else {},
-            version=str(cfg_raw["version"])
-            if cfg_raw.get("version") is not None
-            else None,
             max_attempts=int(cfg_raw["max_attempts"])
             if cfg_raw.get("max_attempts") is not None
             else None,
@@ -313,8 +310,6 @@ def _overlay_summary_onto_snapshot(
                 error_traceback=existing.error_traceback,
                 task_queue=existing.task_queue,
                 resources=dict(existing.resources),
-                version=existing.version,
-                effective_version=existing.effective_version,
                 started_at=existing.started_at,
                 finished_at=existing.finished_at,
                 is_dynamic=existing.is_dynamic,
@@ -359,8 +354,6 @@ def _coerce_snapshot(raw: Any) -> DAGSnapshot:
                 error_traceback=item.get("error_traceback"),
                 task_queue=item.get("task_queue", "default"),
                 resources=dict(item.get("resources", {})),
-                version=item.get("version"),
-                effective_version=item.get("effective_version"),
                 started_at=item.get("started_at"),
                 finished_at=item.get("finished_at"),
                 is_dynamic=bool(item.get("is_dynamic", False)),
@@ -592,7 +585,6 @@ class GooigiInspector:
         statuses: dict[str, TaskStatus] = {}
         errors: dict[str, str | None] = {}
         error_tracebacks: dict[str, str | None] = {}
-        effective_versions: dict[str, str | None] = {}
         run_queues: dict[str, str] = {}
         started_at: dict[str, str] = {}
         finished_at: dict[str, str] = {}
@@ -640,8 +632,6 @@ class GooigiInspector:
                 if spec is None:
                     continue
                 tid = _register_spec(spec)
-                if len(args) > 1 and isinstance(args[1], str):
-                    effective_versions[tid] = args[1]
 
                 if act_type in _REQUIRES_ACTIVITY_TYPES:
                     scheduled_requires[ev.event_id] = tid
@@ -850,8 +840,6 @@ class GooigiInspector:
                     error_traceback=error_tracebacks.get(tid),
                     task_queue=queue,
                     resources=dict(spec_opt.config.resources),
-                    version=spec_opt.config.version,
-                    effective_version=effective_versions.get(tid),
                     started_at=started_at.get(tid),
                     finished_at=finished_at.get(tid),
                     is_dynamic=tid in dynamic_tasks,
@@ -871,7 +859,6 @@ class GooigiInspector:
                     error=err,
                     error_traceback=error_tracebacks.get(tid),
                     task_queue=run_queues.get(tid, default_task_queue),
-                    effective_version=effective_versions.get(tid),
                     started_at=started_at.get(tid),
                     finished_at=finished_at.get(tid),
                     is_dynamic=tid in dynamic_tasks,
@@ -1140,8 +1127,6 @@ class GooigiInspector:
                 "error_traceback": node.error_traceback,
                 "task_queue": node.task_queue,
                 "resources": node.resources,
-                "version": node.version,
-                "effective_version": node.effective_version,
                 "started_at": node.started_at,
                 "finished_at": node.finished_at,
                 "is_dynamic": node.is_dynamic,
@@ -1478,6 +1463,13 @@ class GooigiInspector:
         lease_renew_interval_seconds = (
             float(raw_lease_renew) if raw_lease_renew is not None else None
         )
+        resolve_root_spec = bool(started_cfg.get("resolve_root_spec", False))
+        raw_root_cfg_override = started_cfg.get("root_config_override")
+        root_config_override = (
+            dict(raw_root_cfg_override)
+            if isinstance(raw_root_cfg_override, Mapping)
+            else None
+        )
 
         dag_input = DAGRunInput(
             root=root_spec,
@@ -1500,6 +1492,8 @@ class GooigiInspector:
             ),
             logical_date_param=None,
             logical_date_format=logical_date_format,
+            resolve_root_spec=resolve_root_spec,
+            root_config_override=root_config_override,
         )
         target_queue = (task_queue_override or desc.task_queue or "default").strip()
         new_wf_id, new_run_id = await self._start_dag_workflow(
@@ -1744,7 +1738,6 @@ def _extract_default_task_config(task_cls: type[Task]) -> dict[str, Any]:
     return {
         "task_queue": cfg.task_queue,
         "resources": dict(cfg.resources),
-        "version": cfg.version,
         "max_attempts": cfg.max_attempts,
         "timeout_seconds": cfg.timeout_seconds,
         "heartbeat_timeout_seconds": cfg.heartbeat_timeout_seconds,

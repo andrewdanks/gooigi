@@ -9,7 +9,8 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 import threading
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 import httpx
@@ -29,7 +30,7 @@ from gooigi import (
     run_task,
 )
 from gooigi.cli import build_ui_parser, main
-from gooigi.ui import create_ui_app
+from gooigi.ui import create_ui_app, create_ui_app_from_config
 
 _GATES: dict[str, threading.Event] = {}
 _REACHED: dict[str, threading.Event] = {}
@@ -47,7 +48,6 @@ def _reached(key: str) -> threading.Event:
 class UiLeafTask(Task):
     name: str
     work_dir: str
-    config: TaskConfig = field(default_factory=lambda: TaskConfig(version="1"))
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/leaf_{self.name}.txt")
@@ -71,7 +71,6 @@ class UiDynamicChild(Task):
 @dataclass(frozen=True)
 class UiRootTask(Task):
     work_dir: str
-    config: TaskConfig = field(default_factory=lambda: TaskConfig(version="1"))
 
     def requires(self) -> list[Task]:
         return [
@@ -163,7 +162,6 @@ class UiTypedInspectTask(Task):
         default_factory=lambda: TaskConfig(
             task_queue="analytics",
             resources={"db": 1},
-            version="2",
             max_attempts=2,
         )
     )
@@ -284,7 +282,7 @@ async def test_ui_health_index_and_completed_dag_snapshot(
         assert health.json()["status"] == "ok"
         assert "target_host" not in health.json()
 
-        # Execute a DAG with static deps, dynamic yield, and versioning
+        # Execute a DAG with static deps and dynamic yield
         root = UiRootTask(work_dir=str(tmp_path))
         summary = await run_task(
             temporal_env.client,
@@ -325,7 +323,6 @@ async def test_ui_health_index_and_completed_dag_snapshot(
             UiDynamicChild(shard="s1", work_dir=str(tmp_path))
         ).task_id()
         assert detail["root_task_id"] == root_id
-        assert detail["nodes"][root_id]["effective_version"] is not None
         assert detail["nodes"][dyn_id]["is_dynamic"] is True
 
         static_edges = [e for e in detail["edges"] if not e["dynamic"]]
@@ -625,7 +622,6 @@ async def test_ui_inspect_dataclass_fields_and_adhoc_trigger(
         assert by_name["tags"]["default"] == ["a", "b"]
         assert info["default_config"]["task_queue"] == "analytics"
         assert info["default_config"]["resources"] == {"db": 1}
-        assert info["default_config"]["version"] == "2"
 
         # 2. Inspect remote/nonexistent module returns importable=False cleanly
         remote = await http.get(
@@ -1409,3 +1405,122 @@ async def test_ui_truncated_history_overlays_final_summary() -> None:
     assert truncated is True
     assert snap.nodes["m.Root:111"].status == TaskStatus.SUCCEEDED
     assert snap.nodes["m.LateLeaf:222"].status == TaskStatus.SUCCEEDED
+
+
+def test_ui_exports_create_ui_app_from_config() -> None:
+    assert callable(create_ui_app_from_config)
+    app = create_ui_app_from_config(target_host="localhost:7233", read_only=True)
+    assert app is not None
+
+
+async def test_ui_ready_endpoint_reports_temporal_connectivity() -> None:
+    ok_client = MagicMock()
+    ok_client.namespace = "default"
+    ok_client.service_client = MagicMock()
+    ok_client.service_client.check_health = AsyncMock(return_value=True)
+
+    ok_app = create_ui_app(ok_client, read_only=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=ok_app), base_url="http://testserver"
+    ) as client:
+        resp = await client.get("/api/ready")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ready"
+
+    bad_client = MagicMock()
+    bad_client.namespace = "default"
+    bad_client.service_client = MagicMock()
+    bad_client.service_client.check_health = AsyncMock(
+        side_effect=RuntimeError("connection refused")
+    )
+
+    bad_app = create_ui_app(bad_client, read_only=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=bad_app), base_url="http://testserver"
+    ) as client:
+        resp = await client.get("/api/ready")
+        assert resp.status_code == 503
+        assert resp.json()["status"] == "unavailable"
+
+
+async def test_ui_inspector_rejects_non_dag_workflow_and_preserves_lease_ttl() -> None:
+    from gooigi.ui.service import GooigiInspector, _coerce_resource_state
+
+    fake_desc = MagicMock(workflow_type="ResourceManagerWorkflow")
+    fake_handle = MagicMock()
+    fake_handle.describe = AsyncMock(return_value=fake_desc)
+    fake_client = MagicMock()
+    fake_client.get_workflow_handle.return_value = fake_handle
+
+    inspector = GooigiInspector(fake_client)
+    with pytest.raises(ValueError, match="expected 'DAGWorkflow'"):
+        await inspector.get_run_detail("gooigi-resource-manager")
+
+    coerced = _coerce_resource_state(
+        {
+            "capacity": {"gpu": 2},
+            "leases": {"wf1:task1": {"gpu": 1}},
+            "waiters": {},
+            "lease_ttl_seconds": 900.0,
+            "lease_expires_at": {"wf1:task1": 1234567890.5},
+        }
+    )
+    assert coerced.lease_ttl_seconds == 900.0
+    assert coerced.lease_expires_at == {"wf1:task1": 1234567890.5}
+
+
+async def test_rerun_run_preserves_resolve_root_spec_and_root_config_override() -> None:
+    from gooigi.ui.service import GooigiInspector
+
+    started_cfg: dict[str, Any] = {
+        "root": {
+            "module": "remote.pipelines",
+            "class_name": "RemoteTask",
+            "params": {"date": "2026-01-15"},
+            "config": {"task_queue": "gpu"},
+            "insignificant_params": [],
+        },
+        "resource_manager_id": "resource-manager",
+        "fail_workflow_on_task_error": True,
+        "max_attempts": 2,
+        "resolve_root_spec": True,
+        "root_config_override": {"task_queue": "gpu", "max_attempts": 3},
+    }
+
+    fake_event = MagicMock()
+    fake_event.WhichOneof.return_value = "workflow_execution_started_event_attributes"
+    fake_event.workflow_execution_started_event_attributes.input.payloads = [
+        MagicMock()
+    ]
+    fake_event.workflow_execution_started_event_attributes.HasField.return_value = False
+    fake_event.HasField.return_value = False
+
+    async def _fake_history_events(*args: Any, **kwargs: Any) -> Any:
+        yield fake_event
+
+    fake_desc = MagicMock(workflow_type="DAGWorkflow", task_queue="default")
+    fake_handle = MagicMock()
+    fake_handle.describe = AsyncMock(return_value=fake_desc)
+    fake_handle.fetch_history_events = _fake_history_events
+
+    fake_client = MagicMock()
+    fake_client.get_workflow_handle.return_value = fake_handle
+    fake_client.data_converter.decode = AsyncMock(return_value=[started_cfg])
+
+    started_handle = MagicMock(id="gooigi-RemoteTask-new", result_run_id="run-new")
+
+    inspector = GooigiInspector(fake_client)
+    with patch(
+        "gooigi.ui.service.start_dag_workflow",
+        new_callable=AsyncMock,
+        return_value=started_handle,
+    ) as mock_start:
+        result = await inspector.rerun_run("gooigi-RemoteTask-orig")
+        assert result["workflow_id"] == "gooigi-RemoteTask-new"
+        assert mock_start.await_args is not None
+        dag_input = mock_start.await_args.args[1]
+        assert dag_input.resolve_root_spec is True
+        assert dag_input.root_config_override == {
+            "task_queue": "gpu",
+            "max_attempts": 3,
+        }

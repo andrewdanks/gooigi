@@ -32,6 +32,10 @@ from gooigi import (
     extract_summary_from_error,
     run_task,
 )
+from gooigi.resources import (
+    _MAX_CURRENT_DETAILS_LEASES,
+    _MAX_CURRENT_DETAILS_WAITERS,
+)
 
 _LOCK = threading.Lock()
 _ACTIVE_DB: dict[str, int] = {}
@@ -828,3 +832,69 @@ async def test_resource_manager_preserves_fifo_waiter_order_across_continue_as_n
         await asyncio.wait_for(small_task, timeout=5.0)
         assert order == ["large-4", "small-1"]
         await fresh_rm.signal("release", "small-1")
+
+
+@dataclass(frozen=True)
+class ShortTtlResourceTask(Task):
+    work_dir: str
+    sleep_seconds: float = 1.4
+    config = TaskConfig(resources={"db": 1})
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/short_ttl.txt")
+
+    def run(self) -> None:
+        time.sleep(self.sleep_seconds)
+        self.output().write_text("ok")
+
+
+async def test_lease_renewal_auto_clamps_to_shorter_resource_manager_ttl(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"ttl-clamp-q-{run_key}"
+    rm_id = f"rm-ttl-clamp-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+            lease_ttl_seconds=2.4,
+        )
+        task = ShortTtlResourceTask(work_dir=str(tmp_path), sleep_seconds=3.0)
+        summary = await run_task(
+            temporal_env.client,
+            task,
+            task_queue=queue,
+            resource_manager_id=rm_id,
+        )
+        assert summary.succeeded()
+        assert task.output().read_text() == "ok"
+
+
+def test_resource_manager_current_details_caps_leases_and_waiters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[str] = []
+    monkeypatch.setattr(
+        "gooigi.resources.workflow.set_current_details",
+        lambda text: captured.append(text),
+    )
+
+    leases = {
+        f"wf-{i:04d}:task:abc": {"db": 1}
+        for i in range(_MAX_CURRENT_DETAILS_LEASES + 25)
+    }
+    rm = ResourceManagerWorkflow(ResourceState(capacity={"db": 200}, leases=leases))
+    for i in range(_MAX_CURRENT_DETAILS_WAITERS + 15):
+        lid = f"wait-{i:04d}:task:def"
+        rm._waiter_queue.append(lid)
+        rm._waiters[lid] = {"db": 1}
+
+    rm._update_current_details()
+    assert len(captured) == 1
+    md = captured[0]
+    assert "…and 25 more active leases" in md
+    assert "…and 15 more queued waiters" in md

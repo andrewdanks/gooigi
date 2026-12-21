@@ -143,7 +143,7 @@ Gooigi's `DAGWorkflow` and `ResourceManagerWorkflow` are tested against recorded
 
 `LocalTarget` writes to the worker's local filesystem — only use it in production when mounted on a shared POSIX filesystem (EFS/NFS). Across distributed worker pools, use `FsspecTarget` (`gooigi[storage]`) or a custom `Target` subclass backed by S3, GCS, Azure Blob Storage, or your data warehouse.
 
-If you use cascading versioning (`TaskConfig(version=...)`) with a custom `Target`, implement `version_matches(expected_version)` and `record_version(version)` (for example, writing an object metadata tag or a small `.gooigi-meta.json` sidecar).
+For cascading target invalidation across any storage backend (S3, GCS, database tables, or custom `Target`s), declare version fields on your task dataclasses and include `self.fingerprint()` in the target path or table name.
 
 ## 4. Tuning `ResourceManagerWorkflow`
 
@@ -230,7 +230,6 @@ The Gooigi Web UI is a stateless Starlette server that reads directly from Tempo
 
 - [ ] Workers connect over TLS/mTLS or Temporal Cloud API key (`connect_client()` / `--tls`).
 - [ ] All shared targets use cloud/shared storage (`FsspecTarget` or custom `Target`), not local container disk.
-- [ ] Tasks under cascading versioning use `LocalTarget`, `FsspecTarget`, or a custom `Target` implementing both `version_matches()` and `record_version()`.
 - [ ] Tasks that can fail on bad input declare `non_retryable_error_types` in `TaskConfig`.
 - [ ] Long-running tasks set explicit I/O timeouts and `heartbeat_timeout_seconds`, and use `set_checkpoint()` for idempotent resume.
 - [ ] `ResourceManagerWorkflow` is initialized with `lease_ttl_seconds` (greater than `2 * lease_renew_interval_seconds`) and `sync_capacity=True`.

@@ -10,7 +10,15 @@ from pathlib import Path
 import pytest
 
 from gooigi import LocalTarget, Task, TaskConfig, __version__
-from gooigi.cli import build_parser, build_ui_parser, build_worker_parser, main
+from gooigi.cli import (
+    build_backfill_parser,
+    build_parser,
+    build_root_parser,
+    build_schedule_parser,
+    build_ui_parser,
+    build_worker_parser,
+    main,
+)
 
 
 @dataclass(frozen=True)
@@ -422,3 +430,171 @@ async def test_cli_worker_registers_sigterm_handler_and_calls_shutdown() -> None
     assert signal.SIGTERM not in registered_handlers
     assert orig_add is not None
     assert orig_remove is not None
+
+
+def test_cli_parser_supports_deduplicate_max_attempts_and_timeout_seconds() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "examples.hockey_stats:PublishNightlyReport",
+            "--deduplicate",
+            "--max-attempts",
+            "3",
+            "--timeout-seconds",
+            "600",
+        ]
+    )
+    assert args.deduplicate is True
+    assert args.max_attempts == 3
+    assert args.timeout_seconds == 600
+
+
+@dataclass(frozen=True)
+class BackfillPartitionTask(Task):
+    run_date: date
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/bf_{self.run_date.isoformat()}.txt")
+
+    def run(self) -> None:
+        self.output().write_text(self.run_date.isoformat())
+
+
+@dataclass(frozen=True)
+class FailingBackfillPartitionTask(Task):
+    run_date: date
+
+    def run(self) -> None:
+        if self.run_date == date(2026, 1, 2):
+            raise RuntimeError("boom-on-day-2")
+
+
+def test_cli_parsers_expose_schedule_and_backfill() -> None:
+    root_help = build_root_parser().format_help()
+    assert "schedule" in root_help
+    assert "backfill" in root_help
+
+    sched_args = build_schedule_parser().parse_args(
+        [
+            "my_mod:MyTask",
+            "--schedule-id",
+            "daily-1",
+            "--cron",
+            "0 6 * * *",
+            "--logical-date-param",
+            "date",
+            "--overlap-policy",
+            "BUFFER_ONE",
+            "--paused",
+        ]
+    )
+    assert sched_args.schedule_id == "daily-1"
+    assert sched_args.cron == ["0 6 * * *"]
+    assert sched_args.logical_date_param == "date"
+    assert sched_args.overlap_policy == "BUFFER_ONE"
+    assert sched_args.paused is True
+
+    bf_args = build_backfill_parser().parse_args(
+        [
+            "my_mod:MyTask",
+            "--date-param",
+            "run_date",
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-03",
+            "--max-concurrency",
+            "2",
+            "--local",
+        ]
+    )
+    assert bf_args.start == date(2026, 1, 1)
+    assert bf_args.end == date(2026, 1, 3)
+    assert bf_args.max_concurrency == 2
+    assert bf_args.local is True
+
+
+def test_cli_schedule_and_backfill_argument_validation() -> None:
+    with pytest.raises(SystemExit) as exc1:
+        main(["schedule", "my_mod:MyTask", "--schedule-id", "s1"])
+    assert exc1.value.code == 2
+
+    with pytest.raises(SystemExit) as exc2:
+        main(
+            [
+                "backfill",
+                "my_mod:MyTask",
+                "--date-param",
+                "date",
+                "--start",
+                "2026-01-10",
+                "--end",
+                "2026-01-05",
+            ]
+        )
+    assert exc2.value.code == 2
+
+
+def test_cli_backfill_local_runs_date_range(tmp_path: Path) -> None:
+    code = main(
+        [
+            "backfill",
+            f"{BackfillPartitionTask.__module__}:{BackfillPartitionTask.__name__}",
+            "--local",
+            "--date-param",
+            "run_date",
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-03",
+            "--max-concurrency",
+            "2",
+            "--param",
+            f"work_dir={tmp_path}",
+        ]
+    )
+    assert code == 0
+    for day in ("2026-01-01", "2026-01-02", "2026-01-03"):
+        assert (tmp_path / f"bf_{day}.txt").read_text() == day
+
+
+def test_worker_parser_log_level_and_prometheus_address() -> None:
+    args = build_worker_parser().parse_args(
+        ["--log-level", "info", "--prometheus-address", "0.0.0.0:9090"]
+    )
+    assert args.log_level == "INFO"
+    assert args.prometheus_address == "0.0.0.0:9090"
+
+
+def test_cli_missing_task_class_returns_exit_code_1(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = main([f"{CliOkTask.__module__}:DefinitelyMissingTask"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "DefinitelyMissingTask" in err
+
+
+def test_cli_backfill_failure_prints_display_name_and_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = main(
+        [
+            "backfill",
+            f"{FailingBackfillPartitionTask.__module__}:{FailingBackfillPartitionTask.__name__}",
+            "--local",
+            "--date-param",
+            "run_date",
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-01-02",
+            "--max-concurrency",
+            "2",
+        ]
+    )
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "FailingBackfillPartitionTask(run_date=2026-01-02)" in out
+    assert "boom-on-day-2" in out

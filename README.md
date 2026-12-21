@@ -94,7 +94,7 @@ asyncio.run(main())
 - **Plain typed Python tasks**: Write `@dataclass(frozen=True)` tasks with zero `temporalio` imports, automatic stdlib type serialization (`date`, `datetime`, `Path`, `UUID`, `Enum`, `Decimal`), `param(significant=False)`, and native `async def` or sync methods.
 - **Dynamic `yield` fan-out**: Yield tasks mid-`run()` (sync or async) to fan out dynamically while releasing worker slots and resource leases until dependencies finish.
 - **Fenced global resource leases**: Cluster-wide concurrency limits (`resources={"db": 2}`) with atomic multi-resource acquisition, FIFO fairness, and self-healing lease TTLs.
-- **Opt-in cascading versioning**: Versioned tasks hash their upstream dependency versions so bumping an upstream `version` recomputes only affected branches.
+- **Cascading target fingerprints**: Embed `self.fingerprint()` in `output()` paths or table names so bumping an upstream parameter or version field recomputes only affected downstream branches—with zero sidecar files.
 - **Zero metadata database to operate**: Workflow history, retries, heartbeat checkpoints, Temporal Cloud/mTLS, dedicated worker queues (`task_queue="gpu"`), schedules, backfills, and the stateless Web UI all run directly on Temporal.
 
 **Where it fits:** Compared to **Airflow**, **Dagster**, and **Prefect**, Gooigi skips the scheduler database, asset catalog, and platform control plane — Temporal holds execution state and your storage targets are the source of truth for what's complete. Compared to writing **plain Temporal workflows**, Gooigi gives you declarative DAGs, versioned target-driven deduplication, dynamic fan-out, and cluster-wide logical concurrency control out of the box without writing workflow determinism boilerplate or importing `temporalio` in task code.
@@ -128,7 +128,6 @@ class FetchBoxScore(gooigi.Task):
     matchup: str
     data_dir: str = "/tmp/hockey"
     config = gooigi.TaskConfig(
-        version="1",
         resources={"stats_api": 1},  # Cluster-wide concurrency limit across workers
         max_attempts=3,
         heartbeat_timeout_seconds=10,
@@ -151,16 +150,16 @@ class FetchBoxScore(gooigi.Task):
 class ComputeSkaterXG(gooigi.Task):
     game_date: datetime.date
     data_dir: str = "/tmp/hockey"
-    config = gooigi.TaskConfig(
-        version="2",  # Bumping version invalidates downstream targets automatically
-        resources={"analytics_db": 1},
-    )
+    model_version: str = "2"  # Bumping this changes self.fingerprint() downstream
+    config = gooigi.TaskConfig(resources={"analytics_db": 1})
 
     def requires(self) -> gooigi.Task:
         return FetchGameSchedule(game_date=self.game_date, data_dir=self.data_dir)
 
     def output(self) -> gooigi.LocalTarget:
-        return gooigi.LocalTarget(f"{self.data_dir}/skater_xg_{self.game_date}.json")
+        return gooigi.LocalTarget(
+            f"{self.data_dir}/skater_xg_{self.game_date}_{self.fingerprint()}.json"
+        )
 
     def run(self) -> Generator[list[gooigi.Task], list[gooigi.LocalTarget], None]:
         games = self.input().read_json()["games"]

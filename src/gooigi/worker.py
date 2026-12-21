@@ -174,6 +174,7 @@ async def connect_client(
     tls_client_key: str | Path | None = None,
     tls_server_root_ca: str | Path | None = None,
     data_converter: DataConverter | None = None,
+    runtime: Runtime | None = None,
     prometheus_bind_address: str | None = None,
 ) -> Client:
     """Connect a Temporal `Client` with optional TLS, mTLS, or Temporal Cloud API key.
@@ -195,12 +196,21 @@ async def connect_client(
         tls_client_key: Path to client private key PEM file for mTLS.
         tls_server_root_ca: Path to server root CA PEM file.
         data_converter: Optional custom Temporal `DataConverter`.
+        runtime: Optional custom Temporal `Runtime` (e.g. for OpenTelemetry or
+            custom Prometheus telemetry). Mutually exclusive with
+            `prometheus_bind_address`.
         prometheus_bind_address: Optional `host:port` address to expose
-            Temporal SDK Prometheus metrics.
+            Temporal SDK Prometheus metrics. Mutually exclusive with `runtime`.
 
     Returns:
         A connected `temporalio.client.Client`.
+
+    Raises:
+        ValueError: If both `runtime` and `prometheus_bind_address` are provided.
     """
+    if runtime is not None and prometheus_bind_address:
+        raise ValueError("Cannot specify both 'runtime' and 'prometheus_bind_address'.")
+
     resolved_host = (
         target_host or os.environ.get("TEMPORAL_ADDRESS") or "localhost:7233"
     )
@@ -242,7 +252,9 @@ async def connect_client(
         kwargs["api_key"] = resolved_api_key
     if data_converter is not None:
         kwargs["data_converter"] = data_converter
-    if prometheus_bind_address:  # pragma: no cover - requires real socket bind
+    if runtime is not None:
+        kwargs["runtime"] = runtime
+    elif prometheus_bind_address:  # pragma: no cover - requires real socket bind
         kwargs["runtime"] = Runtime(
             telemetry=TelemetryConfig(
                 metrics=PrometheusConfig(bind_address=prometheus_bind_address)

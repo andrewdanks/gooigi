@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
+from typing import Any, Literal
 from unittest.mock import patch
 import uuid
 
@@ -24,7 +25,14 @@ from gooigi import (
     format_execution_summary,
     param,
 )
-from gooigi.codec import decode_param, encode_param, instantiate_task_class
+from gooigi.codec import (
+    apply_task_config_override,
+    decode_param,
+    encode_param,
+    instantiate_task_class,
+    instantiate_task_from_cli_params,
+)
+from gooigi.ui.service import inspect_task_spec
 
 
 class PlainTask(Task):
@@ -42,7 +50,6 @@ class MetadataTask(Task):
     config = TaskConfig(
         task_queue="gpu",
         resources={"gpu": 1},
-        version="2",
         max_attempts=4,
     )
 
@@ -120,7 +127,6 @@ def test_luigi_task_defaults() -> None:
     assert task.config.task_queue is None
     assert task.config.resources == {}
     assert task.config.non_retryable_error_types == ()
-    assert task.config.version is None
     assert task.requires() == []
     assert task.output() is None
     assert task.complete() is False
@@ -133,7 +139,6 @@ def test_task_spec_roundtrip_dataclass_and_metadata() -> None:
     assert spec.params == {"name": "train", "version": "user-param-v99"}
     assert spec.config.task_queue == "gpu"
     assert spec.config.resources == {"gpu": 1}
-    assert spec.config.version == "2"
     assert spec.config.max_attempts == 4
 
     reconstructed = spec.instantiate()
@@ -340,18 +345,6 @@ def test_local_target_atomic_open_and_bytes(tmp_path: Path) -> None:
     assert bin_target.read_bytes() == b"\x00\x01\xff"
 
 
-def test_base_target_version_matches_fails_closed() -> None:
-    from gooigi import Target
-
-    class UnversionedTarget(Target):
-        def exists(self) -> bool:
-            return True
-
-    t = UnversionedTarget()
-    assert t.exists() is True
-    assert t.version_matches("v1") is False
-
-
 @dataclass(frozen=True)
 class FinanceTask(Task):
     run_id: uuid.UUID
@@ -516,17 +509,6 @@ def test_codec_and_task_id_reject_non_finite_floats() -> None:
             raw_spec.task_id()
 
 
-def test_fsspec_target_meta_path_strips_trailing_slash() -> None:
-    assert (
-        FsspecTarget("s3://bucket/prefix/dir/").meta_path()
-        == "s3://bucket/prefix/.dir.gooigi-meta.json"
-    )
-    assert FsspecTarget("s3://bucket/file.json").meta_path() == (
-        "s3://bucket/.file.json.gooigi-meta.json"
-    )
-    assert FsspecTarget("plain_dir/").meta_path() == ".plain_dir.gooigi-meta.json"
-
-
 def test_task_config_is_immutable_and_json_serializable() -> None:
     import json
 
@@ -606,3 +588,155 @@ def test_codec_preserves_union_strings_frozenset_and_nested_floats() -> None:
     assert restored_num.account_id == 123
     assert type(restored_num.account_id) is int
     assert restored_num.flag_or_label is True
+
+
+def test_task_config_and_task_with_config_field_are_hashable() -> None:
+    @dataclass(frozen=True)
+    class HashableConfigTask(Task):
+        work_dir: str
+        config: TaskConfig = field(default_factory=lambda: TaskConfig(task_queue="gpu"))
+
+    cfg = TaskConfig(
+        task_queue="gpu",
+        resources={"gpu": 1, "db": 2},
+        non_retryable_error_types=["ValueError", "KeyError"],
+    )
+    assert isinstance(hash(cfg), int)
+    t1 = HashableConfigTask(work_dir="/tmp/a", config=cfg)
+    t2 = HashableConfigTask(work_dir="/tmp/a", config=cfg)
+    assert hash(t1) == hash(t2)
+    assert len({t1, t2}) == 1
+
+
+def test_fsspec_target_open_write_is_atomic_and_aborts_on_error() -> None:
+    pytest.importorskip("fsspec")
+    uid = uuid.uuid4().hex[:8]
+    target = FsspecTarget(f"memory://gooigi-atomic-{uid}/nested/output.txt")
+
+    def _write_then_fail() -> None:
+        with target.open("w") as fh:
+            fh.write("partial-data")
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _write_then_fail()
+    assert not target.exists()
+
+    with target.open("w") as fh:
+        fh.write("complete-data")
+    assert target.exists()
+    assert target.read_text() == "complete-data"
+
+    with pytest.raises(FileExistsError):
+        target.open("x")
+
+
+def test_fsspec_write_bytes_discards_on_object_store_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    discarded = False
+    closed = False
+
+    class _FakeS3Handle:
+        def write(self, _data: bytes) -> int:
+            raise OSError("network dropped mid-upload")
+
+        def discard(self) -> None:
+            nonlocal discarded
+            discarded = True
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    class _FakeS3FS:
+        protocol = "s3"
+
+        def open(self, _path: str, mode: str = "rb", **_kwargs: Any) -> _FakeS3Handle:
+            return _FakeS3Handle()
+
+    target = FsspecTarget("s3://my-bucket/path/file.bin")
+    monkeypatch.setattr(
+        FsspecTarget,
+        "_fs_and_path",
+        lambda _self: (_FakeS3FS(), "my-bucket/path/file.bin"),
+    )
+
+    with pytest.raises(OSError, match="network dropped"):
+        target.write_bytes(b"hello")
+
+    assert discarded is True
+    assert closed is False
+
+
+def test_fsspec_target_exclusive_create_local_backend(tmp_path: Path) -> None:
+    dest = tmp_path / "exclusive.txt"
+    target = FsspecTarget(f"file://{dest}")
+    with target.open("x", encoding="utf-8") as fh:
+        fh.write("first")
+    assert dest.read_text(encoding="utf-8") == "first"
+
+    with pytest.raises(FileExistsError):
+        target.open("x", encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class LiteralParamTask(Task):
+    env: Literal["dev", "staging", "prod"] = "dev"
+    tier: Literal[1, 2, 3] = 1
+
+
+def test_literal_codec_cli_and_ui_introspection() -> None:
+    assert decode_param("prod", Literal["dev", "prod"]) == "prod"
+    assert decode_param(2, Literal[1, 2]) == 2
+    assert decode_param("2", Literal[1, 2], coerce_strings=True) == 2
+    with pytest.raises(ValueError, match="Expected one of"):
+        decode_param(True, Literal[1, 2])
+    with pytest.raises(ValueError, match="Expected one of"):
+        decode_param("qa", Literal["dev", "prod"])
+
+    inst = instantiate_task_from_cli_params(
+        LiteralParamTask, {"env": "staging", "tier": "3"}
+    )
+    assert isinstance(inst, LiteralParamTask)
+    assert inst.env == "staging"
+    assert inst.tier == 3
+
+    info = inspect_task_spec(
+        f"{LiteralParamTask.__module__}:{LiteralParamTask.__name__}"
+    )
+    by_name = {f["name"]: f for f in info["fields"]}
+    assert by_name["env"]["input_type"] == "enum"
+    assert by_name["env"]["choices"] == ["dev", "staging", "prod"]
+    assert by_name["tier"]["input_type"] == "enum"
+    assert by_name["tier"]["choices"] == [1, 2, 3]
+
+
+def test_apply_task_config_override_all_fields_and_unknown_rejection() -> None:
+    cfg = apply_task_config_override(
+        {
+            "task_queue": "gpu",
+            "resources": {"gpu": 2},
+            "max_attempts": 4,
+            "timeout_seconds": 900,
+            "heartbeat_timeout_seconds": 45,
+            "retry_initial_interval_seconds": 2.5,
+            "retry_backoff_coefficient": 1.5,
+            "non_retryable_error_types": ["ValueError", "KeyError"],
+            "auto_heartbeat": False,
+            "verify_complete": False,
+        }
+    )
+    assert cfg.task_queue == "gpu"
+    assert dict(cfg.resources) == {"gpu": 2}
+    assert cfg.max_attempts == 4
+    assert cfg.timeout_seconds == 900
+    assert cfg.heartbeat_timeout_seconds == 45
+    assert cfg.retry_initial_interval_seconds == 2.5
+    assert cfg.retry_backoff_coefficient == 1.5
+    assert tuple(cfg.non_retryable_error_types) == ("ValueError", "KeyError")
+    assert cfg.auto_heartbeat is False
+    assert cfg.verify_complete is False
+
+    with pytest.raises(ValueError, match="Unknown TaskConfig override field"):
+        apply_task_config_override({"max_attempt": 3})
