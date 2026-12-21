@@ -31,10 +31,10 @@ flowchart TD
     FanOut --> Acquire["Activity: acquire_resources (optional)"]
     Acquire --> RM["ResourceManagerWorkflow (Entity Workflow)"]
     Acquire --> Run["Activity: run"]
-    Run -->|RunResult(done=False, deps)| ReleaseYield["Release slot & lease (PENDING_DYNAMIC)"]
+    Run -->|"RunResult(done=False, deps)"| ReleaseYield["Release slot & lease (PENDING_DYNAMIC)"]
     ReleaseYield --> WF
-    Run -->|verify_complete=True| Verify["Post-run complete_for_version() check"]
-    Run -->|finally shielded| Release["Signal: release(lease_id)"]
+    Run -->|"verify_complete=True"| Verify["Post-run complete() check"]
+    Run -->|"finally shielded"| Release["Signal: release(lease_id)"]
     Release --> RM
 ```
 
@@ -48,7 +48,6 @@ Gooigi does **not** run or require its own metadata database (no Postgres, MySQL
 | Global resource leases & FIFO waiters | `ResourceManagerWorkflow` (Temporal) | Durable Entity Workflow with automatic Continue-As-New |
 | Past run list, completed/failed DAG graphs, tracebacks | Temporal Visibility & Event History | Read on demand by the stateless `gooigi ui` server |
 | Task completeness (`ALREADY_DONE`) | Your `Target` storage (`Target.exists()`) | Decoupled from Temporal history — deleting an output triggers recomputation |
-| Cascading Merkle version hashes | Target sidecars (`.gooigi-meta.json`) or custom `Target` metadata | Stored alongside materialized outputs |
 
 **Operational tradeoffs to keep in mind:**
 
@@ -64,13 +63,13 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Guarantees**: Every `task_id()` runs at most once **within a single DAG workflow**. Independent sibling branches continue to completion even when another branch fails. When `fail_workflow_on_task_error=True` (the default), any failed task fails the workflow with a non-retryable `ApplicationError(type="DAGFailed")` carrying both the formatted ASCII summary and the structured `ExecutionSummary` in `details[0]` (extractable with `extract_summary_from_error`).
 - **Temporal UI summary capping**: Workflow Current Details Markdown tables are capped at 100 tasks / 100 edges so large DAGs never bloat Temporal's mutable state; the full graph remains available via `get_dag_snapshot` and the Gooigi Web UI.
 - **Scale & deduplication limits**:
-  - `_in_flight` deduplicates within one `DAGWorkflow` execution, **not** across two separate concurrent DAG runs targeting overlapping tasks. If concurrent runs may overlap on the same output, make task `run()` idempotent and use atomic target writes (or guard shared tables via `resources`).
-  - At ~15–25 history events per task, a single `DAGWorkflow` approaches Temporal's 50,000-event history limit around **1,500–2,500 tasks**. Larger pipelines should partition work into separate DAG runs (e.g., via `run_backfill()` or Child Workflows).
+  - `_in_flight` deduplicates within one `DAGWorkflow` execution, **not** across two separate concurrent DAG runs targeting overlapping tasks. Pass `deduplicate=True` to `run_task()` for same-root workflow-ID deduplication, make task `run()` idempotent with atomic target writes, or guard shared tables via `resources`.
+  - At ~15–25 history events per task, a single `DAGWorkflow` approaches Temporal's 50,000-event history limit around **1,500–2,500 tasks**. Larger pipelines should partition work into separate DAG runs (e.g., via `run_backfill()`).
 
 ### 2. Activity Idempotency & Post-`run()` Verification
 
-- **Pre-run check**: Before executing `task.run()`, the `run` activity re-checks `task.complete_for_version()`, skipping work if the expected output already exists (for example after a retry or concurrent run).
-- **Post-run verification (`verify_complete=True`)**: By default, once `task.run()` finishes (and `task.output()` is not `None`), Gooigi verifies `task.complete_for_version()` and raises a **non-retryable** `ApplicationError(type="IncompleteTargetError")` if the target is still missing. This catches silent bugs where `run()` exits cleanly without writing its output instead of letting downstream tasks fail later with confusing errors. Set `TaskConfig(verify_complete=False)` to opt out for side-effect-only tasks.
+- **Pre-run check**: Before executing `task.run()`, the `run` activity re-checks `task.complete()`, skipping work if the expected output already exists (for example after a retry or concurrent run).
+- **Post-run verification (`verify_complete=True`)**: By default, once `task.run()` finishes (and `task.output()` is not `None` or `complete()` is overridden), Gooigi verifies `task.complete()` and raises a **non-retryable** `ApplicationError(type="IncompleteTargetError")` if the target is still missing. This catches silent bugs where `run()` exits cleanly without writing its output instead of letting downstream tasks fail later with confusing errors. Set `TaskConfig(verify_complete=False)` to opt out for side-effect-only tasks.
 - **Fail-fast error types**: Pass `TaskConfig(non_retryable_error_types=["ValueError", "KeyError"])` to skip Temporal retries on deterministic validation or schema errors.
 
 ### 3. Heartbeat Checkpoints & Auto-Heartbeating
@@ -92,16 +91,15 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 
 - **Atomic multi-resource acquisition**: Requesting `{"postgres": 2, "gpu": 1}` acquires all units atomically or waits — preventing multi-resource deadlocks.
 - **FIFO fairness**: Waiters are tracked in an ordered per-resource queue so a continuous stream of small 1-unit requests cannot starve a waiting multi-unit request.
-- **Lease TTLs & renewal**: Leases carry a configurable `lease_ttl_seconds` (default `3600s`, renewable via the `renew` signal). Even if a DAG workflow is hard-terminated (bypassing `finally:` shielded release), expired leases are automatically reaped so capacity cannot leak permanently.
+- **Fenced lease TTLs & renewal**: Leases carry a configurable `lease_ttl_seconds` (default `3600s`) and are periodically renewed via the `renew_lease` update. If a lease expires or is revoked while a task is running, `DAGWorkflow` cancels and fails the running activity with `ResourceLeaseLost` rather than allowing overlap (long-running synchronous `run()` loops should poll `self.is_cancelled()` to abort promptly). Even if a DAG workflow is hard-terminated, expired leases are automatically reaped so capacity cannot leak permanently.
 - **Safe Continue-As-New under contention**: When history crosses `continue_as_new_threshold`, pending `acquire` handlers yield `False` cleanly so `workflow.all_handlers_finished()` can complete without deadlocking; the `acquire_resources` activity transparently retries against the rotated run.
 - **Throughput ceiling**: Because a single Entity Workflow processes updates sequentially, very high acquisition rates (> tens of leases/sec) should shard pools into separate `ResourceManagerWorkflow` IDs (e.g., `rm-warehouse`, `rm-gpu`).
 
-### 6. Cascading Merkle-Hashed Target Versioning
+### 6. Cascading Target Versioning (`Task.fingerprint()`)
 
-- **Opt-in**: Tasks with `version=None` and no versioned upstream preserve classic $O(1)$ root-only backward pruning with zero sidecar files.
-- **Merkle propagation**: When a task sets `TaskConfig(version="...")`, Gooigi computes a deterministic SHA-256 hash over `(task_id, version, sorted_upstream_effective_versions)` and records it in an atomic `.{filename}.gooigi-meta.json` sidecar (or via custom `Target.version_matches()` / `record_version()`).
-- **Unversioned intermediates**: Version hashes propagate through unversioned intermediate tasks (`A(v2) -> B(version=None) -> C(v1)`), ensuring `B` and `C` both invalidate and recompute when `A` bumps.
-- **Caveat**: Dynamic `yield` dependencies are discovered at runtime and are not part of the pre-run static Merkle hash.
+- **Pure-Python DAG hashing**: `task.fingerprint()` walks the static `requires()` graph in Python and returns a short SHA-256 hex digest (default 12 characters) combining this task's `task_id()` and its sorted upstream fingerprints. Declare version strings as ordinary dataclass fields (`version: str = "1"`) and embed `self.fingerprint()` in `output()` paths, S3 keys, or table names.
+- **Zero sidecars, $O(1)$ root pruning**: Because the version hash is part of the target path itself, `DAGWorkflow` does not need sidecar files, extra `Target` methods, or pre-run version-resolution activities. Bumping an upstream field produces new downstream target paths automatically while leaving untouched branches `ALREADY_DONE` and preserving prior version outputs side by side.
+- **Caveats**: `fingerprint()` covers static `requires()` graphs only (dynamic `yield` dependencies are discovered at runtime) and requires synchronous `requires()`.
 
 ### 7. Execution Model: `async def` vs. Threads
 
@@ -115,5 +113,5 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Single-DAG history limit (~50k events)**: One `DAGWorkflow` comfortably fits ~1,500–2,500 tasks before approaching Temporal's 50,000-event limit; split larger backfills across separate workflows with `run_backfill()`.
 - **Single-DAG deduplication**: `_in_flight` deduplicates tasks within one `DAGWorkflow` run, not across two separate concurrent DAG runs targeting overlapping tasks. Keep `run()` idempotent and use atomic target writes or `resources` locks when concurrent schedules can overlap.
 - **Thread-based sync execution (`asyncio.to_thread`)**: `async def` task methods run natively on the worker event loop, while synchronous methods run in worker threads (sharing the GIL and unable to `SIGKILL` hung threads). Scale CPU-bound Python horizontally with multiple worker processes and set explicit I/O timeouts (or use `subprocess.run(..., timeout=...)` for external CLIs).
-- **Static schedule parameters**: `schedule_task()` serializes the task's parameters at schedule creation time; recurring tasks should compute rolling windows or dates at runtime rather than hardcoding a single date partition.
-- **Opt-in versioning at root/downstream tasks**: Cascading Merkle versioning only runs when a downstream/root task sets `TaskConfig(version=...)` (and dynamic `yield` dependencies are not included in the pre-run static hash).
+- **Scheduled partition injection (`logical_date_param`)**: `schedule_task()` serializes task parameters at schedule creation time, unless you pass `logical_date_param` (for example `logical_date_param="date"`), which injects each fire's `TemporalScheduledStartTime` into the root task at workflow start.
+- **Static-graph fingerprinting**: `Task.fingerprint()` hashes the static `requires()` graph (synchronous `requires()` only); dynamic `yield` dependencies are discovered at runtime and are not part of the pre-run fingerprint.

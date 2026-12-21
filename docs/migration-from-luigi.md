@@ -111,7 +111,7 @@ Gooigi preserves [Luigi](https://github.com/spotify/luigi)'s target-driven `requ
 
 1. **Replace `luigi.*Parameter()` with frozen dataclass fields**: Decorate tasks with `@dataclass(frozen=True)` and inherit from `gooigi.Task`. Use `gooigi.param(significant=False)` for parameters that should not affect `task_id()`.
 2. **Move runtime policies into `TaskConfig`**: Replace class-level `resources = {...}` and global `luigi.cfg` retry/timeout settings with `config = TaskConfig(...)`.
-3. **Prefer atomic target writes**: `LocalTarget.write_text()`, `write_json()`, and `temporary_path()` write to a sibling temp file and atomically `os.replace()`. For cloud storage, use `FsspecTarget` (`gooigi[storage]`).
+3. **Atomic target writes**: `LocalTarget.open("w")`, `write_text()`, `write_bytes()`, `write_json()`, and `temporary_path()` write to a sibling temp file and atomically `os.replace()` on close (matching classic Luigi). For cloud storage, `FsspecTarget` (`gooigi[storage]`) provides atomic `open("w")`, `write_bytes()`, `write_text()`, and `write_json()` — aborting/discarding on exceptions on object stores (`s3://`, `gs://`, `az://`, `abfs://`) and staging via temp-file renames on POSIX-like filesystems.
 
 ## Execution Model: Processes vs. Threads
 

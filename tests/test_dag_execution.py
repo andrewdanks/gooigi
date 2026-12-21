@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
+import logging
 from pathlib import Path
 import threading
+import time
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 import pytest
-from temporalio.client import WorkflowFailureError
+from temporalio.client import ScheduleOverlapPolicy, WorkflowFailureError
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
 from gooigi import (
+    DAGRunInput,
+    DAGWorkflow,
     ExternalTask,
     GooigiActivities,
     LocalTarget,
@@ -25,11 +32,16 @@ from gooigi import (
     WrapperTask,
     connect_client,
     create_worker,
+    deterministic_workflow_id,
     extract_summary_from_error,
+    param,
     run_backfill,
     run_task,
     schedule_task,
 )
+from gooigi.activities import _normalize_tasks
+from gooigi.task import resolve_task_outputs
+from gooigi.workflow import _MAX_ERROR_CHARS, _truncate_text
 
 _LOCK = threading.Lock()
 _RUN_COUNTS: dict[str, int] = {}
@@ -578,3 +590,588 @@ async def test_connect_client_api_key_enables_tls() -> None:
         assert kwargs["namespace"] == "ns.acct"
         assert kwargs["api_key"] == "secret-token"
         assert kwargs["tls"] is True
+
+
+async def test_connect_client_accepts_custom_runtime_and_rejects_conflict() -> None:
+    fake_runtime = MagicMock(name="Runtime")
+    fake_client = MagicMock(name="Client")
+
+    with patch(
+        "gooigi.worker.Client.connect", new_callable=AsyncMock, return_value=fake_client
+    ) as mock_connect:
+        result = await connect_client("localhost:7233", runtime=fake_runtime)
+        assert result is fake_client
+        assert mock_connect.await_args is not None
+        assert mock_connect.await_args.kwargs["runtime"] is fake_runtime
+
+    with pytest.raises(
+        ValueError, match="Cannot specify both 'runtime' and 'prometheus_bind_address'"
+    ):
+        await connect_client(
+            "localhost:7233",
+            runtime=fake_runtime,
+            prometheus_bind_address="127.0.0.1:9090",
+        )
+
+
+@dataclass(frozen=True)
+class SpecializedQueueLeaf(Task):
+    work_dir: str
+    config: TaskConfig = field(
+        default_factory=lambda: TaskConfig(task_queue="specialized-pool")
+    )
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/specialized_leaf.txt")
+
+    def run(self) -> None:
+        self.output().write_text("from-specialized-pool")
+
+
+@dataclass(frozen=True)
+class SpecializedQueueTask(Task):
+    work_dir: str
+    config: TaskConfig = field(
+        default_factory=lambda: TaskConfig(task_queue="specialized-pool")
+    )
+
+    def requires(self) -> Task:
+        return SpecializedQueueLeaf(work_dir=self.work_dir, config=self.config)
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/specialized_out.txt")
+
+    def run(self) -> None:
+        self.output().write_text(f"wrapped:{self.input().read_text()}")
+
+
+async def test_is_complete_and_requires_route_to_specialized_task_queue(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    wf_queue = f"wf-q-{run_key}"
+    spec_queue = f"spec-q-{run_key}"
+
+    async with (
+        create_worker(
+            temporal_env.client,
+            task_queue=wf_queue,
+            allowed_modules=("nonexistent.blocked.pkg",),
+        ),
+        create_worker(
+            temporal_env.client,
+            task_queue=spec_queue,
+            include_workflows=False,
+            allowed_modules=(SpecializedQueueTask.__module__,),
+        ),
+    ):
+        task = SpecializedQueueTask(
+            work_dir=str(tmp_path),
+            config=TaskConfig(task_queue=spec_queue),
+        )
+        summary = await run_task(temporal_env.client, task, task_queue=wf_queue)
+        assert summary.succeeded()
+        assert task.output().read_text() == "wrapped:from-specialized-pool"
+
+
+async def test_resolve_spec_routes_to_specialized_task_queue(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    wf_queue = f"wf-res-q-{run_key}"
+    spec_queue = f"spec-res-q-{run_key}"
+
+    raw_spec = TaskSpec(
+        module=SpecializedQueueLeaf.__module__,
+        class_name=SpecializedQueueLeaf.__name__,
+        params={"work_dir": str(tmp_path)},
+        config=TaskConfig(task_queue=spec_queue),
+    )
+
+    async with (
+        create_worker(
+            temporal_env.client,
+            task_queue=wf_queue,
+            allowed_modules=("nonexistent.blocked.pkg",),
+        ),
+        create_worker(
+            temporal_env.client,
+            task_queue=spec_queue,
+            include_workflows=False,
+            allowed_modules=(SpecializedQueueLeaf.__module__,),
+        ),
+    ):
+        summary = await temporal_env.client.execute_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(
+                root=raw_spec,
+                resolve_root_spec=True,
+                root_config_override={"task_queue": spec_queue},
+            ),
+            id=f"resolve-queue-{run_key}",
+            task_queue=wf_queue,
+        )
+        assert summary.succeeded()
+        assert (
+            tmp_path / "specialized_leaf.txt"
+        ).read_text() == "from-specialized-pool"
+
+
+async def test_workflow_deduplicates_concurrent_requires() -> None:
+    shared = TaskSpec(module="pkg.mod", class_name="Shared", params={"k": 1})
+    wf = DAGWorkflow(DAGRunInput(root=shared))
+
+    requires_calls = 0
+
+    async def _slow_requires(*args: object, **kwargs: object) -> list[TaskSpec]:
+        nonlocal requires_calls
+        requires_calls += 1
+        await asyncio.sleep(0.02)
+        return []
+
+    with (
+        patch("gooigi.workflow.workflow.execute_activity", side_effect=_slow_requires),
+        patch(
+            "gooigi.workflow.workflow.info",
+            return_value=MagicMock(task_queue="default"),
+        ),
+    ):
+        results = await asyncio.gather(*(wf._fetch_requires(shared) for _ in range(5)))
+        assert requires_calls == 1
+        assert results == [[], [], [], [], []]
+
+
+def test_truncate_text_bounds_long_strings() -> None:
+    short = "short error"
+    assert _truncate_text(short, 50) == short
+    assert _truncate_text(None, 50) is None
+    huge = "x" * (_MAX_ERROR_CHARS + 500)
+    truncated = _truncate_text(huge, _MAX_ERROR_CHARS)
+    assert truncated is not None
+    assert len(truncated) == _MAX_ERROR_CHARS
+    assert truncated.endswith("… [truncated]")
+
+
+@dataclass(frozen=True)
+class LeafItem(Task):
+    item: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/leaf_{self.item}.txt")
+
+    def run(self) -> None:
+        self.output().write_text(f"val:{self.item}")
+
+
+@dataclass(frozen=True)
+class NestedRequiresTask(Task):
+    work_dir: str
+
+    def requires(self) -> Any:
+        return {
+            "shards": [
+                LeafItem(item="a", work_dir=self.work_dir),
+                LeafItem(item="b", work_dir=self.work_dir),
+            ],
+            "meta": LeafItem(item="meta", work_dir=self.work_dir),
+        }
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/nested_out.txt")
+
+    def run(self) -> None:
+        inp = self.input()
+        parts = [t.read_text() for t in inp["shards"]] + [inp["meta"].read_text()]
+        self.output().write_text("|".join(parts))
+
+
+def test_nested_requires_normalize_and_resolve_outputs(tmp_path: Path) -> None:
+    t = NestedRequiresTask(work_dir=str(tmp_path))
+    specs = _normalize_tasks(t.requires())
+    assert len(specs) == 3
+    resolved = resolve_task_outputs(t.requires())
+    assert isinstance(resolved["shards"], list)
+    assert len(resolved["shards"]) == 2
+    assert isinstance(resolved["shards"][0], LocalTarget)
+    assert isinstance(resolved["meta"], LocalTarget)
+
+
+async def test_nested_requires_end_to_end(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    queue = f"nested-q-{uuid.uuid4().hex[:8]}"
+    async with create_worker(temporal_env.client, task_queue=queue):
+        task = NestedRequiresTask(work_dir=str(tmp_path))
+        summary = await run_task(temporal_env.client, task, task_queue=queue)
+        assert summary.succeeded()
+        assert (tmp_path / "nested_out.txt").read_text() == "val:a|val:b|val:meta"
+
+
+@dataclass(frozen=True)
+class ConfiguredRemoteTask(Task):
+    work_dir: str
+    debug_tag: str = param(default="default", significant=False)
+    config = TaskConfig(max_attempts=2, timeout_seconds=123)
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/remote_cfg.txt")
+
+    def run(self) -> None:
+        self.output().write_text(
+            f"timeout={self.config.timeout_seconds},tag={self.debug_tag}"
+        )
+
+
+async def test_resolve_root_spec_hydrates_task_config_on_worker(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    queue = f"resolve-spec-q-{uuid.uuid4().hex[:8]}"
+    async with create_worker(temporal_env.client, task_queue=queue):
+        raw_spec = TaskSpec(
+            module=ConfiguredRemoteTask.__module__,
+            class_name=ConfiguredRemoteTask.__name__,
+            params={"work_dir": str(tmp_path), "debug_tag": "from-ui"},
+            config=TaskConfig(),
+            insignificant_params=[],
+        )
+        handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(root=raw_spec, resolve_root_spec=True),
+            id=f"gooigi-resolve-{uuid.uuid4().hex[:8]}",
+            task_queue=queue,
+        )
+        summary = await handle.result()
+        assert summary.succeeded()
+
+        out = LocalTarget(str(tmp_path / "remote_cfg.txt"))
+        assert out.read_text() == "timeout=123,tag=from-ui"
+        expected_id = TaskSpec.from_task(
+            ConfiguredRemoteTask(work_dir=str(tmp_path), debug_tag="different")
+        ).task_id()
+        assert summary.root_task_id == expected_id
+
+
+async def test_activities_emit_structured_run_logs(
+    temporal_env: WorkflowEnvironment,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    queue = f"log-q-{uuid.uuid4().hex[:8]}"
+    with caplog.at_level(logging.INFO, logger="gooigi.activities"):
+        async with create_worker(temporal_env.client, task_queue=queue):
+            summary = await run_task(
+                temporal_env.client,
+                LeafItem(item="logged", work_dir=str(tmp_path)),
+                task_queue=queue,
+            )
+            assert summary.succeeded()
+
+    messages = [
+        rec.getMessage() for rec in caplog.records if rec.name == "gooigi.activities"
+    ]
+    assert any("Task start task_id=" in m and "workflow_id=" in m for m in messages)
+    assert any("Task succeeded task_id=" in m and "duration_s=" in m for m in messages)
+
+
+@dataclass(frozen=True)
+class CustomCompleteNoOutputTask(Task):
+    flag_path: str
+    should_create: bool = True
+    config = TaskConfig(verify_complete=True, max_attempts=2)
+
+    def complete(self) -> bool:
+        return Path(self.flag_path).exists()
+
+    def run(self) -> None:
+        if self.should_create:
+            Path(self.flag_path).write_text("done")
+
+
+async def test_verify_complete_checks_custom_complete_without_output(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    queue = f"verify-custom-q-{uuid.uuid4().hex[:8]}"
+    async with create_worker(temporal_env.client, task_queue=queue):
+        missing_flag = str(tmp_path / "never_created.flag")
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(
+                temporal_env.client,
+                CustomCompleteNoOutputTask(flag_path=missing_flag, should_create=False),
+                task_queue=queue,
+            )
+        assert "complete() still returned False" in str(exc_info.value) or (
+            exc_info.value.cause is not None
+            and "complete() still returned False" in str(exc_info.value.cause)
+        )
+
+        ok_flag = str(tmp_path / "created.flag")
+        summary = await run_task(
+            temporal_env.client,
+            CustomCompleteNoOutputTask(flag_path=ok_flag, should_create=True),
+            task_queue=queue,
+        )
+        assert summary.succeeded()
+
+
+_CHECK_ATTEMPTS: dict[str, int] = {}
+_THREAD_NAMES: dict[str, str] = {}
+
+
+@dataclass(frozen=True)
+class FlakyChecksTask(Task):
+    run_key: str
+    work_dir: str
+    fail_complete_times: int = 0
+    fail_requires_times: int = 0
+    fail_run_once: bool = False
+
+    def complete(self) -> bool:
+        k = f"{self.run_key}:complete"
+        _CHECK_ATTEMPTS[k] = _CHECK_ATTEMPTS.get(k, 0) + 1
+        if _CHECK_ATTEMPTS[k] <= self.fail_complete_times:
+            raise RuntimeError("transient complete error")
+        return self.output().exists()
+
+    def requires(self) -> list[Task]:
+        k = f"{self.run_key}:requires"
+        _CHECK_ATTEMPTS[k] = _CHECK_ATTEMPTS.get(k, 0) + 1
+        if _CHECK_ATTEMPTS[k] <= self.fail_requires_times:
+            raise RuntimeError("transient requires error")
+        return []
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/flaky_checks_{self.run_key}.txt")
+
+    def run(self) -> None:
+        k = f"{self.run_key}:run"
+        _CHECK_ATTEMPTS[k] = _CHECK_ATTEMPTS.get(k, 0) + 1
+        if self.fail_run_once and _CHECK_ATTEMPTS[k] == 1:
+            raise RuntimeError("run failed on attempt 1")
+        self.output().write_text("ok")
+
+
+@dataclass(frozen=True)
+class ThreadProbeTask(Task):
+    run_key: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/probe_{self.run_key}.txt")
+
+    def run(self) -> None:
+        _THREAD_NAMES[self.run_key] = threading.current_thread().name
+        self.set_status_message("running on custom executor")
+        self.output().write_text(threading.current_thread().name)
+
+
+@dataclass(frozen=True)
+class ScheduledDateTask(Task):
+    work_dir: str
+    run_date: date = date(2000, 1, 1)
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/sched_{self.run_date.isoformat()}.txt")
+
+    def run(self) -> None:
+        self.output().write_text(self.run_date.isoformat())
+
+
+async def test_is_complete_and_requires_retry_by_default_while_run_defaults_to_1(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"retry-defaults-q-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        # 1. Transient complete() & requires() failures succeed automatically (default check_max_attempts=3)
+        t_ok = FlakyChecksTask(
+            run_key=f"{run_key}-ok",
+            work_dir=str(tmp_path),
+            fail_complete_times=1,
+            fail_requires_times=1,
+            fail_run_once=False,
+        )
+        summary = await run_task(temporal_env.client, t_ok, task_queue=queue)
+        assert summary.succeeded()
+        assert _CHECK_ATTEMPTS[f"{run_key}-ok:complete"] >= 2
+        assert _CHECK_ATTEMPTS[f"{run_key}-ok:requires"] == 2
+
+        # 2. run() still defaults to max_attempts=1 and fails on first error
+        t_fail = FlakyChecksTask(
+            run_key=f"{run_key}-fail",
+            work_dir=str(tmp_path),
+            fail_run_once=True,
+        )
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(temporal_env.client, t_fail, task_queue=queue)
+        summary_fail = extract_summary_from_error(exc_info.value)
+        assert summary_fail is not None
+        assert _CHECK_ATTEMPTS[f"{run_key}-fail:run"] == 1
+        assert (
+            summary_fail.outcomes[TaskSpec.from_task(t_fail).task_id()].status
+            == TaskStatus.FAILED
+        )
+
+
+async def test_activity_executor_used_for_sync_task_methods(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"exec-q-{run_key}"
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="gooigi-custom") as pool:
+        async with create_worker(
+            temporal_env.client, task_queue=queue, activity_executor=pool
+        ):
+            task = ThreadProbeTask(run_key=run_key, work_dir=str(tmp_path))
+            summary = await run_task(temporal_env.client, task, task_queue=queue)
+            assert summary.succeeded()
+            assert _THREAD_NAMES[run_key].startswith("gooigi-custom")
+
+
+async def test_worker_allowed_modules_blocks_disallowed_and_permits_allowed(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"allow-q-{run_key}"
+    task = ThreadProbeTask(run_key=f"{run_key}-allow", work_dir=str(tmp_path))
+
+    # Disallowed module fails fast with ModuleNotAllowedError
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        allowed_modules=("some.other.package",),
+    ):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await run_task(temporal_env.client, task, task_queue=queue)
+        summary = extract_summary_from_error(exc_info.value)
+        assert summary is not None
+        outcome = summary.outcomes[TaskSpec.from_task(task).task_id()]
+        assert outcome.status == TaskStatus.FAILED
+        assert outcome.error is not None
+        assert "ModuleNotAllowedError" in outcome.error
+
+    # Allowed module succeeds
+    async with create_worker(
+        temporal_env.client,
+        task_queue=queue,
+        allowed_modules=(ThreadProbeTask.__module__,),
+    ):
+        summary_ok = await run_task(temporal_env.client, task, task_queue=queue)
+        assert summary_ok.succeeded()
+
+
+async def test_run_task_deduplicate_uses_deterministic_workflow_id(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"dedup-q-{run_key}"
+    task = ThreadProbeTask(run_key=run_key, work_dir=str(tmp_path))
+    expected_wf_id = deterministic_workflow_id(TaskSpec.from_task(task))
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        s1 = await run_task(
+            temporal_env.client, task, task_queue=queue, deduplicate=True
+        )
+        assert s1.succeeded()
+        desc = await temporal_env.client.get_workflow_handle(expected_wf_id).describe()
+        assert desc.id == expected_wf_id
+
+        # Second call with deduplicate=True reuses the deterministic ID cleanly
+        s2 = await run_task(
+            temporal_env.client, task, task_queue=queue, deduplicate=True
+        )
+        assert s2.succeeded()
+        assert s2.counts()[TaskStatus.ALREADY_DONE] == 1
+
+
+async def test_schedule_task_overlap_policy_and_logical_date_injection(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"sched-q-{run_key}"
+    sched_id = f"sched-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        task = ScheduledDateTask(work_dir=str(tmp_path))
+        handle = await schedule_task(
+            temporal_env.client,
+            task,
+            schedule_id=sched_id,
+            interval=timedelta(hours=24),
+            task_queue=queue,
+            logical_date_param="run_date",
+        )
+        desc = await handle.describe()
+        assert desc.schedule.policy.overlap == ScheduleOverlapPolicy.SKIP
+        await handle.delete()
+
+        # Verify DAGWorkflow logical_date_param injects workflow date when executed
+        wf_handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(
+                root=TaskSpec.from_task(task),
+                logical_date_param="run_date",
+                logical_date_format="date",
+            ),
+            id=f"gooigi-logical-{run_key}",
+            task_queue=queue,
+        )
+        summary = await wf_handle.result()
+        assert summary.succeeded()
+        created = list(tmp_path.glob("sched_*.txt"))
+        assert len(created) == 1
+        assert created[0].read_text() != "2000-01-01"
+
+
+_CANCEL_STARTED: dict[str, threading.Event] = {}
+_CANCEL_OBSERVED: dict[str, threading.Event] = {}
+
+
+@dataclass(frozen=True)
+class CooperativeSyncCancelTask(Task):
+    run_key: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/coop_{self.run_key}.txt")
+
+    def run(self) -> None:
+        _CANCEL_STARTED.setdefault(self.run_key, threading.Event()).set()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self.is_cancelled():
+                _CANCEL_OBSERVED.setdefault(self.run_key, threading.Event()).set()
+                return
+            time.sleep(0.05)
+        self.output().write_text("completed-without-cancel")
+
+
+async def test_sync_task_is_cancelled_flips_true_on_activity_cancellation(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"coop-cancel-q-{run_key}"
+    started = _CANCEL_STARTED.setdefault(run_key, threading.Event())
+    observed = _CANCEL_OBSERVED.setdefault(run_key, threading.Event())
+
+    async with create_worker(
+        temporal_env.client, task_queue=queue, heartbeat_interval_seconds=0.1
+    ):
+        task = CooperativeSyncCancelTask(run_key=run_key, work_dir=str(tmp_path))
+        handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(
+                root=TaskSpec.from_task(task),
+                heartbeat_timeout_seconds=2,
+            ),
+            id=f"gooigi-coop-cancel-{run_key}",
+            task_queue=queue,
+        )
+        assert await asyncio.to_thread(started.wait, 10.0)
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        assert await asyncio.to_thread(observed.wait, 5.0)
+        assert not (tmp_path / f"coop_{run_key}.txt").exists()

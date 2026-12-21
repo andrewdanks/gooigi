@@ -32,7 +32,7 @@ Gooigi requires **Python 3.12+**.
 
 Every task is a frozen Python dataclass inheriting from `gooigi.Task`. User task modules never import `temporalio`.
 
-Standard typed fields (`str`, `int`, `float`, `bool`, `date`, `datetime`, `timedelta`, `Path`, `Enum`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded to canonical JSON across Temporal, the CLI, and the Web UI.
+Standard typed fields (`str`, `int`, `float`, `bool`, `date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded to canonical JSON across Temporal, the CLI, and the Web UI.
 
 ```python
 # pipeline.py
@@ -92,6 +92,21 @@ Add `--ui` to keep the interactive Web UI open on port `8082` (`127.0.0.1:8082`)
 gooigi pipeline:CountEvents --local --ui \
   --param date=2026-01-15 \
   --param work_dir=/tmp/gooigi_quickstart
+```
+
+### Run Against a Persistent Local Temporal Server
+
+When iterating across multiple runs (or testing workers and the Web UI separately), run Temporal's dev server in one terminal, a Gooigi worker in a second, and the UI in a third:
+
+```bash
+# Terminal 1: local Temporal server (gRPC on :7233, Temporal UI on :8233)
+temporal server start-dev
+
+# Terminal 2: Gooigi worker
+gooigi worker --task-queue default --resource db=2
+
+# Terminal 3: Gooigi Web UI (http://127.0.0.1:8082)
+gooigi ui --open
 ```
 
 Or run programmatically in Python (useful for integration tests):
@@ -236,11 +251,14 @@ class DynamicRollup(gooigi.Task):
         self.output().write_text("".join(t.read_text() for t in outputs))
 ```
 
+!!! note "Code before `yield` re-executes on resume"
+    Because yielding unmet tasks releases the worker activity slot, `run()` starts again from the top once those dependencies finish (matching classic Luigi), with previously completed `yield`s resolving immediately. Keep pre-`yield` setup fast and idempotent, or cache expensive intermediate state with `self.set_checkpoint()` / `self.get_last_checkpoint()`.
+
 `requires()` (paired with `await self.ainput()`), `complete()`, and custom `Target` methods also accept `async def`.
 
 ## 5. Retries, Target Verification & Heartbeat Checkpoints
 
-Configure per-task execution policy via `TaskConfig`:
+Configure per-task execution policy via `TaskConfig`. Leave `config = gooigi.TaskConfig(...)` unannotated for class-level config so dataclass field ordering is unaffected (or declare `config: gooigi.TaskConfig = field(default_factory=...)` after required fields if you need per-instance config overrides):
 
 ```python
 @dataclass(frozen=True)
@@ -272,33 +290,35 @@ class ResumableBatchJob(gooigi.Task):
 !!! warning "Heartbeat checkpoints are best-effort bookmarks"
     Temporal SDK Core throttles heartbeats asynchronously (up to `min(heartbeat_timeout * 0.8, 60s)`). Treat `set_checkpoint()` as an at-least-once cursor for **idempotent** batch work with small payloads (an offset or page token), not a transactional commit log.
 
-## 6. Cascading Target Versioning
+## 6. Cascading Target Versioning (`Task.fingerprint()`)
 
-Opt into Merkle-hashed invalidation by setting `TaskConfig(version=...)` on your versioned tasks (including the root/downstream task you run). When an upstream task bumps its version (`"1"` -> `"2"`), Gooigi automatically invalidates and recomputes versioned downstream targets — even across unversioned intermediate tasks — while untouched branches remain `ALREADY_DONE`:
+To invalidate downstream targets whenever an upstream parameter or version field changes, declare version fields as ordinary dataclass parameters and embed `self.fingerprint()` in `output()`.
+
+`self.fingerprint()` returns a deterministic 12-character SHA-256 hex digest covering the task's own `task_id()` and its static `requires()` subgraph. Bumping an upstream field automatically changes every affected downstream target path — even across intermediate tasks — while untouched branches stay `ALREADY_DONE` and prior outputs remain intact without sidecar files:
 
 ```python
 @dataclass(frozen=True)
 class ExtractUsers(gooigi.Task):
     work_dir: str
-    config = gooigi.TaskConfig(version="2")
+    schema_version: str = "2"
 
     def output(self) -> gooigi.LocalTarget:
-        return gooigi.LocalTarget(f"{self.work_dir}/users.json")
+        return gooigi.LocalTarget(f"{self.work_dir}/users_{self.fingerprint()}.json")
 
     def run(self) -> None:
-        self.output().write_json({"schema": self.config.version})
+        self.output().write_json({"schema": self.schema_version})
 
 
 @dataclass(frozen=True)
 class BuildReport(gooigi.Task):
     work_dir: str
-    config = gooigi.TaskConfig(version="1")
+    users_version: str = "2"
 
     def requires(self) -> gooigi.Task:
-        return ExtractUsers(work_dir=self.work_dir)
+        return ExtractUsers(work_dir=self.work_dir, schema_version=self.users_version)
 
     def output(self) -> gooigi.LocalTarget:
-        return gooigi.LocalTarget(f"{self.work_dir}/report.json")
+        return gooigi.LocalTarget(f"{self.work_dir}/report_{self.fingerprint()}.json")
 
     def run(self) -> None:
         users = self.input().read_json()

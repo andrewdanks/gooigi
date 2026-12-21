@@ -33,7 +33,6 @@ class FetchBoxScore(gooigi.Task):
     matchup: str
     data_dir: str = "/tmp/hockey"
     config = gooigi.TaskConfig(
-        version="1",
         resources={"stats_api": 1},  # Cluster-wide concurrency limit across workers
         max_attempts=3,
         heartbeat_timeout_seconds=10,
@@ -55,16 +54,16 @@ class FetchBoxScore(gooigi.Task):
 class ComputeSkaterXG(gooigi.Task):
     game_date: datetime.date
     data_dir: str = "/tmp/hockey"
-    config = gooigi.TaskConfig(
-        version="2",  # Bumping version invalidates downstream targets automatically
-        resources={"analytics_db": 1},
-    )
+    model_version: str = "2"  # Bumping this changes self.fingerprint() downstream
+    config = gooigi.TaskConfig(resources={"analytics_db": 1})
 
     def requires(self) -> gooigi.Task:
         return FetchGameSchedule(game_date=self.game_date, data_dir=self.data_dir)
 
     def output(self) -> gooigi.LocalTarget:
-        return gooigi.LocalTarget(f"{self.data_dir}/skater_xg_{self.game_date}.json")
+        return gooigi.LocalTarget(
+            f"{self.data_dir}/skater_xg_{self.game_date}_{self.fingerprint()}.json"
+        )
 
     def run(self) -> Generator[list[gooigi.Task], list[gooigi.LocalTarget], None]:
         games = self.input().read_json()["games"]
@@ -120,11 +119,11 @@ Re-running the same command skips all completed tasks as `ALREADY_DONE`.
 
     `ResourceManagerWorkflow` enforces cluster-wide concurrency limits (`resources={"db": 2}`) with atomic multi-resource acquisition, FIFO waiter fairness, lease TTLs, and Continue-As-New.
 
--   **Cascading Merkle Versioning**
+-   **Cascading Target Fingerprints**
 
     ---
 
-    Set `TaskConfig(version="2")` on an upstream task to automatically invalidate and recompute downstream targets (even across unversioned intermediates) while untouched branches stay `ALREADY_DONE`.
+    Embed `self.fingerprint()` in `output()` paths or table names so bumping an upstream version parameter invalidates affected downstream targets while untouched branches stay `ALREADY_DONE`.
 
 -   **Production Workers, Schedules & Web UI**
 

@@ -1,0 +1,97 @@
+[project]
+site_name = "Gooigi"
+site_description = "Target-driven Python data pipelines backed by Temporal durable execution."
+site_url = "https://andrewdanks.github.io/gooigi/"
+repo_url = "https://github.com/andrewdanks/gooigi"
+repo_name = "andrewdanks/gooigi"
+
+extra_css = [
+    "stylesheets/extra.css",
+]
+
+nav = [
+    { "Home" = "index.md" },
+    { "Getting Started" = "getting-started.md" },
+    { "Guides" = [
+        { "Architecture" = "architecture.md" },
+        { "Production Deployment" = "guides/production.md" },
+        { "Migrating from Luigi" = "migration-from-luigi.md" },
+    ] },
+    { "Reference" = [
+        { "CLI Reference" = "cli.md" },
+        { "API Reference" = "reference.md" },
+    ] },
+]
+
+[project.theme]
+variant = "modern"
+logo = "images/icon.svg"
+favicon = "images/icon.svg"
+features = [
+    "content.code.annotate",
+    "content.code.copy",
+    "content.tooltips",
+    "navigation.instant",
+    "navigation.instant.progress",
+    "navigation.sections",
+    "navigation.tabs",
+    "navigation.tabs.sticky",
+    "navigation.top",
+    "search.highlight",
+    "toc.follow",
+]
+
+[project.theme.font]
+text = "Inter"
+code = "JetBrains Mono"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["src"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+show_source = true
+show_root_heading = true
+show_signature_annotations = true
+separate_signature = true
+members_order = "source"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+md_in_html = {}
+tables = {}
+
+[project.markdown_extensions.toc]
+permalink = true
+
+[project.markdown_extensions."pymdownx.details"]
+
+[project.markdown_extensions."pymdownx.highlight"]
+anchor_linenums = true
+
+[project.markdown_extensions."pymdownx.inlinehilite"]
+
+[project.markdown_extensions."pymdownx.tabbed"]
+alternate_style = true
+
+[project.markdown_extensions."pymdownx.superfences"]
+custom_fences = [
+    { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]

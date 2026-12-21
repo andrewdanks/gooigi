@@ -32,13 +32,16 @@ from gooigi.task import (
     param,
 )
 from gooigi.worker import (
+    GOOIGI_TASK_FAMILY_ATTR,
     connect_client,
     create_worker,
+    deterministic_workflow_id,
     ensure_resource_manager,
     extract_summary_from_error,
     run_backfill,
     run_task,
     schedule_task,
+    start_dag_workflow,
 )
 from gooigi.workflow import DAGRunInput, DAGWorkflow
 
@@ -49,6 +52,7 @@ except PackageNotFoundError:  # pragma: no cover
 
 __all__ = [
     "DEFAULT_RESOURCE_MANAGER_ID",
+    "GOOIGI_TASK_FAMILY_ATTR",
     "DAGEdge",
     "DAGRunInput",
     "DAGSnapshot",
@@ -72,6 +76,7 @@ __all__ = [
     "__version__",
     "connect_client",
     "create_worker",
+    "deterministic_workflow_id",
     "ensure_resource_manager",
     "extract_summary_from_error",
     "format_execution_summary",
@@ -79,4 +84,5 @@ __all__ = [
     "run_backfill",
     "run_task",
     "schedule_task",
+    "start_dag_workflow",
 ]

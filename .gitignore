@@ -25,8 +25,9 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
-# Documentation build output
+# Documentation build output & cache
 site/
+.cache/
 
 # OS & editor files
 .DS_Store

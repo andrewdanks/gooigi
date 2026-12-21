@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 import uuid
 
@@ -16,7 +16,6 @@ from gooigi import (
     LocalTarget,
     Target,
     Task,
-    TaskConfig,
     TaskSpec,
     TaskStatus,
     create_worker,
@@ -163,11 +162,10 @@ async def test_async_generator_dynamic_yield_releases_slot_and_preserves_checkpo
 
 
 # ---------------------------------------------------------------------------
-# Async Target (async exists / version_matches / record_version)
+# Async Target (async exists)
 # ---------------------------------------------------------------------------
 
 _ASYNC_STORE: dict[str, str] = {}
-_ASYNC_VERSIONS: dict[str, str] = {}
 
 
 @dataclass(frozen=True)
@@ -177,17 +175,6 @@ class AsyncMemoryTarget(Target):
     async def exists(self) -> bool:
         await asyncio.sleep(0)
         return self.key in _ASYNC_STORE
-
-    async def version_matches(self, expected_version: str) -> bool:
-        await asyncio.sleep(0)
-        return (
-            self.key in _ASYNC_STORE
-            and _ASYNC_VERSIONS.get(self.key) == expected_version
-        )
-
-    async def record_version(self, version: str) -> None:
-        await asyncio.sleep(0)
-        _ASYNC_VERSIONS[self.key] = version
 
     def write(self, value: str) -> None:
         _ASYNC_STORE[self.key] = value
@@ -200,51 +187,44 @@ class AsyncMemoryTarget(Target):
 class AsyncVersionedTask(Task):
     key: str
     payload: str
-    config: TaskConfig = field(default_factory=lambda: TaskConfig(version="v1"))
+    version: str = "v1"
 
     def output(self) -> AsyncMemoryTarget:
-        return AsyncMemoryTarget(key=self.key)
+        return AsyncMemoryTarget(key=f"{self.key}:{self.fingerprint()}")
 
     async def run(self) -> None:
         await asyncio.sleep(0)
         self.output().write(self.payload)
 
 
-async def test_async_target_exists_and_versioning(
+async def test_async_target_exists_and_fingerprint(
     temporal_env: WorkflowEnvironment,
 ) -> None:
     run_key = uuid.uuid4().hex[:8]
     queue = f"async-target-q-{run_key}"
     store_key = f"mem-{run_key}"
 
-    t1 = AsyncVersionedTask(
-        key=store_key,
-        payload="first",
-        config=TaskConfig(version="v1"),
-    )
-    t2 = AsyncVersionedTask(
-        key=store_key,
-        payload="second",
-        config=TaskConfig(version="v2"),
-    )
+    t1 = AsyncVersionedTask(key=store_key, payload="first", version="v1")
+    t2 = AsyncVersionedTask(key=store_key, payload="second", version="v2")
 
     async with create_worker(temporal_env.client, task_queue=queue):
         s1 = await run_task(temporal_env.client, t1, task_queue=queue)
         assert s1.succeeded()
         assert s1.counts()[TaskStatus.SUCCEEDED] == 1
-        assert _ASYNC_STORE[store_key] == "first"
+        assert t1.output().read() == "first"
 
-        # Same version -> pruned as ALREADY_DONE via async version_matches()
+        # Same fingerprint -> pruned as ALREADY_DONE via async exists()
         s2 = await run_task(temporal_env.client, t1, task_queue=queue)
         assert s2.succeeded()
         assert s2.counts()[TaskStatus.ALREADY_DONE] == 1
-        assert _ASYNC_STORE[store_key] == "first"
+        assert t1.output().read() == "first"
 
-        # Bumped version -> recomputed and async record_version() updates metadata
+        # Bumped version -> new fingerprint key -> recomputed without clobbering v1
         s3 = await run_task(temporal_env.client, t2, task_queue=queue)
         assert s3.succeeded()
         assert s3.counts()[TaskStatus.SUCCEEDED] == 1
-        assert _ASYNC_STORE[store_key] == "second"
+        assert t2.output().read() == "second"
+        assert t1.output().read() == "first"
 
 
 # ---------------------------------------------------------------------------
