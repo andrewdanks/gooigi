@@ -13,41 +13,41 @@
   <a href="https://andrewdanks.github.io/gooigi/"><img alt="Docs" src="https://img.shields.io/badge/docs-zensical-2ea87e.svg" /></a>
 </p>
 
-**Target-driven Python data pipelines backed by [Temporal](https://github.com/temporalio/temporal) durable execution** — a modern re-implementation of Spotify's **[Luigi](https://github.com/spotify/luigi)**.
+Gooigi is a modern workflow engine modeled after [Luigi's](https://github.com/spotify/luigi) target-driven batch pipelines, executed on [Temporal](https://github.com/temporalio/temporal) for high scalability.
+
+### Key Features
+- Declarative, dynamic DAGs
+- Simple 
+- Versioned Targets
+- Logical Concurrency Control
+- Heartbeats
+- Checkpoints
+- Asyncio support
+- Web UI
 
 ![Gooigi Web UI demo showing live task progress, dynamic yield fan-out, resource contention, and traceback inspection](docs/images/gooigi-demo.gif)
 
-## Why Gooigi?
+## Motivation
 
-Classic **Luigi** nailed the authoring model: tasks declare what artifacts they produce (`output()`) and what upstream tasks they need (`requires()`), and the engine resolves the DAG backwards from the target—skipping anything already materialized. Where Luigi fell short was operations: its single-process central scheduler (`luigid`) kept state in memory on one host and didn't scale horizontally.
+Luigi has an intuitive, declarative model for building dynamic DAGs, but it lacks scalability due to its centralized scheduler.  It also lacks modern Python idoms such as `dataclass`, type-safety, `asyncio`.  It's also unsuitable for Production as it lacks proper security and audit history.
 
-Modern alternatives each make a heavy tradeoff:
+Data Orchestration can be naturally modeled by durable execution, and Temporal provides that robust foundation needed for distributed workers and horizontally scalable scheduling. But Gooigi hides away the complexity of determinism and replays from Temporal while providing an opinionated data layer inspired by Luigi's Target-driven declarative model. 
 
-- **Airflow, Dagster, and Prefect** require running and maintaining a dedicated scheduler database, asset catalog, and platform control plane.
-- **Raw Temporal** gives you rock-solid distributed execution, retries, heartbeats, and horizontal workers—but makes data engineers write workflow determinism boilerplate and rebuild target checks, DAG deduplication, and task serialization from scratch.
+### Improvements over Luigi
 
-**Gooigi combines Luigi's ergonomics with Temporal's runtime, with zero metadata database to operate.** You write plain frozen Python dataclasses with zero `temporalio` imports; Temporal manages distributed execution, retries, checkpoints, schedules, and history, while your storage targets remain the source of truth for what's complete.
+- Frozen `@dataclass` tasks supporting sync and `asyncio`
+- Standard library types (`date`, `datetime`, `Path`, `UUID`, `Decimal`, `Enum`, collections).
+- Versioned Targets
+- Checkpoints
+- Audit and history
+- Security 
 
-## Key Features
+### Why Temporal?
 
-- **Plain typed Python tasks**: Define `@dataclass(frozen=True)` tasks with zero `temporalio` imports, automatic stdlib type serialization (`date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, collections, nested dataclasses), `param(significant=False)`, and native `async def` or sync methods.
-- **Target-driven backward pruning**: Keep Luigi's `requires()` / `output()` / `input()` / `run()`, atomic `LocalTarget` and cloud `FsspecTarget` (S3, GCS, Azure), `ExternalTask`, `WrapperTask`, and post-`run()` output verification (`verify_complete=True`).
-- **Dynamic `yield` fan-out**: Yield tasks mid-`run()` (sync or `async def`) when dependencies are only known at runtime. Yielding releases both the Temporal worker slot and any held resource leases until those dependencies finish.
-- **Fenced global resource leases**: Enforce cluster-wide concurrency limits (`resources={"postgres": 2, "gpu": 1}`) via a durable `ResourceManagerWorkflow` with atomic multi-resource acquisition, FIFO fairness, automatic lease renewal, and self-healing TTLs.
-- **Cascading target fingerprints**: Embed `self.fingerprint()` in `output()` paths or table names so bumping an upstream parameter or version field recomputes only affected downstream branches—with zero sidecar files.
-- **Built-in durable ops & stateless Web UI**: Heartbeat checkpoints (`set_checkpoint()` / `get_last_checkpoint()`), dedicated worker queues (`task_queue="gpu"`), Temporal Cloud/mTLS, recurring `schedule_task()`, bounded `run_backfill()`, and a stateless `gooigi ui` server reading directly from Temporal.
-
-## Classic Luigi → Gooigi
-
-| Classic Luigi | Gooigi |
-| --- | --- |
-| `luigi.Task` + `luigi.DateParameter()` | `@dataclass(frozen=True)` + `date: datetime.date` |
-| `luigi.Parameter(significant=False)` | `param(significant=False)` |
-| `luigi.LocalTarget` | `gooigi.LocalTarget` (atomic write-then-rename) / `gooigi.FsspecTarget` |
-| `yield DynamicTask(...)` | `yield DynamicTask(...)` (releases worker slot & resource lease) |
-| `resources = {"db": 1}` + `luigid` | `config = TaskConfig(resources={"db": 1})` + `ResourceManagerWorkflow` |
-| `luigid` Web UI + metadata DB | `gooigi ui` (stateless, reads directly from Temporal) |
-| Cron + `luigi --module ...` | `gooigi.schedule_task(...)` / `gooigi.run_backfill(...)` |
+- Luigi doesn't scale beyond O(10k) tasks at a time.  Temporal provides that ability to scale to millions.
+- Those who enjoy Luigi's simple model do not need to worry about quickly outgrowing its limitations
+- Temporal is easy to deploy and manage for small-to-medium scale.
+- Can easily be extended to support multiple languages
 
 ## Install & Quickstart
 
@@ -57,7 +57,7 @@ pip install "gooigi[ui]"
 pip install "gooigi[ui,storage]"
 ```
 
-Save a self-contained pipeline in `pipeline.py`:
+Save a pipeline in `pipeline.py`:
 
 ```python
 from dataclasses import dataclass
@@ -91,13 +91,13 @@ class DailyReport(gooigi.Task):
         self.output().write_text(f"{metrics['date']}: {metrics['visits']} visits\n")
 ```
 
-Run it locally with zero external setup and inspect it in the live Web UI (re-running skips completed tasks as `ALREADY_DONE`):
+Run it locally with an ephemeral Temporal server and inspect it in the Web UI (re-running skips completed tasks as `ALREADY_DONE`):
 
 ```bash
 gooigi pipeline:DailyReport --local --ui --param date=2026-01-15
 ```
 
-Or drive it programmatically from Python against any Temporal server:
+Or run it from Python against a Temporal server:
 
 ```python
 import asyncio
@@ -120,9 +120,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-## Richer Example: Checkpoints, Dynamic Fan-Out & Resource Limits
+## Extended Example
 
-An excerpt from [`examples/hockey_stats.py`](examples/hockey_stats.py) showing heartbeat checkpoints, dynamic `yield` fan-out, cluster-wide resource limits, and cascading version bumps:
+From [`examples/hockey_stats.py`](examples/hockey_stats.py), showing heartbeat checkpoints, dynamic `yield` fan-out, resource limits, and cascading fingerprints:
 
 ```python
 from collections.abc import Generator
@@ -137,7 +137,7 @@ class FetchBoxScore(gooigi.Task):
     matchup: str
     data_dir: str = "/tmp/hockey"
     config = gooigi.TaskConfig(
-        resources={"stats_api": 1},  # Cluster-wide concurrency limit across workers
+        resources={"stats_api": 1},
         max_attempts=3,
         heartbeat_timeout_seconds=10,
     )
@@ -146,7 +146,6 @@ class FetchBoxScore(gooigi.Task):
         return gooigi.LocalTarget(f"{self.data_dir}/boxscore_{self.game_id}.json")
 
     def run(self) -> None:
-        # Resume mid-work from Temporal Heartbeat checkpoints on retry
         last_period: int = self.get_last_checkpoint(default=0)
         for period in range(last_period + 1, 4):
             self.set_status_message(f"{self.matchup}: ingesting period {period}/3")
@@ -172,7 +171,6 @@ class ComputeSkaterXG(gooigi.Task):
 
     def run(self) -> Generator[list[gooigi.Task], list[gooigi.LocalTarget], None]:
         games = self.input().read_json()["games"]
-        # Dynamically fan out; releases worker slot & DB lease while waiting
         box_targets = yield [
             FetchBoxScore(
                 game_id=g["game_id"], matchup=g["matchup"], data_dir=self.data_dir
@@ -182,14 +180,14 @@ class ComputeSkaterXG(gooigi.Task):
         self.output().write_json([t.read_json() for t in box_targets])
 ```
 
-Run it locally with the live Web UI:
+Run it locally with the Web UI:
 
 ```bash
 uv run gooigi examples.hockey_stats:PublishNightlyReport --local --ui \
   --param game_date=2026-01-15 --resource stats_api=2 --resource analytics_db=1
 ```
 
-## Production CLI & Development
+## CLI & Development
 
 Run against a Temporal server:
 
@@ -206,16 +204,16 @@ From a cloned repository:
 ```bash
 uv sync --group dev --extra ui --extra storage
 
-# Run the test suite (zero external setup via WorkflowEnvironment.start_local())
+# Run the test suite (uses Temporal's local dev server, no external setup)
 uv run pytest
 
-# Run the hockey analytics demo locally (add --include-failure for partial failure isolation)
+# Run the hockey stats example locally (add --include-failure to see partial failure isolation)
 uv run python examples/hockey_stats.py --include-failure
 ```
 
 ## Documentation
 
-Full documentation is hosted at [andrewdanks.github.io/gooigi](https://andrewdanks.github.io/gooigi/):
+Full docs at [andrewdanks.github.io/gooigi](https://andrewdanks.github.io/gooigi/):
 
 - [Getting Started](docs/getting-started.md)
 - [Architecture & Tradeoffs](docs/architecture.md) (including [Limitations](docs/architecture.md#limitations))
