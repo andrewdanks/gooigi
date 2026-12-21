@@ -779,7 +779,7 @@ class Task:
                 raise ValueError(f"Cycle detected while fingerprinting {tid}")
             visiting.add(tid)
             try:
-                deps = task.requires()
+                deps: Any = task.requires()
                 if inspect.isawaitable(deps):
                     if inspect.iscoroutine(deps):
                         deps.close()

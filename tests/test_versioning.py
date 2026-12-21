@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 import uuid
 
 import pytest
@@ -203,7 +204,7 @@ def test_fingerprint_detects_cycles_and_rejects_async_requires() -> None:
     with pytest.raises(ValueError, match="Cycle detected"):
         CycleA().fingerprint()
 
-    with pytest.raises(TypeError, match="async requires"):
+    with pytest.raises(TypeError, match=r"requires\(\) is async"):
         AsyncRequiresTask().fingerprint()
 
 
@@ -281,7 +282,7 @@ def test_fingerprint_preserves_dict_keys_and_nested_structure() -> None:
         work_dir: str
         reverse_list: bool = param(default=False, significant=False)
 
-        def requires(self) -> dict[str, list[Task]]:
+        def requires(self) -> Any:
             items: list[Task] = [
                 LeafExtract(work_dir=self.work_dir, schema_version="1"),
                 ReferenceData(work_dir=self.work_dir),
@@ -349,9 +350,7 @@ async def test_versioned_wrapper_task_prunes_unchanged_and_recomputes_bumped_bra
     wrapper_v2 = VersionedWrapper(
         work_dir=str(tmp_path), run_key=run_key, branch_a_version="2"
     )
-    branch_a_v1_id = TaskSpec.from_task(
-        VersionedBranch(name="a", work_dir=str(tmp_path), run_key=run_key, version="1")
-    ).task_id()
+    wrapper_v1_id = TaskSpec.from_task(wrapper_v1).task_id()
     branch_a_v2_id = TaskSpec.from_task(
         VersionedBranch(name="a", work_dir=str(tmp_path), run_key=run_key, version="2")
     ).task_id()
@@ -367,8 +366,8 @@ async def test_versioned_wrapper_task_prunes_unchanged_and_recomputes_bumped_bra
 
         s2 = await run_task(temporal_env.client, wrapper_v1, task_queue=queue)
         assert s2.succeeded()
-        assert s2.outcomes[branch_a_v1_id].status == TaskStatus.ALREADY_DONE
-        assert s2.outcomes[branch_b_id].status == TaskStatus.ALREADY_DONE
+        assert s2.outcomes[wrapper_v1_id].status == TaskStatus.ALREADY_DONE
+        assert s2.counts()[TaskStatus.SUCCEEDED] == 0
 
         s3 = await run_task(temporal_env.client, wrapper_v2, task_queue=queue)
         assert s3.succeeded()
