@@ -16,38 +16,39 @@
 Gooigi is a modern workflow engine modeled after [Luigi's](https://github.com/spotify/luigi) target-driven batch pipelines, executed on [Temporal](https://github.com/temporalio/temporal) for high scalability.
 
 ### Key Features
-- Declarative, dynamic DAGs
-- Simple 
-- Versioned Targets
-- Logical Concurrency Control
-- Heartbeats
-- Checkpoints
-- Asyncio support
-- Web UI
+
+- **Declarative, dynamic DAGs**: Tasks declare their dependencies and outputs up front, and can `yield` new tasks mid-run when dependencies depend on runtime data.
+- **Simple API**: Tasks are minimal boilerplate, simple Python dataclasses
+- **Versioned Targets**: Each task declares an output target whose existence determines whether the task is already done and can be skipped. Changing an upstream parameter or version field only recomputes affected downstream tasks.
+- **Logical concurrency control**: Enforce cluster-wide limits on shared resources (`resources={"db": 2}`) with atomic multi-resource acquisition and FIFO queuing.
+- **Checkpoints**: Persist intermediate progress (`set_checkpoint()` / `get_last_checkpoint()`) so retried tasks resume where they left off.
+- **Asyncio support**: Write `run()`, `requires()`, and `complete()` as regular Python functions or `async def` coroutines.
+- **Heartbeats**: Detect stalled workers promptly and report live status messages and progress percentages during long-running tasks.
+- **Web UI**: Inspect live DAG runs, progress, resource contention, and tracebacks with `gooigi ui`, backed directly by Temporal with no extra database.
 
 ![Gooigi Web UI demo showing live task progress, dynamic yield fan-out, resource contention, and traceback inspection](docs/images/gooigi-demo.gif)
 
 ## Motivation
 
-Luigi has an intuitive, declarative model for building dynamic DAGs, but it lacks scalability due to its centralized scheduler.  It also lacks modern Python idoms such as `dataclass`, type-safety, `asyncio`.  It's also unsuitable for Production as it lacks proper security and audit history.
+Luigi's target-driven model is an intuitive, declarative way to build batch pipelines and dynamic DAGs: each task declares what it needs (`requires()`) and what it produces (`output()`), and the runner skips any task whose target already exists. In practice, Luigi is held back by its single-process central scheduler, its lack of modern Python idioms (`dataclass`, type safety, `asyncio`), and the absence of production-grade security and audit history.
 
-Data Orchestration can be naturally modeled by durable execution, and Temporal provides that robust foundation needed for distributed workers and horizontally scalable scheduling. But Gooigi hides away the complexity of determinism and replays from Temporal while providing an opinionated data layer inspired by Luigi's Target-driven declarative model. 
+Data orchestration maps naturally to durable execution. Temporal provides distributed workers, retries, and horizontally scalable scheduling out of the box. Gooigi hides Temporal's determinism and replay rules behind an opinionated data layer modeled on Luigi's target-driven API.
 
 ### Improvements over Luigi
 
-- Frozen `@dataclass` tasks supporting sync and `asyncio`
-- Standard library types (`date`, `datetime`, `Path`, `UUID`, `Decimal`, `Enum`, collections).
-- Versioned Targets
-- Checkpoints
-- Audit and history
-- Security 
+- **Modern Python tasks**: Frozen `@dataclass` tasks with full static type checking and native sync / `asyncio` support, replacing Luigi's custom `Parameter` descriptors.
+- **Standard library types**: Automatic serialization for `date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, collections, and more.
+- **Versioned targets**: `self.fingerprint()` hashes a task's significant parameters and upstream dependency graph so downstream outputs invalidate automatically when an upstream parameter or version changes.
+- **Checkpoints**: Save progress mid-task via Temporal heartbeats (`set_checkpoint()` / `get_last_checkpoint()`) so retries resume instead of starting over.
+- **Audit and history**: Every run, retry, resource wait, and failure is recorded in Temporal's persistent event history rather than ephemeral in-memory `luigid` state.
+- **Security**: Built-in support for Temporal Cloud, API keys, mTLS, namespace isolation, and custom payload codecs for encryption at rest.
 
 ### Why Temporal?
 
-- Luigi doesn't scale beyond O(10k) tasks at a time.  Temporal provides that ability to scale to millions.
-- Those who enjoy Luigi's simple model do not need to worry about quickly outgrowing its limitations
-- Temporal is easy to deploy and manage for small-to-medium scale.
-- Can easily be extended to support multiple languages
+- **Scale without changing models**: Luigi does not scale past O(10k) active tasks on a single scheduler. Running on Temporal lets teams who like Luigi's model scale across distributed workers, schedules, and backfills without outgrowing it.
+- **Simple to operate**: Temporal is straightforward to run locally (`--local`), self-host for small-to-medium scale, or use via Temporal Cloud.
+- **Durable execution**: Worker crashes, deployments, retries, heartbeats, and long waits are handled by Temporal instead of custom scheduler state.
+- **Multi-language extensibility**: Because tasks run as Temporal activities over standard payloads, the architecture can be extended to workers in other Temporal-supported languages without changing the orchestration layer.
 
 ## Install & Quickstart
 
