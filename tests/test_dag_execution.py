@@ -1175,3 +1175,96 @@ async def test_sync_task_is_cancelled_flips_true_on_activity_cancellation(
             await handle.result()
         assert await asyncio.to_thread(observed.wait, 5.0)
         assert not (tmp_path / f"coop_{run_key}.txt").exists()
+
+
+@dataclass(frozen=True)
+class MetricLeafTask(Task):
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/metric_leaf.txt")
+
+    def run(self) -> None:
+        self.output().write_text("leaf")
+
+
+@dataclass(frozen=True)
+class MetricParentTask(Task):
+    work_dir: str
+
+    def requires(self) -> Task:
+        return MetricLeafTask(work_dir=self.work_dir)
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/metric_parent.txt")
+
+    def run(self) -> None:
+        self.output().write_text(f"parent:{self.input().read_text()}")
+
+
+@dataclass(frozen=True)
+class MetricFailingTask(Task):
+    def run(self) -> None:
+        raise RuntimeError("metric boom")
+
+
+async def test_per_task_class_metrics_emitted_for_outcomes_attempts_and_duration(
+    tmp_path: Path,
+) -> None:
+    from temporalio.runtime import MetricBuffer, Runtime, TelemetryConfig
+
+    buf = MetricBuffer(10_000)
+    runtime = Runtime(telemetry=TelemetryConfig(metrics=buf))
+    queue = f"metrics-q-{uuid.uuid4().hex[:8]}"
+
+    async with (
+        await WorkflowEnvironment.start_time_skipping(runtime=runtime) as env,
+        create_worker(env.client, task_queue=queue),
+    ):
+        parent = MetricParentTask(work_dir=str(tmp_path))
+        first = await run_task(env.client, parent, task_queue=queue)
+        assert first.succeeded()
+
+        second = await run_task(env.client, parent, task_queue=queue)
+        assert second.succeeded()
+
+        failed = await run_task(
+            env.client,
+            MetricFailingTask(),
+            task_queue=queue,
+            fail_workflow_on_task_error=False,
+        )
+        assert failed.has_failures()
+
+    updates = buf.retrieve_updates()
+
+    outcomes: dict[tuple[str, str], int] = {}
+    attempts: dict[tuple[str, str], int] = {}
+    durations: set[tuple[str, str]] = set()
+    for u in updates:
+        task_class = str(u.attributes.get("task_class", ""))
+        if u.metric.name == "gooigi_task_outcomes":
+            key = (task_class, str(u.attributes.get("status", "")))
+            outcomes[key] = outcomes.get(key, 0) + int(u.value)
+        elif u.metric.name == "gooigi_task_run_attempts":
+            key = (task_class, str(u.attributes.get("outcome", "")))
+            attempts[key] = attempts.get(key, 0) + int(u.value)
+        elif u.metric.name == "gooigi_task_run_duration":
+            durations.add((task_class, str(u.attributes.get("outcome", ""))))
+
+    leaf_cls = f"{MetricLeafTask.__module__}.{MetricLeafTask.__name__}"
+    parent_cls = f"{MetricParentTask.__module__}.{MetricParentTask.__name__}"
+    fail_cls = f"{MetricFailingTask.__module__}.{MetricFailingTask.__name__}"
+
+    assert outcomes[(leaf_cls, "succeeded")] == 1
+    assert outcomes[(parent_cls, "succeeded")] == 1
+    assert outcomes[(parent_cls, "already_done")] == 1
+    assert outcomes[(fail_cls, "failed")] == 1
+
+    assert attempts[(leaf_cls, "succeeded")] == 1
+    assert attempts[(parent_cls, "succeeded")] == 1
+    assert attempts[(fail_cls, "failed")] == 1
+
+    assert (leaf_cls, "succeeded") in durations
+    assert (parent_cls, "succeeded") in durations
+    assert (fail_cls, "failed") in durations

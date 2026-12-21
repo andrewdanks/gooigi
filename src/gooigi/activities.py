@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequen
 from concurrent.futures import Executor
 import contextlib
 import contextvars
+from datetime import timedelta
 import functools
 import inspect
 import logging
@@ -42,6 +43,25 @@ from gooigi.task import (
 
 _GENERATOR_EXHAUSTED = object()
 _logger = logging.getLogger(__name__)
+
+
+def _record_run_metrics(spec: TaskSpec, outcome: str, elapsed_seconds: float) -> None:
+    """Record per-task-class attempt count and duration on Temporal's activity metric meter."""
+    meter = activity.metric_meter().with_additional_attributes(
+        {
+            "task_class": f"{spec.module}.{spec.class_name}",
+            "outcome": outcome,
+        }
+    )
+    meter.create_counter(
+        "gooigi_task_run_attempts",
+        description="Count of Gooigi task run() activity attempts by task class and outcome",
+    ).add(1)
+    meter.create_histogram_timedelta(
+        "gooigi_task_run_duration",
+        description="Duration of Gooigi task run() activity attempts by task class and outcome",
+        unit="duration",
+    ).record(timedelta(seconds=max(0.0, elapsed_seconds)))
 
 
 async def _run_sync[T](
@@ -408,11 +428,13 @@ class GooigiActivities:
         )
         task = await _run_sync(self._executor, spec.instantiate)
         if await _check_task_complete(task, executor=self._executor):
+            elapsed = time.monotonic() - started
+            _record_run_metrics(spec, "skipped", elapsed)
             _logger.info(
                 "Task skipped (already complete) task_id=%s workflow_id=%s duration_s=%.3f",
                 task_id,
                 info.workflow_id,
-                time.monotonic() - started,
+                elapsed,
             )
             return RunResult(done=True)
 
@@ -443,6 +465,7 @@ class GooigiActivities:
 
             elapsed = time.monotonic() - started
             if run_result.done:
+                _record_run_metrics(spec, "succeeded", elapsed)
                 _logger.info(
                     "Task succeeded task_id=%s workflow_id=%s attempt=%d duration_s=%.3f",
                     task_id,
@@ -451,6 +474,7 @@ class GooigiActivities:
                     elapsed,
                 )
             else:
+                _record_run_metrics(spec, "yielded", elapsed)
                 _logger.info(
                     "Task yielded dynamic deps task_id=%s workflow_id=%s dep_count=%d duration_s=%.3f",
                     task_id,
@@ -461,22 +485,26 @@ class GooigiActivities:
             return run_result
         except asyncio.CancelledError:
             cancel_event.set()
+            elapsed = time.monotonic() - started
+            _record_run_metrics(spec, "cancelled", elapsed)
             _logger.warning(
                 "Task cancelled task_id=%s workflow_id=%s attempt=%d duration_s=%.3f",
                 task_id,
                 info.workflow_id,
                 info.attempt,
-                time.monotonic() - started,
+                elapsed,
             )
             raise
         except Exception as err:
+            elapsed = time.monotonic() - started
+            _record_run_metrics(spec, "failed", elapsed)
             _logger.warning(
                 "Task failed task_id=%s workflow_id=%s attempt=%d error_type=%s duration_s=%.3f",
                 task_id,
                 info.workflow_id,
                 info.attempt,
                 type(err).__name__,
-                time.monotonic() - started,
+                elapsed,
             )
             raise
         finally:

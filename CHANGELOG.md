@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-21
+
+### Added
+- Per-task-class Prometheus/OpenTelemetry metrics on Temporal's workflow and activity meters (`gooigi_task_outcomes`, `gooigi_task_run_attempts`, `gooigi_task_run_duration`) labeled by `task_class`.
+- `TEMPORAL_PROMETHEUS_ADDRESS` environment variable fallback in `connect_client()` and Prometheus bind address logging on `gooigi worker` startup.
+
 ## [0.2.1] - 2026-12-21
 
 ### Added

@@ -113,13 +113,13 @@ Set `--graceful-shutdown-seconds` (or `graceful_shutdown_timeout=timedelta(...)`
 
 ### Exporting Metrics & Logging (Prometheus / OpenTelemetry)
 
-From the CLI, pass `--prometheus-address` and `--log-level` directly to `gooigi worker`:
+From the CLI, pass `--prometheus-address` (or set `TEMPORAL_PROMETHEUS_ADDRESS`) and `--log-level` directly to `gooigi worker`:
 
 ```bash
 gooigi worker --task-queue default --log-level INFO --prometheus-address 0.0.0.0:9090
 ```
 
-In Python, pass a `temporalio.runtime.Runtime` to `connect_client()` (and custom tracing/logging hooks via `create_worker(..., interceptors=...)`):
+In Python, pass `prometheus_bind_address` or a custom `temporalio.runtime.Runtime` to `connect_client()` (and custom tracing/logging hooks via `create_worker(..., interceptors=...)`):
 
 ```python
 from temporalio.runtime import PrometheusConfig, Runtime, TelemetryConfig
@@ -131,6 +131,14 @@ runtime = Runtime(
 client = await connect_client("temporal.internal:7233", runtime=runtime)
 worker = create_worker(client, task_queue="default")
 ```
+
+In addition to Temporal SDK's built-in worker metrics, Gooigi emits per-task-class metrics on the same meter:
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `gooigi_task_outcomes` | Counter | `task_class`, `status` | Terminal DAG task outcomes (`succeeded`, `failed`, `upstream_failed`, `already_done`), recorded replay-safely once per task per DAG run. |
+| `gooigi_task_run_attempts` | Counter | `task_class`, `outcome` | Per-attempt `run()` activity executions (`succeeded`, `yielded`, `skipped`, `failed`, `cancelled`). |
+| `gooigi_task_run_duration` | Histogram (`duration`) | `task_class`, `outcome` | Execution duration of each `run()` activity attempt. |
 
 ### Upgrading Workers & Replay Safety
 

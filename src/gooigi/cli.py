@@ -341,9 +341,11 @@ async def _run_worker_cli(args: argparse.Namespace) -> None:
         allowed_modules=args.allowed_modules,
     )
     mode = "activities-only" if args.no_workflows else "workflows + activities"
+    prom_addr = args.prometheus_address or os.environ.get("TEMPORAL_PROMETHEUS_ADDRESS")
+    metrics_note = f" (Prometheus metrics on {prom_addr})" if prom_addr else ""
     print(
         f"Gooigi worker polling queue {args.task_queue!r} ({mode}) "
-        f"on namespace {client.namespace!r}...",
+        f"on namespace {client.namespace!r}{metrics_note}...",
         flush=True,
     )
     loop = asyncio.get_running_loop()

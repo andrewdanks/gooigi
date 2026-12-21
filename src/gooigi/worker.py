@@ -181,8 +181,8 @@ async def connect_client(
 
     Falls back to standard environment variables when arguments are omitted:
     `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`,
-    `TEMPORAL_TLS`, `TEMPORAL_TLS_CERT`, `TEMPORAL_TLS_KEY`, and
-    `TEMPORAL_TLS_CA`.
+    `TEMPORAL_TLS`, `TEMPORAL_TLS_CERT`, `TEMPORAL_TLS_KEY`,
+    `TEMPORAL_TLS_CA`, and `TEMPORAL_PROMETHEUS_ADDRESS`.
 
     Args:
         target_host: Temporal frontend `host:port` (default `$TEMPORAL_ADDRESS`
@@ -252,12 +252,21 @@ async def connect_client(
         kwargs["api_key"] = resolved_api_key
     if data_converter is not None:
         kwargs["data_converter"] = data_converter
+    resolved_prom_addr = (
+        prometheus_bind_address
+        if prometheus_bind_address is not None
+        else (
+            None
+            if runtime is not None
+            else os.environ.get("TEMPORAL_PROMETHEUS_ADDRESS")
+        )
+    )
     if runtime is not None:
         kwargs["runtime"] = runtime
-    elif prometheus_bind_address:  # pragma: no cover - requires real socket bind
+    elif resolved_prom_addr:  # pragma: no cover - requires real socket bind
         kwargs["runtime"] = Runtime(
             telemetry=TelemetryConfig(
-                metrics=PrometheusConfig(bind_address=prometheus_bind_address)
+                metrics=PrometheusConfig(bind_address=resolved_prom_addr)
             )
         )
 

@@ -40,6 +40,8 @@ Data orchestration maps naturally to durable execution. Temporal provides distri
 - **Standard library types**: Automatic serialization for `date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, collections, and more.
 - **Versioned targets**: `self.fingerprint()` hashes a task's significant parameters and upstream dependency graph so downstream outputs invalidate automatically when an upstream parameter or version changes.
 - **Checkpoints**: Save progress mid-task via Temporal heartbeats (`set_checkpoint()` / `get_last_checkpoint()`) so retries resume instead of starting over.
+- **Per-task retries and fail-fast errors**: Configure `max_attempts`, exponential backoff, and `non_retryable_error_types` per task via `TaskConfig` so transient failures retry automatically while bad inputs fail immediately.
+- **Prometheus metrics**: Export Temporal SDK worker metrics and per-task-class counters and duration histograms (`gooigi_task_outcomes`, `gooigi_task_run_attempts`, `gooigi_task_run_duration`) via `gooigi worker --prometheus-address` or `connect_client(..., prometheus_bind_address=...)`.
 - **Audit and history**: Every run, retry, resource wait, and failure is recorded in Temporal's persistent event history rather than ephemeral in-memory `luigid` state.
 - **Security**: Built-in support for Temporal Cloud, API keys, mTLS, namespace isolation, and custom payload codecs for encryption at rest.
 

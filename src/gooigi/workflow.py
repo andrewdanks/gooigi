@@ -271,7 +271,20 @@ class DAGWorkflow:
             TaskStatus.UPSTREAM_FAILED,
             TaskStatus.ALREADY_DONE,
         ):
+            already_finished = task_id in self._finished_at
             self._finished_at[task_id] = now_iso
+            if not already_finished:
+                spec = self._specs.get(task_id)
+                if spec is not None:
+                    workflow.metric_meter().with_additional_attributes(
+                        {
+                            "task_class": f"{spec.module}.{spec.class_name}",
+                            "status": status.value.lower(),
+                        }
+                    ).create_counter(
+                        "gooigi_task_outcomes",
+                        description="Count of terminal Gooigi task outcomes by task class and status",
+                    ).add(1)
         clean_err = truncate_text(error, _MAX_ERROR_CHARS)
         clean_tb = truncate_text(traceback, _MAX_TRACEBACK_CHARS)
         if clean_tb:
