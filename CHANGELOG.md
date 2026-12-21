@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
 ### Added
 - `param(significant=False)` field helper to exclude non-identity parameters from `TaskSpec.task_id()` and `display_name()` while preserving them on task instantiation.
 - `ExternalTask` and `WrapperTask` base classes matching classic Luigi semantics.

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gooigi"
-version = "0.1.0"
+version = "0.2.1"
 description = "A modern Python re-implementation of Spotify's Luigi data orchestration engine backed by Temporal."
 readme = "README.md"
 license = "MIT"
