@@ -13,9 +13,41 @@
   <a href="https://andrewdanks.github.io/gooigi/"><img alt="Docs" src="https://img.shields.io/badge/docs-zensical-2ea87e.svg" /></a>
 </p>
 
-Target-driven Python data pipelines backed by **[Temporal](https://github.com/temporalio/temporal)** durable execution — a modern re-implementation of Spotify's **[Luigi](https://github.com/spotify/luigi)**.
+**Target-driven Python data pipelines backed by [Temporal](https://github.com/temporalio/temporal) durable execution** — a modern re-implementation of Spotify's **[Luigi](https://github.com/spotify/luigi)**.
 
 ![Gooigi Web UI demo showing live task progress, dynamic yield fan-out, resource contention, and traceback inspection](docs/images/gooigi-demo.gif)
+
+## Why Gooigi?
+
+Classic **Luigi** nailed the authoring model: tasks declare what artifacts they produce (`output()`) and what upstream tasks they need (`requires()`), and the engine resolves the DAG backwards from the target—skipping anything already materialized. Where Luigi fell short was operations: its single-process central scheduler (`luigid`) kept state in memory on one host and didn't scale horizontally.
+
+Modern alternatives each make a heavy tradeoff:
+
+- **Airflow, Dagster, and Prefect** require running and maintaining a dedicated scheduler database, asset catalog, and platform control plane.
+- **Raw Temporal** gives you rock-solid distributed execution, retries, heartbeats, and horizontal workers—but makes data engineers write workflow determinism boilerplate and rebuild target checks, DAG deduplication, and task serialization from scratch.
+
+**Gooigi combines Luigi's ergonomics with Temporal's runtime, with zero metadata database to operate.** You write plain frozen Python dataclasses with zero `temporalio` imports; Temporal manages distributed execution, retries, checkpoints, schedules, and history, while your storage targets remain the source of truth for what's complete.
+
+## Key Features
+
+- **Plain typed Python tasks**: Define `@dataclass(frozen=True)` tasks with zero `temporalio` imports, automatic stdlib type serialization (`date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, collections, nested dataclasses), `param(significant=False)`, and native `async def` or sync methods.
+- **Target-driven backward pruning**: Keep Luigi's `requires()` / `output()` / `input()` / `run()`, atomic `LocalTarget` and cloud `FsspecTarget` (S3, GCS, Azure), `ExternalTask`, `WrapperTask`, and post-`run()` output verification (`verify_complete=True`).
+- **Dynamic `yield` fan-out**: Yield tasks mid-`run()` (sync or `async def`) when dependencies are only known at runtime. Yielding releases both the Temporal worker slot and any held resource leases until those dependencies finish.
+- **Fenced global resource leases**: Enforce cluster-wide concurrency limits (`resources={"postgres": 2, "gpu": 1}`) via a durable `ResourceManagerWorkflow` with atomic multi-resource acquisition, FIFO fairness, automatic lease renewal, and self-healing TTLs.
+- **Cascading target fingerprints**: Embed `self.fingerprint()` in `output()` paths or table names so bumping an upstream parameter or version field recomputes only affected downstream branches—with zero sidecar files.
+- **Built-in durable ops & stateless Web UI**: Heartbeat checkpoints (`set_checkpoint()` / `get_last_checkpoint()`), dedicated worker queues (`task_queue="gpu"`), Temporal Cloud/mTLS, recurring `schedule_task()`, bounded `run_backfill()`, and a stateless `gooigi ui` server reading directly from Temporal.
+
+## Classic Luigi → Gooigi
+
+| Classic Luigi | Gooigi |
+| --- | --- |
+| `luigi.Task` + `luigi.DateParameter()` | `@dataclass(frozen=True)` + `date: datetime.date` |
+| `luigi.Parameter(significant=False)` | `param(significant=False)` |
+| `luigi.LocalTarget` | `gooigi.LocalTarget` (atomic write-then-rename) / `gooigi.FsspecTarget` |
+| `yield DynamicTask(...)` | `yield DynamicTask(...)` (releases worker slot & resource lease) |
+| `resources = {"db": 1}` + `luigid` | `config = TaskConfig(resources={"db": 1})` + `ResourceManagerWorkflow` |
+| `luigid` Web UI + metadata DB | `gooigi ui` (stateless, reads directly from Temporal) |
+| Cron + `luigi --module ...` | `gooigi.schedule_task(...)` / `gooigi.run_backfill(...)` |
 
 ## Install & Quickstart
 
@@ -87,29 +119,6 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
-
-## Why Gooigi?
-
-- **Luigi's mental model, without `luigid`**: Keep `requires()` / `output()` / `input()` / `run()`, atomic `LocalTarget` and `FsspecTarget` (S3, GCS, Azure), `ExternalTask`, `WrapperTask`, and target-driven backward pruning while replacing the single-process scheduler with Temporal.
-- **Plain typed Python tasks**: Write `@dataclass(frozen=True)` tasks with zero `temporalio` imports, automatic stdlib type serialization (`date`, `datetime`, `Path`, `UUID`, `Enum`, `Decimal`), `param(significant=False)`, and native `async def` or sync methods.
-- **Dynamic `yield` fan-out**: Yield tasks mid-`run()` (sync or async) to fan out dynamically while releasing worker slots and resource leases until dependencies finish.
-- **Fenced global resource leases**: Cluster-wide concurrency limits (`resources={"db": 2}`) with atomic multi-resource acquisition, FIFO fairness, and self-healing lease TTLs.
-- **Cascading target fingerprints**: Embed `self.fingerprint()` in `output()` paths or table names so bumping an upstream parameter or version field recomputes only affected downstream branches—with zero sidecar files.
-- **Zero metadata database to operate**: Workflow history, retries, heartbeat checkpoints, Temporal Cloud/mTLS, dedicated worker queues (`task_queue="gpu"`), schedules, backfills, and the stateless Web UI all run directly on Temporal.
-
-**Where it fits:** Compared to **Airflow**, **Dagster**, and **Prefect**, Gooigi skips the scheduler database, asset catalog, and platform control plane — Temporal holds execution state and your storage targets are the source of truth for what's complete. Compared to writing **plain Temporal workflows**, Gooigi gives you declarative DAGs, versioned target-driven deduplication, dynamic fan-out, and cluster-wide logical concurrency control out of the box without writing workflow determinism boilerplate or importing `temporalio` in task code.
-
-## Classic Luigi → Gooigi
-
-| Classic Luigi | Gooigi |
-| --- | --- |
-| `luigi.Task` + `luigi.DateParameter()` | `@dataclass(frozen=True)` + `date: datetime.date` |
-| `luigi.Parameter(significant=False)` | `param(significant=False)` |
-| `luigi.LocalTarget` | `gooigi.LocalTarget` (atomic write-then-rename) / `gooigi.FsspecTarget` |
-| `yield DynamicTask(...)` | `yield DynamicTask(...)` (releases worker slot & resource lease) |
-| `resources = {"db": 1}` + `luigid` | `config = TaskConfig(resources={"db": 1})` + `ResourceManagerWorkflow` |
-| `luigid` Web UI + metadata DB | `gooigi ui` (stateless, reads directly from Temporal) |
-| Cron + `luigi --module ...` | `gooigi.schedule_task(...)` / `gooigi.run_backfill(...)` |
 
 ## Richer Example: Checkpoints, Dynamic Fan-Out & Resource Limits
 
