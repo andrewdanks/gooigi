@@ -333,3 +333,92 @@ def test_cli_root_help_and_ui_host_guards(capsys: pytest.CaptureFixture[str]) ->
     assert run_args.ui_read_only is True
     assert run_args.ui_allowed_modules == ["pkg.a"]
     assert run_args.ui_allowed_hosts == ["localhost"]
+
+
+async def test_cli_attaches_to_existing_resource_manager_without_resource_flag() -> (
+    None
+):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from gooigi import ExecutionSummary
+    from gooigi.cli import _run_cli
+
+    spec = f"{CliOkTask.__module__}:{CliOkTask.__name__}"
+    args = build_parser().parse_args(
+        [
+            spec,
+            "--param",
+            "out_file=/tmp/unused.txt",
+            "--resource-manager-id",
+            "prod-rm",
+        ]
+    )
+    assert args.resource == []
+    assert args.resource_manager_id == "prod-rm"
+
+    fake_client = MagicMock()
+    fake_summary = ExecutionSummary(root_task_id="root", outcomes={})
+    ensure_mock = AsyncMock()
+    run_mock = AsyncMock(return_value=fake_summary)
+
+    with (
+        patch("gooigi.cli.connect_client", AsyncMock(return_value=fake_client)),
+        patch("gooigi.cli.ensure_resource_manager", ensure_mock),
+        patch("gooigi.cli.run_task", run_mock),
+    ):
+        result = await _run_cli(args)
+
+    assert result is fake_summary
+    ensure_mock.assert_not_awaited()
+    run_mock.assert_awaited_once()
+    assert run_mock.await_args is not None
+    assert run_mock.await_args.kwargs["resource_manager_id"] == "prod-rm"
+
+
+async def test_cli_worker_registers_sigterm_handler_and_calls_shutdown() -> None:
+    import asyncio
+    import signal
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from gooigi.cli import _run_worker_cli
+
+    args = build_worker_parser().parse_args(["--task-queue", "gpu"])
+    fake_client = MagicMock()
+    fake_client.namespace = "default"
+
+    shutdown_called = asyncio.Event()
+    registered_handlers: dict[int, object] = {}
+
+    class _FakeWorker:
+        async def run(self) -> None:
+            # Simulate receiving SIGTERM while worker is running.
+            handler = registered_handlers.get(signal.SIGTERM)
+            assert callable(handler)
+            handler()
+            await shutdown_called.wait()
+
+        async def shutdown(self) -> None:
+            shutdown_called.set()
+
+    loop = asyncio.get_running_loop()
+    orig_add = loop.add_signal_handler
+    orig_remove = loop.remove_signal_handler
+
+    def _fake_add(sig: int, callback: object, *cb_args: object) -> None:
+        registered_handlers[sig] = callback
+
+    def _fake_remove(sig: int) -> bool:
+        return registered_handlers.pop(sig, None) is not None
+
+    with (
+        patch("gooigi.cli.connect_client", AsyncMock(return_value=fake_client)),
+        patch("gooigi.cli.create_worker", return_value=_FakeWorker()),
+        patch.object(loop, "add_signal_handler", side_effect=_fake_add),
+        patch.object(loop, "remove_signal_handler", side_effect=_fake_remove),
+    ):
+        await _run_worker_cli(args)
+
+    assert shutdown_called.is_set()
+    assert signal.SIGTERM not in registered_handlers
+    assert orig_add is not None
+    assert orig_remove is not None

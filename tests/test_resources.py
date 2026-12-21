@@ -706,3 +706,125 @@ async def test_cancel_while_waiting_for_lease_does_not_leak_lease(
         assert final_state.leases == {}
         assert final_state.waiters == {}
         assert not (tmp_path / "waiter.txt").exists()
+
+
+async def test_reused_workflow_id_uses_distinct_run_scoped_lease_id(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"reuse-wfid-q-{run_key}"
+    rm_id = f"rm-reuse-{run_key}"
+    fixed_wf_id = f"gooigi-fixed-{run_key}"
+
+    async with create_worker(
+        temporal_env.client, task_queue=queue, heartbeat_interval_seconds=0.2
+    ):
+        rm = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"db": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+        )
+        # First run acquires a lease and completes
+        task1 = ShortResourceTask(
+            out_path=str(tmp_path / "first.txt"), hold_seconds=0.05
+        )
+        s1 = await run_task(
+            temporal_env.client,
+            task1,
+            task_queue=queue,
+            workflow_id=fixed_wf_id,
+            resource_manager_id=rm_id,
+        )
+        assert s1.succeeded()
+
+        # Delete output and re-run with the exact same workflow_id; run_id scoping
+        # guarantees a fresh lease_id that never collides with prior run signals.
+        (tmp_path / "first.txt").unlink()
+        s2 = await run_task(
+            temporal_env.client,
+            task1,
+            task_queue=queue,
+            workflow_id=fixed_wf_id,
+            resource_manager_id=rm_id,
+        )
+        assert s2.succeeded()
+        state = await rm.query(ResourceManagerWorkflow.get_state)
+        assert state.leases == {}
+
+
+async def test_resource_manager_preserves_fifo_waiter_order_across_continue_as_new(
+    temporal_env: WorkflowEnvironment,
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"rm-fifo-can-q-{run_key}"
+    rm_id = f"rm-fifo-can-{run_key}"
+
+    async with create_worker(temporal_env.client, task_queue=queue):
+        rm = await ensure_resource_manager(
+            temporal_env.client,
+            capacity={"gpu": 4, "aux": 1},
+            workflow_id=rm_id,
+            task_queue=queue,
+            continue_as_new_threshold=5,
+        )
+        initial_run_id = (await rm.describe()).run_id
+
+        # Hold 2 GPUs so a 4-GPU waiter must block, and a subsequent 1-GPU waiter
+        # must queue behind it in FIFO order.
+        assert await rm.execute_update("acquire", args=["holder", {"gpu": 2}]) is True
+
+        order: list[str] = []
+
+        async def _acquire_retry(lease_id: str, units: int) -> None:
+            while True:
+                handle = temporal_env.client.get_workflow_handle(rm_id)
+                ok = await handle.execute_update(
+                    "acquire", args=[lease_id, {"gpu": units}]
+                )
+                if ok is False:
+                    await asyncio.sleep(0.05)
+                    continue
+                order.append(lease_id)
+                return
+
+        large_task = asyncio.create_task(_acquire_retry("large-4", 4))
+        for _ in range(40):
+            st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
+            if "large-4" in st.waiters:
+                break
+            await asyncio.sleep(0.02)
+
+        small_task = asyncio.create_task(_acquire_retry("small-1", 1))
+        for _ in range(40):
+            st = await rm.query(ResourceManagerWorkflow.get_state)
+            if "small-1" in st.waiters:
+                break
+            await asyncio.sleep(0.02)
+
+        # Trigger Continue-As-New via unrelated aux ops while waiters are queued.
+        for i in range(3):
+            ok = await rm.execute_update("acquire", args=[f"aux-{i}", {"aux": 1}])
+            if not ok:
+                break
+            await rm.signal("release", f"aux-{i}")
+
+        rotated = False
+        for _ in range(60):
+            desc = await rm.describe()
+            if desc.run_id != initial_run_id:
+                rotated = True
+                break
+            await asyncio.sleep(0.05)
+        assert rotated
+
+        # After Continue-As-New, release holder and verify large-4 STILL wins before small-1.
+        fresh_rm = temporal_env.client.get_workflow_handle(rm_id)
+        await fresh_rm.signal("release", "holder")
+        await asyncio.wait_for(large_task, timeout=5.0)
+        assert order == ["large-4"]
+
+        await fresh_rm.signal("release", "large-4")
+        await asyncio.wait_for(small_task, timeout=5.0)
+        assert order == ["large-4", "small-1"]
+        await fresh_rm.signal("release", "small-1")

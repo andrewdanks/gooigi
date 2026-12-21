@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 import contextlib
 from importlib import resources as importlib_resources
-from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
 import os
@@ -29,6 +28,7 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 import uvicorn
 
+from gooigi import __version__
 from gooigi.ui.service import (
     GooigiInspector,
     inspect_task_spec,
@@ -51,13 +51,6 @@ _CSP_POLICY = (
 )
 
 _logger = logging.getLogger(__name__)
-
-
-def _package_version() -> str:
-    try:
-        return version("gooigi")
-    except PackageNotFoundError:  # pragma: no cover
-        return "0.0.0"
 
 
 def _static_dir() -> Path:
@@ -242,7 +235,40 @@ async def _health(request: Request) -> JSONResponse:
         {
             "status": "ok",
             "namespace": inspector.client.namespace,
-            "version": _package_version(),
+            "version": __version__,
+            "read_only": bool(getattr(request.app.state, "read_only", False)),
+        }
+    )
+
+
+async def _ready(request: Request) -> JSONResponse:
+    inspector = _get_inspector(request)
+    try:
+        ok = await inspector.check_readiness()
+    except Exception as err:
+        _logger.warning("Readiness check failed: %s", err)
+        return JSONResponse(
+            {
+                "status": "unavailable",
+                "namespace": inspector.client.namespace,
+                "error": "Temporal backend unreachable.",
+            },
+            status_code=503,
+        )
+    if not ok:
+        return JSONResponse(
+            {
+                "status": "unavailable",
+                "namespace": inspector.client.namespace,
+                "error": "Temporal backend reported unhealthy.",
+            },
+            status_code=503,
+        )
+    return JSONResponse(
+        {
+            "status": "ready",
+            "namespace": inspector.client.namespace,
+            "version": __version__,
             "read_only": bool(getattr(request.app.state, "read_only", False)),
         }
     )
@@ -502,6 +528,7 @@ def _routes() -> list[Route | Mount]:
         Route("/", _index, methods=["GET"]),
         Mount("/static", app=static_files, name="static"),
         Route("/api/health", _health, methods=["GET"]),
+        Route("/api/ready", _ready, methods=["GET"]),
         Route("/api/tasks/inspect", _inspect_task, methods=["GET"]),
         Route("/api/runs", _list_runs, methods=["GET"]),
         Route("/api/runs/trigger", _trigger_run, methods=["POST"]),

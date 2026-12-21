@@ -117,8 +117,9 @@ def test_local_target_open_read_write_creates_parents(tmp_path: Path) -> None:
 def test_luigi_task_defaults() -> None:
     task = Task()
     assert task.config == TaskConfig()
-    assert task.config.task_queue == "default"
+    assert task.config.task_queue is None
     assert task.config.resources == {}
+    assert task.config.non_retryable_error_types == ()
     assert task.config.version is None
     assert task.requires() == []
     assert task.output() is None
@@ -242,7 +243,11 @@ def test_task_spec_roundtrip_typed_plain_class() -> None:
 
 
 def test_codec_coercions_and_error_handling() -> None:
-    assert decode_param("45.5", timedelta) == timedelta(seconds=45.5)
+    assert decode_param("45.5", timedelta, coerce_strings=True) == timedelta(
+        seconds=45.5
+    )
+    with pytest.raises(ValueError, match="Expected timedelta in seconds"):
+        decode_param("45.5", timedelta)
     assert decode_param(90, timedelta) == timedelta(seconds=90)
     assert decode_param("PROD", SampleEnv) is SampleEnv.PROD
     assert decode_param("2026-01-15T10:30:00Z", datetime) == datetime(
@@ -494,3 +499,110 @@ def test_task_id_normalizes_int_for_float_fields_and_fsspec_hashable() -> None:
     assert len({t1, t2}) == 1
     with pytest.raises(TypeError):
         t1.storage_options["anon"] = False  # type: ignore[index]
+
+
+def test_codec_and_task_id_reject_non_finite_floats() -> None:
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="Non-finite float"):
+            encode_param(bad)
+        with pytest.raises(ValueError, match="Non-finite float"):
+            TaskSpec.from_task(FloatIdentityTask(ratio=bad))
+        raw_spec = TaskSpec(
+            module=FloatIdentityTask.__module__,
+            class_name=FloatIdentityTask.__name__,
+            params={"ratio": bad},
+        )
+        with pytest.raises(ValueError, match="Out of range float values"):
+            raw_spec.task_id()
+
+
+def test_fsspec_target_meta_path_strips_trailing_slash() -> None:
+    assert (
+        FsspecTarget("s3://bucket/prefix/dir/").meta_path()
+        == "s3://bucket/prefix/.dir.gooigi-meta.json"
+    )
+    assert FsspecTarget("s3://bucket/file.json").meta_path() == (
+        "s3://bucket/.file.json.gooigi-meta.json"
+    )
+    assert FsspecTarget("plain_dir/").meta_path() == ".plain_dir.gooigi-meta.json"
+
+
+def test_task_config_is_immutable_and_json_serializable() -> None:
+    import json
+
+    raw_resources = {"gpu": 1}
+    raw_errors = ["ValueError"]
+    cfg = TaskConfig(
+        task_queue="default",
+        resources=raw_resources,
+        non_retryable_error_types=raw_errors,
+    )
+    # Mutating caller inputs must not affect the frozen TaskConfig.
+    raw_resources["gpu"] = 99
+    raw_errors.append("KeyError")
+    assert cfg.resources == {"gpu": 1}
+    assert cfg.non_retryable_error_types == ("ValueError",)
+    assert cfg.task_queue == "default"
+    assert cfg.task_queue != TaskConfig().task_queue
+
+    # Mutating cfg.resources directly must raise TypeError.
+    with pytest.raises(TypeError, match="immutable"):
+        cfg.resources["gpu"] = 2  # type: ignore[index]
+    with pytest.raises(TypeError, match="immutable"):
+        cfg.resources.clear()  # type: ignore[attr-defined]
+
+    # Must still serialize cleanly with stdlib json.dumps (Temporal payload converter).
+    assert json.loads(json.dumps(cfg.resources)) == {"gpu": 1}
+
+
+@dataclass(frozen=True)
+class UnionAndSetTask(Task):
+    account_id: int | str
+    flag_or_label: bool | str
+    tags: frozenset[str]
+    optional_ratio: float | None = None
+    ratios: tuple[float, ...] = ()
+
+
+def test_codec_preserves_union_strings_frozenset_and_nested_floats() -> None:
+    t1 = UnionAndSetTask(
+        account_id="00123",
+        flag_or_label="true",
+        tags=frozenset({"beta", "alpha"}),
+        optional_ratio=1,
+        ratios=(1, 2.5),
+    )
+    t2 = UnionAndSetTask(
+        account_id="00123",
+        flag_or_label="true",
+        tags=frozenset({"alpha", "beta"}),
+        optional_ratio=1.0,
+        ratios=(1.0, 2.5),
+    )
+    s1 = TaskSpec.from_task(t1)
+    s2 = TaskSpec.from_task(t2)
+
+    assert s1.task_id() == s2.task_id()
+    assert s1.params["tags"] == ["alpha", "beta"]
+    assert s1.params["optional_ratio"] == 1.0
+    assert s1.params["ratios"] == [1.0, 2.5]
+
+    restored = s1.instantiate()
+    assert isinstance(restored, UnionAndSetTask)
+    assert restored.account_id == "00123"
+    assert isinstance(restored.account_id, str)
+    assert restored.flag_or_label == "true"
+    assert isinstance(restored.flag_or_label, str)
+    assert restored.tags == frozenset({"alpha", "beta"})
+
+    # Integer and boolean values on the same unions still decode as int / bool.
+    t_num = UnionAndSetTask(
+        account_id=123,
+        flag_or_label=True,
+        tags=frozenset(),
+    )
+    restored_num = TaskSpec.from_task(t_num).instantiate()
+    assert isinstance(restored_num, UnionAndSetTask)
+    assert restored_num.account_id == 123
+    assert type(restored_num.account_id) is int
+    assert restored_num.flag_or_label is True

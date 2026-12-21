@@ -109,7 +109,35 @@ Set `--graceful-shutdown-seconds` (or `graceful_shutdown_timeout=timedelta(...)`
 - **Non-thread-safe or killable external tools** (`dbt`, `ffmpeg`, `spark-submit`) should be invoked via `subprocess.run(..., timeout=...)` inside `run()`.
 
 !!! warning "Sync task retries after timeout can overlap"
-    Python threads cannot be forcibly terminated (`SIGKILL`ed). If a synchronous `run()` blocks past `timeout_seconds` and has `max_attempts > 1`, Temporal can start the retry attempt in a second worker thread while the timed-out thread is still running—temporarily executing both attempts concurrently even if the task declares `resources={...}`. For tasks requiring strict mutual exclusion across retries, set explicit I/O timeouts inside `run()`, run external commands via `subprocess.run(..., timeout=...)`, or keep `max_attempts=1` for non-idempotent sync tasks.
+    Python threads cannot be forcibly terminated (`SIGKILL`ed). If a synchronous `run()` blocks past `timeout_seconds` and has `max_attempts > 1`, Temporal can start the retry attempt in a second worker thread while the timed-out thread is still running—temporarily executing both attempts concurrently even if the task declares `resources={...}`. For tasks requiring strict mutual exclusion across retries, poll `self.is_cancelled()` inside long-running sync loops to exit cooperatively on cancellation, set explicit I/O timeouts inside `run()`, run external commands via `subprocess.run(..., timeout=...)`, or keep `max_attempts=1` for non-idempotent sync tasks.
+
+### Exporting Metrics & Logging (Prometheus / OpenTelemetry)
+
+From the CLI, pass `--prometheus-address` and `--log-level` directly to `gooigi worker`:
+
+```bash
+gooigi worker --task-queue default --log-level INFO --prometheus-address 0.0.0.0:9090
+```
+
+In Python, pass a `temporalio.runtime.Runtime` to `connect_client()` (and custom tracing/logging hooks via `create_worker(..., interceptors=...)`):
+
+```python
+from temporalio.runtime import PrometheusConfig, Runtime, TelemetryConfig
+from gooigi import connect_client, create_worker
+
+runtime = Runtime(
+    telemetry=TelemetryConfig(metrics=PrometheusConfig(bind_address="0.0.0.0:9090"))
+)
+client = await connect_client("temporal.internal:7233", runtime=runtime)
+worker = create_worker(client, task_queue="default")
+```
+
+### Upgrading Workers & Replay Safety
+
+Gooigi's `DAGWorkflow` and `ResourceManagerWorkflow` are tested against recorded Temporal event histories (`tests/test_replay.py`). When upgrading `gooigi` in production:
+
+- **In-flight `DAGWorkflow` runs**: Check the release notes before rolling out a minor or major version. For patch releases, rolling worker restarts are replay-safe.
+- **Long-lived `ResourceManagerWorkflow`**: Because `ResourceManagerWorkflow` rotates automatically via Continue-As-New, any state schema changes are backward-compatible with defaults on `ResourceState`. If you run multi-week DAGs, prefer Temporal Worker Versioning or drain active runs before major upgrades.
 
 ## 3. Shared Storage Targets
 
@@ -120,7 +148,7 @@ If you use cascading versioning (`TaskConfig(version=...)`) with a custom `Targe
 ## 4. Tuning `ResourceManagerWorkflow`
 
 - **Syncing capacity on deploy**: Call `ensure_resource_manager(client, capacity=..., sync_capacity=True)` on startup so capacity changes in config apply to an already-running `ResourceManagerWorkflow` without manual UI edits.
-- **Lease TTLs & automatic renewal**: Leases default to `lease_ttl_seconds=3600.0` and `DAGWorkflow` automatically renews them every `lease_renew_interval_seconds` (default `1200.0` — 20 minutes) while a task is actively running. **Keep `lease_renew_interval_seconds` strictly less than `lease_ttl_seconds` (ideally `<= lease_ttl_seconds / 2`)** — lowering `--lease-ttl-seconds` without lowering `lease_renew_interval_seconds` on callers will cause active tasks to lose their leases and fail with `ResourceLeaseLost`. If a workflow is hard-terminated, expired leases are reaped automatically once their TTL elapses; cancelling a workflow while it is waiting to acquire a lease cancels the queued waiter immediately so capacity is not leaked.
+- **Lease TTLs & automatic renewal**: Leases default to `lease_ttl_seconds=3600.0` and `DAGWorkflow` automatically renews them every `lease_renew_interval_seconds` (default `1200.0` — 20 minutes) while a task is actively running. When a `ResourceManagerWorkflow` is configured with a shorter `lease_ttl_seconds`, `DAGWorkflow` automatically clamps its renewal interval to `lease_ttl_seconds / 3` so active tasks don't lose leases from config drift. Waiting for a resource slot uses its own `resource_acquire_timeout_seconds` (default `86400` — 24 hours) so queued backfills don't hit `activity_timeout_seconds`. If a workflow is hard-terminated, expired leases are reaped automatically once their TTL elapses; cancelling a workflow while it is waiting to acquire a lease cancels the queued waiter immediately so capacity is not leaked.
 - **Sharding hot pools**: A single `ResourceManagerWorkflow` handles tens of lease operations per second comfortably. If unrelated workloads contend heavily, give them separate `--resource-manager-id` workflows (for example `rm-warehouse` and `rm-ml`).
 
 ## 5. Recurring Schedules & Backfills
@@ -130,22 +158,25 @@ If you use cascading versioning (`TaskConfig(version=...)`) with a custom `Targe
 Use Temporal Schedules instead of external cron daemons:
 
 ```python
+import datetime
 from gooigi import connect_client, schedule_task
-from my_pipelines import RefreshWarehouse
+from my_pipelines import DailyRollup
 
 client = await connect_client()
 await schedule_task(
     client,
-    RefreshWarehouse(lookback_hours=24),
-    schedule_id="daily-warehouse-refresh-utc",
+    DailyRollup(date=datetime.date(2026, 1, 1)),  # Placeholder overridden per fire
+    schedule_id="daily-rollup-utc",
     cron_expressions=["0 6 * * *"],
+    logical_date_param="date",
+    logical_date_format="date",  # or "datetime" for full ISO-8601 timestamp
     task_queue="default",
     resource_manager_id="resource-manager",
 )
 ```
 
-!!! note "Static schedule parameters"
-    `schedule_task()` serializes the task's parameters when the schedule is created. For recurring pipelines, use a task that resolves its date/window at runtime (or computes a rolling lookback) rather than hardcoding a single date partition.
+!!! note "Dynamic logical dates on scheduled fires"
+    Pass `logical_date_param` (with `logical_date_format="date"` or `"datetime"`) so `DAGWorkflow` injects each fire's `TemporalScheduledStartTime` into the root task's parameter before running. Without `logical_date_param`, the task parameters serialized at schedule creation time are reused on every fire.
 
 ### Bounded-Concurrency Backfills (`run_backfill`)
 
@@ -173,7 +204,7 @@ failed = [tid for tid, s in summaries.items() if s.has_failures()]
 The Gooigi Web UI is a stateless Starlette server that reads directly from Temporal. Both standalone `gooigi ui` and embedded `gooigi --local --ui` enforce the same non-loopback bind guard. Before binding to a non-localhost interface (`--host 0.0.0.0`), apply these controls:
 
 1. **Put authentication in front of it**: The UI does not implement user login; deploy it behind an authenticating reverse proxy (OAuth2 Proxy, Tailscale, IAP, or internal VPN).
-2. **Restrict local Python imports (`--allowed-modules`)**: `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/*/rerun` enforce `allowed_modules` so only approved package prefixes can be imported or re-run:
+2. **Restrict local Python imports (`--allowed-modules`)**: `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/*/rerun` enforce `allowed_modules` so only approved package prefixes can be imported or re-run (when the UI server cannot import a remote worker's task module, `/api/runs/trigger` submits with `resolve_root_spec=True` so the worker hydrates `TaskConfig` and `param(significant=False)` metadata before running):
    ```bash
    gooigi ui \
      --host 0.0.0.0 --port 8082 \
@@ -184,12 +215,13 @@ The Gooigi Web UI is a stateless Starlette server that reads directly from Tempo
    ```bash
    gooigi ui --host 0.0.0.0 --port 8082 --read-only --allowed-hosts gooigi.internal
    ```
-4. **Built-in CSRF, Host, and browser hardening**:
+4. **Health & readiness probes**: Use `GET /api/health` for liveness probes (returns `200` as long as the HTTP process is up) and `GET /api/ready` for Kubernetes readiness probes (verifies Temporal connectivity and returns `503` if Temporal is unreachable).
+5. **Built-in CSRF, Host, and browser hardening**:
    - All mutating `POST` routes and `GET /api/tasks/inspect` require the `X-Gooigi-Request` custom header and reject cross-origin or `Origin: null` requests (requests with no `Origin` header, such as `curl`, are still permitted if they include `X-Gooigi-Request`).
    - `TrustedHostMiddleware` restricts allowed `Host` headers to loopback (`127.0.0.1`, `localhost`, `::1`) by default to block DNS rebinding attacks. Pass `--allowed-hosts` when serving via a hostname or reverse proxy (note: if your proxy rewrites `Host`, ensure it also forwards the matching `Origin` or configures the external host in `--allowed-hosts`).
    - Responses include `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a strict `Content-Security-Policy` (`script-src 'self'`, `frame-ancestors 'none'`).
    - Mutations verify Temporal `workflow_type` (`DAGWorkflow` for cancel/rerun; `ResourceManagerWorkflow` for capacity updates).
-5. **History & pagination limits**: The runs list uses cursor pagination (`next_page_token`, up to 200 per request) with a "Load more runs" button in the sidebar. Event-history reconstruction is bounded (10,000 events) to keep memory and latency predictable; truncated snapshots are flagged in the UI response.
+6. **History & pagination limits**: The runs list uses cursor pagination (`next_page_token`, up to 200 per request) with a "Load more runs" button in the sidebar. Event-history reconstruction is bounded (10,000 events) to keep memory and latency predictable; truncated snapshots are flagged in the UI response.
 
 !!! warning "Non-loopback binds are refused without guards"
     Both `gooigi ui` and embedded `gooigi --local --ui` **refuse to start** on a non-loopback host unless you pass `--read-only`, `--allowed-modules`, or `--unsafe-allow-all-modules` (the last option logs a warning on startup and should only be used behind an authenticating proxy).

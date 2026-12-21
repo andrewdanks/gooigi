@@ -15,14 +15,42 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 import inspect
 import json
+import math
 from pathlib import PurePath
 from types import UnionType
-from typing import Any, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 from uuid import UUID
 
 from gooigi.task import Task, TaskConfig
 
 _METADATA_FIELDS = frozenset({"config"})
+
+
+def parse_task_spec_str(spec_str: str) -> tuple[str, str]:
+    """Validate and split a `module.path:ClassName` task specifier.
+
+    Args:
+        spec_str: Specifier string in `module.path:ClassName` format.
+
+    Returns:
+        A `(module_name, class_name)` tuple.
+
+    Raises:
+        ValueError: If `spec_str` is missing `:` or has an empty module/class name.
+    """
+    cleaned = spec_str.strip()
+    if ":" not in cleaned:
+        raise ValueError(
+            f"Invalid task specifier {spec_str!r}. Expected 'module.path:ClassName'."
+        )
+    module_name, class_name = cleaned.split(":", 1)
+    module_name = module_name.strip()
+    class_name = class_name.strip()
+    if not module_name or not class_name:
+        raise ValueError(
+            f"Invalid task specifier {spec_str!r}. Expected 'module.path:ClassName'."
+        )
+    return module_name, class_name
 
 
 def is_module_allowed(module_name: str, allowed_modules: Sequence[str] | None) -> bool:
@@ -44,12 +72,25 @@ def is_module_allowed(module_name: str, allowed_modules: Sequence[str] | None) -
     return False
 
 
-def encode_param(value: Any) -> Any:
+def _annotation_expects_float(annotation: Any) -> bool:
+    if annotation is float:
+        return True
+    origin = get_origin(annotation)
+    if origin in (Union, UnionType):
+        return any(a is float for a in get_args(annotation))
+    return False
+
+
+def encode_param(value: Any, annotation: Any = Any) -> Any:
     """Encode a task parameter value into a canonical JSON-safe primitive."""
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, Enum):
         return encode_param(value.value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite float {value!r} is not JSON-serializable")
+    if isinstance(value, int) and _annotation_expects_float(annotation):
+        return float(value)
     if isinstance(value, (int, float, str)):
         return value
     if isinstance(value, (datetime, date)):
@@ -61,15 +102,42 @@ def encode_param(value: Any) -> Any:
     if isinstance(value, PurePath):
         return str(value)
     if is_dataclass(value) and not isinstance(value, type):
+        hints = _safe_type_hints(type(value))
         return {
-            f.name: encode_param(getattr(value, f.name))
+            f.name: encode_param(getattr(value, f.name), hints.get(f.name, Any))
             for f in fields(value)
             if f.init
         }
     if isinstance(value, (list, tuple)):
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+        if origin is tuple and args:
+            if len(args) == 2 and args[1] is Ellipsis:
+                return [encode_param(item, args[0]) for item in value]
+            if len(args) == len(value):
+                return [
+                    encode_param(item, arg)
+                    for item, arg in zip(value, args, strict=True)
+                ]
+        if origin in (list, Sequence) and args:
+            return [encode_param(item, args[0]) for item in value]
         return [encode_param(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+        elem_ann = args[0] if origin in (set, frozenset) and args else Any
+        encoded_items = [encode_param(item, elem_ann) for item in value]
+        return sorted(
+            encoded_items,
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
+        )
     if isinstance(value, Mapping):
-        return {str(encode_param(k)): encode_param(v) for k, v in value.items()}
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+        val_ann = args[1] if origin in (dict, Mapping) and len(args) == 2 else Any
+        return {
+            str(encode_param(k)): encode_param(v, val_ann) for k, v in value.items()
+        }
     raise TypeError(
         f"Task parameter value of type {type(value).__name__!r} is not serializable"
     )
@@ -82,12 +150,40 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
         return {}
 
 
-def decode_param(value: Any, annotation: Any) -> Any:
-    """Decode a JSON-safe parameter value according to ``annotation``."""
+def decode_param(value: Any, annotation: Any, *, coerce_strings: bool = False) -> Any:
+    """Decode a JSON-safe parameter value according to ``annotation``.
+
+    When ``coerce_strings`` is ``False`` (the default for wire/JSON decoding),
+    string values are not coerced into ``bool``, ``int``, or ``float`` so
+    union annotations like ``int | str`` preserve string values faithfully.
+    """
     if annotation in (Any, inspect.Parameter.empty, object):
         return value
 
     origin = get_origin(annotation)
+    if origin is Literal:
+        allowed = get_args(annotation)
+        for choice in allowed:
+            if type(value) is type(choice) and value == choice:
+                return choice
+        if coerce_strings and isinstance(value, str):
+            for choice in allowed:
+                if isinstance(choice, bool):
+                    if value.strip().lower() == str(choice).lower():
+                        return choice
+                elif isinstance(choice, int) and not isinstance(choice, bool):
+                    try:
+                        if int(value) == choice:
+                            return choice
+                    except ValueError:
+                        pass
+                elif isinstance(choice, Enum) and (
+                    value == choice.value or value == choice.name
+                ):
+                    return choice
+        allowed_str = ", ".join(repr(c) for c in allowed)
+        raise ValueError(f"Expected one of ({allowed_str}), got {value!r}")
+
     if origin in (Union, UnionType):
         args = get_args(annotation)
         if value is None:
@@ -96,12 +192,18 @@ def decode_param(value: Any, annotation: Any) -> Any:
             raise ValueError(f"None is not valid for {annotation}")
         non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1:
-            return decode_param(value, non_none[0])
+            return decode_param(value, non_none[0], coerce_strings=coerce_strings)
         for branch in non_none:
             try:
-                return decode_param(value, branch)
+                return decode_param(value, branch, coerce_strings=False)
             except (TypeError, ValueError):
                 continue
+        if coerce_strings:
+            for branch in non_none:
+                try:
+                    return decode_param(value, branch, coerce_strings=True)
+                except (TypeError, ValueError):
+                    continue
         raise ValueError(f"Value {value!r} does not match {annotation}")
 
     if value is None:
@@ -110,7 +212,11 @@ def decode_param(value: Any, annotation: Any) -> Any:
     if annotation is bool:
         if isinstance(value, bool):
             return value
-        if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        if (
+            coerce_strings
+            and isinstance(value, str)
+            and value.strip().lower() in ("true", "false")
+        ):
             return value.strip().lower() == "true"
         raise ValueError(f"Expected bool, got {value!r}")
 
@@ -119,14 +225,16 @@ def decode_param(value: Any, annotation: Any) -> Any:
             raise ValueError(f"Expected int, got bool {value!r}")
         if isinstance(value, int):
             return value
-        if isinstance(value, str):
+        if coerce_strings and isinstance(value, str):
             return int(value)
         raise ValueError(f"Expected int, got {value!r}")
 
     if annotation is float:
         if isinstance(value, bool):
             raise ValueError(f"Expected float, got bool {value!r}")
-        if isinstance(value, (int, float, str)):
+        if isinstance(value, (int, float)):
+            return float(value)
+        if coerce_strings and isinstance(value, str):
             return float(value)
         raise ValueError(f"Expected float, got {value!r}")
 
@@ -152,7 +260,10 @@ def decode_param(value: Any, annotation: Any) -> Any:
     if annotation is timedelta:
         if isinstance(value, timedelta):
             return value
-        if not isinstance(value, bool) and isinstance(value, (int, float, str)):
+        if not isinstance(value, bool) and (
+            isinstance(value, (int, float))
+            or (coerce_strings and isinstance(value, str))
+        ):
             return timedelta(seconds=float(value))
         raise ValueError(f"Expected timedelta in seconds, got {value!r}")
 
@@ -197,28 +308,64 @@ def decode_param(value: Any, annotation: Any) -> Any:
             raise ValueError(f"Expected mapping for {annotation.__name__}")
         hints = _safe_type_hints(annotation)
         return annotation(
-            **{k: decode_param(v, hints.get(k, Any)) for k, v in value.items()}
+            **{
+                k: decode_param(v, hints.get(k, Any), coerce_strings=coerce_strings)
+                for k, v in value.items()
+            }
         )
 
     if origin in (list, Sequence):
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"Expected list, got {type(value).__name__}")
         args = get_args(annotation)
-        return [decode_param(v, args[0]) for v in value] if args else list(value)
+        return (
+            [decode_param(v, args[0], coerce_strings=coerce_strings) for v in value]
+            if args
+            else list(value)
+        )
 
     if origin is tuple:
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"Expected tuple/list, got {type(value).__name__}")
         args = get_args(annotation)
         if len(args) == 2 and args[1] is Ellipsis:
-            return tuple(decode_param(v, args[0]) for v in value)
+            return tuple(
+                decode_param(v, args[0], coerce_strings=coerce_strings) for v in value
+            )
         if args:
             if len(value) != len(args):
                 raise ValueError(
                     f"Expected tuple of length {len(args)}, got {len(value)}"
                 )
-            return tuple(decode_param(v, a) for v, a in zip(value, args, strict=True))
+            return tuple(
+                decode_param(v, a, coerce_strings=coerce_strings)
+                for v, a in zip(value, args, strict=True)
+            )
         return tuple(value)
+
+    if origin is frozenset:
+        if not isinstance(value, (list, tuple, set, frozenset)):
+            raise ValueError(
+                f"Expected list/set for frozenset, got {type(value).__name__}"
+            )
+        args = get_args(annotation)
+        return (
+            frozenset(
+                decode_param(v, args[0], coerce_strings=coerce_strings) for v in value
+            )
+            if args
+            else frozenset(value)
+        )
+
+    if origin is set:
+        if not isinstance(value, (list, tuple, set, frozenset)):
+            raise ValueError(f"Expected list/set for set, got {type(value).__name__}")
+        args = get_args(annotation)
+        return (
+            {decode_param(v, args[0], coerce_strings=coerce_strings) for v in value}
+            if args
+            else set(value)
+        )
 
     if origin in (dict, Mapping):
         if not isinstance(value, Mapping):
@@ -226,7 +373,9 @@ def decode_param(value: Any, annotation: Any) -> Any:
         args = get_args(annotation)
         if len(args) == 2:
             return {
-                decode_param(k, args[0]): decode_param(v, args[1])
+                decode_param(k, args[0], coerce_strings=True): decode_param(
+                    v, args[1], coerce_strings=coerce_strings
+                )
                 for k, v in value.items()
             }
         return dict(value)
@@ -239,8 +388,8 @@ def parse_cli_param(raw_val: str, annotation: Any) -> Any:
 
     Typed scalar fields (especially ``str``) win over eager JSON parsing so
     numeric strings like ``--param game_id=20260115`` stay strings. Structured
-    fields (``list``, ``tuple``, ``dict``, nested dataclasses) and ``bool``
-    accept JSON syntax.
+    fields (``list``, ``tuple``, ``set``, ``frozenset``, ``dict``, nested
+    dataclasses) and ``bool`` accept JSON syntax.
     """
     if annotation in (Any, inspect.Parameter.empty, object):
         try:
@@ -249,6 +398,12 @@ def parse_cli_param(raw_val: str, annotation: Any) -> Any:
             return raw_val
 
     origin = get_origin(annotation)
+    if origin is Literal:
+        args = get_args(annotation)
+        if raw_val.strip().lower() == "null" and None in args:
+            return None
+        return raw_val
+
     if origin in (Union, UnionType):
         args = get_args(annotation)
         if raw_val.strip().lower() == "null" and type(None) in args:
@@ -259,7 +414,7 @@ def parse_cli_param(raw_val: str, annotation: Any) -> Any:
         for branch in non_none:
             try:
                 parsed = parse_cli_param(raw_val, branch)
-                return decode_param(parsed, branch)
+                return decode_param(parsed, branch, coerce_strings=True)
             except (TypeError, ValueError):
                 continue
         try:
@@ -287,14 +442,14 @@ def parse_cli_param(raw_val: str, annotation: Any) -> Any:
 
     if isinstance(annotation, type) and issubclass(annotation, Enum):
         try:
-            return decode_param(raw_val, annotation)
+            return decode_param(raw_val, annotation, coerce_strings=True)
         except ValueError:
             try:
                 return json.loads(raw_val)
             except json.JSONDecodeError:
                 return raw_val
 
-    if origin in (list, Sequence, tuple, dict, Mapping) or (
+    if origin in (list, Sequence, tuple, set, frozenset, dict, Mapping) or (
         isinstance(annotation, type) and is_dataclass(annotation)
     ):
         try:
@@ -337,7 +492,7 @@ def instantiate_task_from_cli_params(
         except (TypeError, ValueError) as err:
             raise ValueError(f"Invalid value for parameter {key!r}: {err}") from err
 
-    return instantiate_task_class(task_cls, parsed)
+    return instantiate_task_class(task_cls, parsed, coerce_strings=True)
 
 
 def copy_task_config(cfg: TaskConfig) -> TaskConfig:
@@ -351,7 +506,7 @@ def copy_task_config(cfg: TaskConfig) -> TaskConfig:
         heartbeat_timeout_seconds=cfg.heartbeat_timeout_seconds,
         retry_initial_interval_seconds=cfg.retry_initial_interval_seconds,
         retry_backoff_coefficient=cfg.retry_backoff_coefficient,
-        non_retryable_error_types=list(cfg.non_retryable_error_types),
+        non_retryable_error_types=tuple(cfg.non_retryable_error_types),
         auto_heartbeat=cfg.auto_heartbeat,
         verify_complete=cfg.verify_complete,
     )
@@ -362,6 +517,7 @@ def instantiate_task_class(
     raw_params: Mapping[str, Any],
     *,
     config: TaskConfig | None = None,
+    coerce_strings: bool = False,
 ) -> Task:
     """Instantiate ``task_cls`` from JSON-safe ``raw_params`` with type decoding."""
     if not isinstance(task_cls, type) or not issubclass(task_cls, Task):
@@ -382,7 +538,9 @@ def instantiate_task_class(
         if key in _METADATA_FIELDS:
             continue
         try:
-            kwargs[key] = decode_param(val, hints.get(key, Any))
+            kwargs[key] = decode_param(
+                val, hints.get(key, Any), coerce_strings=coerce_strings
+            )
         except (TypeError, ValueError) as err:
             raise ValueError(f"Invalid value for parameter {key!r}: {err}") from err
 
@@ -392,6 +550,144 @@ def instantiate_task_class(
             kwargs["config"] = copy_task_config(config)
 
     return task_cls(**kwargs)
+
+
+_ALLOWED_CONFIG_OVERRIDE_KEYS = frozenset(
+    {
+        "task_queue",
+        "resources",
+        "version",
+        "max_attempts",
+        "timeout_seconds",
+        "heartbeat_timeout_seconds",
+        "retry_initial_interval_seconds",
+        "retry_backoff_coefficient",
+        "non_retryable_error_types",
+        "auto_heartbeat",
+        "verify_complete",
+    }
+)
+
+
+def apply_task_config_override(
+    raw: Any, *, base: TaskConfig | None = None
+) -> TaskConfig:
+    """Validate and merge a partial JSON ``TaskConfig`` override onto ``base``."""
+    defaults = base or TaskConfig()
+    if not isinstance(raw, Mapping):
+        return defaults
+
+    unknown = sorted(str(k) for k in raw if k not in _ALLOWED_CONFIG_OVERRIDE_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown TaskConfig override field(s): {', '.join(unknown)}")
+
+    resources: dict[str, int] = dict(defaults.resources)
+    if "resources" in raw:
+        res_raw = raw["resources"]
+        if not isinstance(res_raw, Mapping):
+            raise ValueError("'resources' in config must be a JSON object")
+        resources = {}
+        for k, v in res_raw.items():
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(
+                    f"Resource requirement for {k!r} must be a non-negative integer"
+                )
+            resources[str(k)] = v
+
+    raw_max_attempts = raw.get("max_attempts", defaults.max_attempts)
+    if raw_max_attempts is not None and (
+        isinstance(raw_max_attempts, bool)
+        or not isinstance(raw_max_attempts, int)
+        or raw_max_attempts < 1
+    ):
+        raise ValueError("'max_attempts' in config must be a positive integer")
+
+    raw_timeout = raw.get("timeout_seconds", defaults.timeout_seconds)
+    if raw_timeout is not None and (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, int)
+        or raw_timeout < 1
+    ):
+        raise ValueError("'timeout_seconds' in config must be a positive integer")
+
+    raw_hb = raw.get("heartbeat_timeout_seconds", defaults.heartbeat_timeout_seconds)
+    if raw_hb is not None and (
+        isinstance(raw_hb, bool) or not isinstance(raw_hb, int) or raw_hb < 1
+    ):
+        raise ValueError(
+            "'heartbeat_timeout_seconds' in config must be a positive integer"
+        )
+
+    raw_retry_init = raw.get(
+        "retry_initial_interval_seconds", defaults.retry_initial_interval_seconds
+    )
+    if (
+        isinstance(raw_retry_init, bool)
+        or not isinstance(raw_retry_init, (int, float))
+        or raw_retry_init <= 0
+    ):
+        raise ValueError(
+            "'retry_initial_interval_seconds' in config must be a positive number"
+        )
+
+    raw_backoff = raw.get(
+        "retry_backoff_coefficient", defaults.retry_backoff_coefficient
+    )
+    if (
+        isinstance(raw_backoff, bool)
+        or not isinstance(raw_backoff, (int, float))
+        or raw_backoff < 1.0
+    ):
+        raise ValueError(
+            "'retry_backoff_coefficient' in config must be a number >= 1.0"
+        )
+
+    if "non_retryable_error_types" in raw:
+        raw_nre = raw["non_retryable_error_types"]
+        if (
+            isinstance(raw_nre, (str, bytes))
+            or not isinstance(raw_nre, Sequence)
+            or not all(isinstance(x, str) and x.strip() for x in raw_nre)
+        ):
+            raise ValueError(
+                "'non_retryable_error_types' in config must be a list of non-empty strings"
+            )
+        non_retryable: list[str] = [x.strip() for x in raw_nre]
+    else:
+        non_retryable = list(defaults.non_retryable_error_types)
+
+    raw_auto_hb = raw.get("auto_heartbeat", defaults.auto_heartbeat)
+    if not isinstance(raw_auto_hb, bool):
+        raise ValueError("'auto_heartbeat' in config must be a boolean")
+
+    raw_verify = raw.get("verify_complete", defaults.verify_complete)
+    if not isinstance(raw_verify, bool):
+        raise ValueError("'verify_complete' in config must be a boolean")
+
+    if "task_queue" in raw:
+        raw_queue = raw["task_queue"]
+        if raw_queue is not None and not isinstance(raw_queue, str):
+            raise ValueError("'task_queue' in config must be a string")
+        resolved_queue = (
+            raw_queue.strip() or None if isinstance(raw_queue, str) else None
+        )
+    else:
+        resolved_queue = defaults.task_queue
+
+    raw_version = raw.get("version", defaults.version)
+    return TaskConfig(
+        task_queue=resolved_queue,
+        resources=resources,
+        version=str(raw_version) if raw_version is not None else None,
+        max_attempts=raw_max_attempts,
+        timeout_seconds=raw_timeout,
+        heartbeat_timeout_seconds=raw_hb,
+        retry_initial_interval_seconds=float(raw_retry_init),
+        retry_backoff_coefficient=float(raw_backoff),
+        non_retryable_error_types=non_retryable,
+        auto_heartbeat=raw_auto_hb,
+        verify_complete=raw_verify,
+    )
 
 
 def encode_default_value(value: Any) -> tuple[bool, Any]:

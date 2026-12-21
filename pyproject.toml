@@ -141,3 +141,7 @@ warn_unused_configs = true
 show_error_codes = true
 mypy_path = "src"
 packages = ["gooigi"]
+
+[[tool.mypy.overrides]]
+module = ["fsspec"]
+ignore_missing_imports = true

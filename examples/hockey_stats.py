@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import datetime
 from pathlib import Path
 import tempfile
@@ -271,9 +271,7 @@ class FetchTeamRosters(Task):
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config: TaskConfig = field(
-        default_factory=lambda: TaskConfig(version="1", resources={"stats_api": 1})
-    )
+    config = TaskConfig(version="1", resources={"stats_api": 1})
 
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.data_dir}/rosters_{self.season}.json")
@@ -294,9 +292,7 @@ class FetchGameSchedule(Task):
     game_date: datetime.date
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config: TaskConfig = field(
-        default_factory=lambda: TaskConfig(version="1", resources={"stats_api": 1})
-    )
+    config = TaskConfig(version="1", resources={"stats_api": 1})
 
     def output(self) -> LocalTarget:
         return LocalTarget(
@@ -333,13 +329,11 @@ class FetchBoxScore(Task):
     matchup: str
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config: TaskConfig = field(
-        default_factory=lambda: TaskConfig(
-            version="1",
-            resources={"stats_api": 1},
-            max_attempts=3,
-            heartbeat_timeout_seconds=10,
-        )
+    config = TaskConfig(
+        version="1",
+        resources={"stats_api": 1},
+        max_attempts=3,
+        heartbeat_timeout_seconds=10,
     )
 
     def output(self) -> LocalTarget:
@@ -365,11 +359,9 @@ class ComputeSkaterXG(Task):
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config: TaskConfig = field(
-        default_factory=lambda: TaskConfig(
-            version="2",  # Bumping xG model version cascades to PublishNightlyReport
-            resources={"analytics_db": 1},
-        )
+    config = TaskConfig(
+        version="2",  # Bumping xG model version cascades to PublishNightlyReport
+        resources={"analytics_db": 1},
     )
 
     def requires(self) -> dict[str, Task]:
@@ -440,11 +432,9 @@ class ComputeGoalieMetrics(Task):
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config: TaskConfig = field(
-        default_factory=lambda: TaskConfig(
-            version="1",
-            resources={"analytics_db": 1},
-        )
+    config = TaskConfig(
+        version="1",
+        resources={"analytics_db": 1},
     )
 
     def requires(self) -> dict[str, Task]:
@@ -512,7 +502,7 @@ class BuildStandingsSnapshot(Task):
     season: str = "2025-26"
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
-    config: TaskConfig = field(default_factory=lambda: TaskConfig(version="1"))
+    config = TaskConfig(version="1")
 
     def requires(self) -> dict[str, Task]:
         return {
@@ -566,11 +556,9 @@ class SyncEdgeTrackingFeed(Task):
     game_date: datetime.date
     data_dir: str = "/tmp/gooigi_hockey"
     simulate_outage: bool = param(default=False, significant=False)
-    config: TaskConfig = field(
-        default_factory=lambda: TaskConfig(
-            max_attempts=1,
-            non_retryable_error_types=["ConnectionError"],
-        )
+    config = TaskConfig(
+        max_attempts=1,
+        non_retryable_error_types=["ConnectionError"],
     )
 
     def output(self) -> LocalTarget:
@@ -597,7 +585,7 @@ class PublishNightlyReport(Task):
     data_dir: str = "/tmp/gooigi_hockey"
     step_delay: float = param(default=0.05, significant=False)
     simulate_outage: bool = param(default=False, significant=False)
-    config: TaskConfig = field(default_factory=lambda: TaskConfig(version="1"))
+    config = TaskConfig(version="1")
 
     def requires(self) -> dict[str, Task]:
         deps: dict[str, Task] = {

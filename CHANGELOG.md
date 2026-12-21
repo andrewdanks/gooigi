@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gooigi worker` CLI subcommand (with `--allowed-modules`) and shared TLS/mTLS/API-key flags across `gooigi`, `gooigi worker`, and `gooigi ui`.
 - Web UI hardening: refuses non-loopback binds (for both `gooigi ui` and embedded `gooigi --local --ui`) unless `--read-only`, `--allowed-modules`, or `--unsafe-allow-all-modules` is set; `--read-only` also blocks `GET /api/tasks/inspect`; enforces same-origin `Origin` checks (rejecting `Origin: null`) and `X-Gooigi-Request` on mutating `POST` routes and `/api/tasks/inspect`; adds `TrustedHostMiddleware` (`--allowed-hosts`), `X-Frame-Options: DENY`, and strict CSP (`script-src 'self'`) with split `app.css`/`app.js` static assets; verifies Temporal `workflow_type` on mutations and `allowed_modules` on `rerun_run`; supports workflow IDs containing `/` and cursor pagination (`next_page_token`).
 - `run_backfill()` parity with `run_task()` (`deduplicate`, `id_conflict_policy`, `id_reuse_policy`, `max_dynamic_waves`, `lease_renew_interval_seconds`).
-- `argparse` root subcommand help (`run`, `worker`, `ui`) preserving shorthand `gooigi module:Task`.
+- `argparse` root subcommand help (`run`, `worker`, `ui`, `schedule`, `backfill`) preserving shorthand `gooigi module:Task`.
 - `SECURITY.md` documenting Temporal namespace IAM, worker module imports, and Web UI trust boundaries.
 - Recorded `DAGWorkflow` and `ResourceManagerWorkflow` histories (`tests/histories/`) with Temporal `Replayer` determinism tests in CI (`tests/test_replay.py`).
 - Production Deployment guide (`docs/guides/production.md`) and refreshed documentation suite with a cohesive emerald + slate Material theme.

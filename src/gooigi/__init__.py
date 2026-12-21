@@ -41,6 +41,7 @@ from gooigi.worker import (
     run_backfill,
     run_task,
     schedule_task,
+    start_dag_workflow,
 )
 from gooigi.workflow import DAGRunInput, DAGWorkflow
 
@@ -83,4 +84,5 @@ __all__ = [
     "run_backfill",
     "run_task",
     "schedule_task",
+    "start_dag_workflow",
 ]

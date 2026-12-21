@@ -236,3 +236,59 @@ async def test_schedule_task_overlap_policy_and_logical_date_injection(
         created = list(tmp_path.glob("sched_*.txt"))
         assert len(created) == 1
         assert created[0].read_text() != "2000-01-01"
+
+
+_CANCEL_STARTED: dict[str, threading.Event] = {}
+_CANCEL_OBSERVED: dict[str, threading.Event] = {}
+
+
+@dataclass(frozen=True)
+class CooperativeSyncCancelTask(Task):
+    run_key: str
+    work_dir: str
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/coop_{self.run_key}.txt")
+
+    def run(self) -> None:
+        import time
+
+        _CANCEL_STARTED.setdefault(self.run_key, threading.Event()).set()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self.is_cancelled():
+                _CANCEL_OBSERVED.setdefault(self.run_key, threading.Event()).set()
+                return
+            time.sleep(0.05)
+        self.output().write_text("completed-without-cancel")
+
+
+async def test_sync_task_is_cancelled_flips_true_on_activity_cancellation(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    import asyncio
+
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"coop-cancel-q-{run_key}"
+    started = _CANCEL_STARTED.setdefault(run_key, threading.Event())
+    observed = _CANCEL_OBSERVED.setdefault(run_key, threading.Event())
+
+    async with create_worker(
+        temporal_env.client, task_queue=queue, heartbeat_interval_seconds=0.1
+    ):
+        task = CooperativeSyncCancelTask(run_key=run_key, work_dir=str(tmp_path))
+        handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(
+                root=TaskSpec.from_task(task),
+                heartbeat_timeout_seconds=2,
+            ),
+            id=f"gooigi-coop-cancel-{run_key}",
+            task_queue=queue,
+        )
+        assert await asyncio.to_thread(started.wait, 10.0)
+        await handle.cancel()
+        with pytest.raises(WorkflowFailureError):
+            await handle.result()
+        assert await asyncio.to_thread(observed.wait, 5.0)
+        assert not (tmp_path / f"coop_{run_key}.txt").exists()

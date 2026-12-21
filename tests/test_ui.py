@@ -1244,3 +1244,168 @@ async def test_ui_slash_workflow_id_type_checks_and_cancelled_history(
             assert "allowed" in rr.json()["error"].lower()
 
         await rm.terminate()
+
+
+def test_parse_lease_id_supports_run_id_and_legacy_formats() -> None:
+    from gooigi.ui.service import _parse_lease_id
+
+    run_uid = str(uuid.uuid4())
+    # New format with run_id
+    assert _parse_lease_id(f"gooigi-Foo-1234:{run_uid}:pkg.Foo:abcdef012345#w0") == (
+        "gooigi-Foo-1234",
+        "pkg.Foo:abcdef012345",
+    )
+    # Workflow ID containing colons + run_id
+    assert _parse_lease_id(f"team:daily:wf:{run_uid}:pkg.Foo:abcdef012345#w2") == (
+        "team:daily:wf",
+        "pkg.Foo:abcdef012345",
+    )
+    # Legacy format without run_id
+    assert _parse_lease_id("gooigi-Foo-1234:pkg.Foo:abcdef012345#w0") == (
+        "gooigi-Foo-1234",
+        "pkg.Foo:abcdef012345",
+    )
+
+
+@dataclass(frozen=True)
+class UiLogicalDateTask(Task):
+    work_dir: str
+    run_date: date = date(2000, 1, 1)
+
+    def output(self) -> LocalTarget:
+        return LocalTarget(f"{self.work_dir}/ld_{self.run_date.isoformat()}.txt")
+
+    def run(self) -> None:
+        self.output().write_text(self.run_date.isoformat())
+
+
+async def test_ui_rerun_preserves_logical_date_and_validates_params_override(
+    temporal_env: WorkflowEnvironment, tmp_path: Path
+) -> None:
+    run_key = uuid.uuid4().hex[:8]
+    queue = f"ui-ld-q-{run_key}"
+    wf_id = f"gooigi-ui-ld-{run_key}"
+
+    app = create_ui_app(temporal_env.client)
+    transport = httpx.ASGITransport(app=app)
+
+    async with (
+        create_worker(temporal_env.client, task_queue=queue),
+        httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Gooigi-Request": "1"},
+        ) as http,
+    ):
+        task = UiLogicalDateTask(work_dir=str(tmp_path))
+        handle = await temporal_env.client.start_workflow(
+            DAGWorkflow.run,
+            DAGRunInput(
+                root=TaskSpec.from_task(task),
+                logical_date_param="run_date",
+                logical_date_format="date",
+            ),
+            id=wf_id,
+            task_queue=queue,
+        )
+        await handle.result()
+
+        # 1. Rerun without params_override preserves the original run's logical date
+        #    and clears logical_date_param so _inject_logical_date() won't overwrite it.
+        rr_same = await http.post(f"/api/runs/{wf_id}/rerun")
+        assert rr_same.status_code == 201
+        same_wf_id = rr_same.json()["workflow_id"]
+        same_handle = temporal_env.client.get_workflow_handle_for(
+            DAGWorkflow.run, same_wf_id
+        )
+        await same_handle.result()
+        history = await same_handle.fetch_history()
+        started_ev = next(
+            ev
+            for ev in history.events
+            if ev.WhichOneof("attributes")
+            == "workflow_execution_started_event_attributes"
+        )
+        decoded = await temporal_env.client.data_converter.decode(
+            list(started_ev.workflow_execution_started_event_attributes.input.payloads)
+        )
+        assert decoded[0]["logical_date_param"] is None
+        assert decoded[0]["root"]["params"]["run_date"] != "2000-01-01"
+
+        # 2. Rerun with explicit params_override uses the overridden date (not today!)
+        rr_override = await http.post(
+            f"/api/runs/{wf_id}/rerun",
+            json={"params": {"work_dir": str(tmp_path), "run_date": "2024-07-04"}},
+        )
+        assert rr_override.status_code == 201
+        ov_handle = temporal_env.client.get_workflow_handle_for(
+            DAGWorkflow.run, rr_override.json()["workflow_id"]
+        )
+        await ov_handle.result()
+        assert (tmp_path / "ld_2024-07-04.txt").read_text() == "2024-07-04"
+
+        # 3. Rerun with invalid param type is rejected with 400 before scheduling
+        rr_bad = await http.post(
+            f"/api/runs/{wf_id}/rerun",
+            json={"params": {"work_dir": str(tmp_path), "run_date": "not-a-date"}},
+        )
+        assert rr_bad.status_code == 400
+
+
+async def test_ui_truncated_history_overlays_final_summary() -> None:
+    from unittest.mock import AsyncMock
+
+    from temporalio.client import WorkflowExecutionStatus
+
+    from gooigi.models import (
+        DAGSnapshot,
+        ExecutionSummary,
+        TaskNodeSnapshot,
+        TaskOutcome,
+        TaskStatus,
+    )
+    from gooigi.ui.service import GooigiInspector
+
+    inspector = GooigiInspector(_make_fake_ui_client())
+    partial = DAGSnapshot(
+        root_task_id="m.Root:111",
+        nodes={
+            "m.Root:111": TaskNodeSnapshot(
+                task_id="m.Root:111",
+                label="Root()",
+                class_name="Root",
+                module="m",
+                status=TaskStatus.RUNNING,
+            )
+        },
+        edges=[],
+    )
+    final_summary = ExecutionSummary(
+        root_task_id="m.Root:111",
+        outcomes={
+            "m.Root:111": TaskOutcome(
+                task_id="m.Root:111", status=TaskStatus.SUCCEEDED
+            ),
+            "m.LateLeaf:222": TaskOutcome(
+                task_id="m.LateLeaf:222", status=TaskStatus.SUCCEEDED
+            ),
+        },
+    )
+    inspector._reconstruct_snapshot_from_history = AsyncMock(  # type: ignore[method-assign]
+        return_value=(partial, True)
+    )
+    fake_handle = MagicMock()
+    fake_handle.result = AsyncMock(return_value=final_summary)
+
+    snap, source, err, truncated = await inspector._load_snapshot(
+        fake_handle,
+        "wf-trunc",
+        "run-1",
+        WorkflowExecutionStatus.COMPLETED,
+        "default",
+    )
+    assert source == "history"
+    assert err is None
+    assert truncated is True
+    assert snap.nodes["m.Root:111"].status == TaskStatus.SUCCEEDED
+    assert snap.nodes["m.LateLeaf:222"].status == TaskStatus.SUCCEEDED

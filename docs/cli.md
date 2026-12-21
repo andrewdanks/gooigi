@@ -1,14 +1,16 @@
 # CLI Reference
 
-Gooigi provides three entry points via the `gooigi` console script (or `python -m gooigi`):
+Gooigi provides five entry points via the `gooigi` console script (or `python -m gooigi`):
 
-- `gooigi MODULE:CLASS` — execute a task DAG locally or against a Temporal server.
+- `gooigi MODULE:CLASS` (or `gooigi run MODULE:CLASS`) — execute a task DAG locally or against a Temporal server.
 - `gooigi worker` — run a long-lived Temporal worker process for a task queue.
 - `gooigi ui` — launch the stateless Web UI server (`gooigi[ui]`).
+- `gooigi schedule MODULE:CLASS` — create a Temporal Schedule for a recurring task.
+- `gooigi backfill MODULE:CLASS` — run a bounded-concurrency date-range backfill.
 
 ## Shared Connection Flags
 
-All three commands accept the same Temporal connection flags (with environment variable fallbacks):
+All five commands accept the same Temporal connection flags (with environment variable fallbacks):
 
 | Flag | Env Var Fallback | Default | Description |
 |---|---|---|---|
@@ -29,7 +31,7 @@ gooigi MODULE:CLASS [OPTIONS]
 | Flag | Default | Description |
 |---|---|---|
 | `--version` | — | Show the installed `gooigi` version and exit. |
-| `--param KEY=VALUE` | `[]` | Task parameter (JSON-parsed if valid JSON, otherwise kept as a string, then decoded against the task's type annotations). Repeatable. |
+| `--param KEY=VALUE` | `[]` | Task parameter coerced against the task's type annotations (`str` fields keep literal text such as `00123`; structured/untyped fields fall back to JSON parsing). Repeatable. |
 | `--local` | `False` | Run against an ephemeral local Temporal dev server and embedded worker. |
 | `--ui` | `False` | With `--local`, launch the optional Web UI server and keep it open after completion. |
 | `--ui-host HOST` | `127.0.0.1` | Host interface for the embedded `--ui` server (non-loopback binds require guards). |
@@ -40,7 +42,10 @@ gooigi MODULE:CLASS [OPTIONS]
 | `--ui-unsafe-allow-all-modules` | `False` | Explicitly allow binding embedded `--ui` to a non-loopback host without guards. |
 | `--task-queue QUEUE` | `default` | Temporal task queue. |
 | `--resource NAME=CAPACITY` | `[]` | Configure global logical resource capacity (non-negative integer). Repeatable. |
-| `--resource-manager-id ID` | `resource-manager` | Workflow ID for `ResourceManagerWorkflow`. |
+| `--resource-manager-id ID` | `None` | Workflow ID for `ResourceManagerWorkflow` (defaults to `resource-manager` when `--resource` is passed; pass explicitly to attach to an existing resource manager without modifying its capacities). |
+| `--deduplicate` | `False` | Derive a deterministic workflow ID from task identity and attach to any already-running execution (`USE_EXISTING`). |
+| `--max-attempts N` | `1` | Default maximum attempts for task `run()` activities. |
+| `--timeout-seconds SEC` | `3600` | Default start-to-close timeout in seconds for task `run()` activities. |
 | `--no-fail-on-error` | `False` | Complete the Temporal workflow even if tasks fail (returns summary instead of failing the workflow). |
 
 ### Exit Codes
@@ -83,6 +88,8 @@ gooigi worker [OPTIONS]
 | `--resource-manager-id ID` | `resource-manager` | Workflow ID for `ResourceManagerWorkflow`. |
 | `--lease-ttl-seconds SEC` | `3600.0` | Lease TTL for `ResourceManagerWorkflow` when initialized by this worker. |
 | `--allowed-modules PREFIX` | `None` | Restrict Python module imports on this worker to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
+| `--log-level LEVEL` | `None` | Configure Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) for the worker process. |
+| `--prometheus-address HOST:PORT` | `None` | Bind address for Temporal SDK Prometheus metrics (e.g. `0.0.0.0:9090`). |
 
 ### Examples
 
@@ -130,4 +137,56 @@ gooigi ui --host 0.0.0.0 --port 8082 --read-only
 
 # Trigger-enabled UI locked to your pipeline package
 gooigi ui --host 0.0.0.0 --port 8082 --allowed-modules my_company.pipelines
+```
+
+## Scheduling a Task (`gooigi schedule`)
+
+```bash
+gooigi schedule MODULE:CLASS --schedule-id ID (--cron EXPR | --interval-seconds SEC) [OPTIONS]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--schedule-id ID` | — | Required unique Temporal Schedule ID. |
+| `--cron EXPR` | `[]` | Cron expression (e.g. `0 6 * * *`). Repeatable. |
+| `--interval-seconds SEC` | `None` | Recurring interval in seconds. |
+| `--overlap-policy POLICY` | `SKIP` | Temporal overlap policy (`SKIP`, `BUFFER_ONE`, `BUFFER_ALL`, `CANCEL_OTHER`, `TERMINATE_OTHER`, `ALLOW_ALL`). |
+| `--logical-date-param NAME` | `None` | Root task parameter name populated with each fire's `TemporalScheduledStartTime`. |
+| `--logical-date-format FMT` | `date` | Format for `--logical-date-param` (`date` for `YYYY-MM-DD`, or `datetime` for ISO-8601). |
+| `--workflow-id-prefix PREFIX` | `None` | Custom prefix for workflow IDs started by the schedule. |
+| `--paused` | `False` | Create the schedule in a paused state. |
+| `--param KEY=VALUE` | `[]` | Task parameter(s) parsed using dataclass field types. Repeatable. |
+
+```bash
+gooigi schedule my_company.pipelines:DailyRollup \
+  --schedule-id daily-rollup-utc \
+  --cron "0 6 * * *" \
+  --logical-date-param date \
+  --param date=2026-01-01 \
+  --resource-manager-id resource-manager
+```
+
+To list, pause, trigger, or delete existing schedules, use the Temporal CLI (`temporal schedule list`, `temporal schedule toggle --schedule-id ...`, `temporal schedule delete --schedule-id ...`).
+
+## Running a Date Backfill (`gooigi backfill`)
+
+```bash
+gooigi backfill MODULE:CLASS --date-param NAME --start YYYY-MM-DD --end YYYY-MM-DD [OPTIONS]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--date-param NAME` | — | Required name of the task's date parameter. |
+| `--start YYYY-MM-DD` | — | Required inclusive start date. |
+| `--end YYYY-MM-DD` | — | Required inclusive end date. |
+| `--step-days N` | `1` | Number of days between partitions. |
+| `--max-concurrency N` | `4` | Maximum concurrent DAG workflows. |
+| `--local` | `False` | Run against an ephemeral local Temporal server and embedded worker. |
+| `--deduplicate` | `False` | Use deterministic workflow IDs and attach to already-running executions. |
+| `--param KEY=VALUE` | `[]` | Additional constant task parameters. Repeatable. |
+
+```bash
+gooigi backfill examples.demo_pipeline:DailyReport --local \
+  --date-param date --start 2026-01-01 --end 2026-01-07 \
+  --max-concurrency 3 --param work_dir=/tmp/gooigi_backfill
 ```

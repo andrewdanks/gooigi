@@ -32,7 +32,7 @@ Gooigi requires **Python 3.12+**.
 
 Every task is a frozen Python dataclass inheriting from `gooigi.Task`. User task modules never import `temporalio`.
 
-Standard typed fields (`str`, `int`, `float`, `bool`, `date`, `datetime`, `timedelta`, `Path`, `Enum`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded to canonical JSON across Temporal, the CLI, and the Web UI.
+Standard typed fields (`str`, `int`, `float`, `bool`, `date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded to canonical JSON across Temporal, the CLI, and the Web UI.
 
 ```python
 # pipeline.py
@@ -92,6 +92,21 @@ Add `--ui` to keep the interactive Web UI open on port `8082` (`127.0.0.1:8082`)
 gooigi pipeline:CountEvents --local --ui \
   --param date=2026-01-15 \
   --param work_dir=/tmp/gooigi_quickstart
+```
+
+### Run Against a Persistent Local Temporal Server
+
+When iterating across multiple runs (or testing workers and the Web UI separately), run Temporal's dev server in one terminal, a Gooigi worker in a second, and the UI in a third:
+
+```bash
+# Terminal 1: local Temporal server (gRPC on :7233, Temporal UI on :8233)
+temporal server start-dev
+
+# Terminal 2: Gooigi worker
+gooigi worker --task-queue default --resource db=2
+
+# Terminal 3: Gooigi Web UI (http://127.0.0.1:8082)
+gooigi ui --open
 ```
 
 Or run programmatically in Python (useful for integration tests):
@@ -236,11 +251,14 @@ class DynamicRollup(gooigi.Task):
         self.output().write_text("".join(t.read_text() for t in outputs))
 ```
 
+!!! note "Code before `yield` re-executes on resume"
+    Because yielding unmet tasks releases the worker activity slot, `run()` starts again from the top once those dependencies finish (matching classic Luigi), with previously completed `yield`s resolving immediately. Keep pre-`yield` setup fast and idempotent, or cache expensive intermediate state with `self.set_checkpoint()` / `self.get_last_checkpoint()`.
+
 `requires()` (paired with `await self.ainput()`), `complete()`, and custom `Target` methods also accept `async def`.
 
 ## 5. Retries, Target Verification & Heartbeat Checkpoints
 
-Configure per-task execution policy via `TaskConfig`:
+Configure per-task execution policy via `TaskConfig`. Leave `config = gooigi.TaskConfig(...)` unannotated for class-level config so dataclass field ordering is unaffected (or declare `config: gooigi.TaskConfig = field(default_factory=...)` after required fields if you need per-instance config overrides):
 
 ```python
 @dataclass(frozen=True)
