@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
 ### Added
 - `Task.fingerprint(length=12)`: pure-Python SHA-256 hash of a task's `task_id()` and its static `requires()` subgraph for cascading target invalidation via output paths or table names.
 
