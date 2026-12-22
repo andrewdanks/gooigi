@@ -39,6 +39,7 @@ from temporalio.testing import WorkflowEnvironment
 from gooigi import (
     DEFAULT_RESOURCE_MANAGER_ID,
     LocalTarget,
+    RunOptions,
     Task,
     TaskConfig,
     create_worker,
@@ -664,12 +665,11 @@ async def _run(
             step_delay=step_delay,
         )
         print(f"\n=== 1. Running PublishNightlyReport({game_date.isoformat()}) ===")
-        summary = await run_task(
-            client,
-            root,
+        opts = RunOptions(
             task_queue=task_queue,
             resource_manager_id=resource_manager_id,
         )
+        summary = await run_task(client, root, options=opts)
         print(summary.format_ascii())
         report = root.output().read_json()
         top_skater = report["top_skater_xg"][0]
@@ -684,12 +684,7 @@ async def _run(
         )
 
         print("\n=== 2. Idempotent re-run (all targets ALREADY_DONE) ===")
-        summary_cached = await run_task(
-            client,
-            root,
-            task_queue=task_queue,
-            resource_manager_id=resource_manager_id,
-        )
+        summary_cached = await run_task(client, root, options=opts)
         print(summary_cached.format_ascii())
 
         if include_failure:
@@ -701,12 +696,7 @@ async def _run(
                 simulate_outage=True,
             )
             try:
-                await run_task(
-                    client,
-                    broken,
-                    task_queue=task_queue,
-                    resource_manager_id=resource_manager_id,
-                )
+                await run_task(client, broken, options=opts)
             except WorkflowFailureError as err:
                 failed_summary = extract_summary_from_error(err)
                 if failed_summary is not None:

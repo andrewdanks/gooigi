@@ -18,7 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import MISSING, dataclass, field
 import hashlib
@@ -440,7 +440,9 @@ class FsspecTarget(Target):
         rename-capable filesystems stage writes in a sibling temp file and move
         it into place on clean close. On object stores where single-PUT writes
         are atomic (`s3`, `gs`, `gcs`, `az`, `abfs`), writes stream directly
-        and abort/discard on exception without committing.
+        and abort/discard on exception without committing. Note that exclusive
+        create (`"x"`/`"xb"`) is best-effort on remote stores because `exists()`
+        followed by upload/rename is not conditional (`If-None-Match`).
 
         Args:
             mode: File mode string (default `"r"`).
@@ -622,8 +624,10 @@ class _FrozenDict(dict[str, int]):
 class TaskConfig:
     """Scheduling, retry, and timeout policy for a `Task`.
 
-    Attach a `TaskConfig` to a task class as `config = gooigi.TaskConfig(...)`
-    so runtime settings stay separate from task identity parameters.
+    Attach a `TaskConfig` to a task class as an unannotated class attribute
+    `config = gooigi.TaskConfig(...)` so dataclass field ordering is
+    unaffected, or declare `config: gooigi.TaskConfig = field(default_factory=...)`
+    after required fields if you need per-instance config overrides.
 
     Attributes:
         task_queue: Dedicated Temporal task queue to route this task's
@@ -696,8 +700,11 @@ class Task:
     `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `list`, `tuple`, `set`,
     `frozenset`, `dict`, `T | None`, or nested dataclasses).
 
-    Override `config` with a `TaskConfig` instance to customize `task_queue`,
-    `resources`, retries, or timeouts without polluting task parameter names.
+    Override `config` with an unannotated class attribute
+    `config = TaskConfig(...)` to customize `task_queue`, `resources`, retries,
+    or timeouts without affecting dataclass field ordering (or annotate
+    `config: TaskConfig = field(default_factory=...)` after required fields for
+    per-instance overrides).
     """
 
     config: TaskConfig = TaskConfig()
@@ -746,6 +753,10 @@ class Task:
         """
         if not 1 <= length <= 64:
             raise ValueError(f"length must be between 1 and 64, got {length}")
+
+        cached = getattr(self, "_fingerprint_cache", None)
+        if isinstance(cached, str):
+            return cached[:length]
 
         from gooigi.spec import TaskSpec
 
@@ -804,7 +815,12 @@ class Task:
             finally:
                 visiting.discard(tid)
 
-        return _compute(self)[:length]
+        full_digest = _compute(self)
+        dc_params = getattr(type(self), "__dataclass_params__", None)
+        if dc_params is not None and getattr(dc_params, "frozen", False):
+            with suppress(AttributeError, TypeError):
+                object.__setattr__(self, "_fingerprint_cache", full_digest)
+        return full_digest[:length]
 
     def input(self) -> Any:
         """Return the `output()`(s) of `self.requires()`, preserving structure.
@@ -913,6 +929,33 @@ class Task:
         logical resources while `DAGWorkflow` runs them, then resume the task
         and send back their `output()` targets matching the yielded structure
         (e.g. `a_out, b_out = yield [TaskA(...), TaskB(...)]`).
+        """
+        return None
+
+    def before_run(self) -> Awaitable[None] | None:
+        """Optional hook called right before `run()` executes (sync or `async def`).
+
+        Runs inside the Temporal Activity worker after acquiring any declared
+        logical resources and passing the `complete()` check. Errors raised by
+        this hook are logged and do not prevent `run()` from executing.
+        """
+        return None
+
+    def after_run(self) -> Awaitable[None] | None:
+        """Optional hook called after `run()` finishes and output verification passes.
+
+        Only invoked when `run()` completes (`done=True`), not when suspending
+        on dynamic `yield` dependencies. Errors are logged and suppressed so a
+        notification hook cannot fail an already-completed task.
+        """
+        return None
+
+    def on_failure(self, error: BaseException) -> Awaitable[None] | None:
+        """Optional hook called when `run()` raises an exception (sync or `async def`).
+
+        Useful for Slack/PagerDuty/webhook alerting or audit logging. Hook
+        errors are logged and suppressed so the original exception and retry
+        semantics are always preserved.
         """
         return None
 

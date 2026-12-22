@@ -51,5 +51,4 @@ uv run zensical serve
 ## Pull Requests
 
 - Keep PRs focused and include tests for new behavior or bug fixes.
-- Update `CHANGELOG.md` under `[Unreleased]` for user-visible changes.
 - Ensure `ruff`, `mypy`, `pytest`, and `zensical build --clean --strict` all pass.

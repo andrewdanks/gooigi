@@ -17,14 +17,15 @@ Gooigi is a modern workflow engine modeled after [Luigi's](https://github.com/sp
 
 ### Key Features
 
-- **Declarative, dynamic DAGs**: Tasks declare their dependencies and outputs up front, and can `yield` new tasks mid-run when dependencies depend on runtime data.
+- **Declarative, dynamic DAGs**: Tasks declare their dependencies and outputs up front, and can fan-out tasks mid-run when dependencies depend on runtime data.
 - **Simple API**: Tasks are minimal boilerplate, simple Python dataclasses
 - **Versioned Targets**: Each task declares an output target whose existence determines whether the task is already done and can be skipped. Changing an upstream parameter or version field only recomputes affected downstream tasks.
-- **Logical concurrency control**: Enforce cluster-wide limits on shared resources (`resources={"db": 2}`) with atomic multi-resource acquisition and FIFO queuing.
-- **Checkpoints**: Persist intermediate progress (`set_checkpoint()` / `get_last_checkpoint()`) so retried tasks resume where they left off.
-- **Asyncio support**: Write `run()`, `requires()`, and `complete()` as regular Python functions or `async def` coroutines.
+- **Logical concurrency control**: Enforce cluster-wide limits on shared resources with FIFO queuing.
+- **Checkpoints**: Persist intermediate progress so retried tasks resume where they left off.
+- **Durable backfills & schedules**: Run daily, hourly, or sub-daily backfills and schedule cron jobs.
+- **Lifecycle hooks & alerting**: Run setup, completion, or failure hooks (e.g. Slack/webhook alerts, audit logs) on any task.
 - **Heartbeats**: Detect stalled workers promptly and report live status messages and progress percentages during long-running tasks.
-- **Web UI**: Inspect live DAG runs, progress, resource contention, and tracebacks with `gooigi ui`, backed directly by Temporal with no extra database.
+- **Web UI & CLI**: Inspect live DAG runs, progress, and tracebacks or manage runs, backfills, and schedules
 
 ![Gooigi Web UI demo showing live task progress, dynamic yield fan-out, resource contention, and traceback inspection](docs/images/gooigi-demo.gif)
 
@@ -39,8 +40,8 @@ Data orchestration maps naturally to durable execution. Temporal provides distri
 - **Modern Python tasks**: Frozen `@dataclass` tasks with full static type checking and native sync / `asyncio` support, replacing Luigi's custom `Parameter` descriptors.
 - **Standard library types**: Automatic serialization for `date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, collections, and more.
 - **Versioned targets**: `self.fingerprint()` hashes a task's significant parameters and upstream dependency graph so downstream outputs invalidate automatically when an upstream parameter or version changes.
-- **Checkpoints**: Save progress mid-task via Temporal heartbeats (`set_checkpoint()` / `get_last_checkpoint()`) so retries resume instead of starting over.
 - **Per-task retries and fail-fast errors**: Configure `max_attempts`, exponential backoff, and `non_retryable_error_types` per task via `TaskConfig` so transient failures retry automatically while bad inputs fail immediately.
+- **Operational CLI**: Manage runs, backfills, and schedules directly with `gooigi runs`, `gooigi backfills`, and `gooigi schedules`.
 - **Prometheus metrics**: Export Temporal SDK worker metrics and per-task-class counters and duration histograms (`gooigi_task_outcomes`, `gooigi_task_run_attempts`, `gooigi_task_run_duration`) via `gooigi worker --prometheus-address` or `connect_client(..., prometheus_bind_address=...)`.
 - **Audit and history**: Every run, retry, resource wait, and failure is recorded in Temporal's persistent event history rather than ephemeral in-memory `luigid` state.
 - **Security**: Built-in support for Temporal Cloud, API keys, mTLS, namespace isolation, and custom payload codecs for encryption at rest.
@@ -115,7 +116,7 @@ async def main() -> None:
         summary = await gooigi.run_task(
             client,
             DailyReport(date=datetime.date(2026, 1, 15)),
-            task_queue="default",
+            options=gooigi.RunOptions(task_queue="default"),
         )
         print(summary.format_ascii())
 
@@ -197,6 +198,21 @@ Run against a Temporal server:
 ```bash
 gooigi worker --target-host localhost:7233 --task-queue default --resource stats_api=2
 gooigi ui --target-host localhost:7233 --port 8082
+
+# Schedule with an IANA timezone and force-rerun support
+gooigi schedule pipeline:DailyReport --schedule-id daily-la \
+  --cron "0 6 * * *" --timezone America/Los_Angeles --logical-date-param date
+
+# Launch a durable hourly backfill (detached) and inspect or cancel it
+gooigi backfill pipeline:HourlyReport \
+  --date-param hour --start 2026-01-01T00:00:00Z --end 2026-01-01T23:00:00Z \
+  --step-hours 1 --max-concurrency 4 --detach
+gooigi backfills list
+gooigi runs list --status RUNNING
+gooigi schedules list
+
+# Force re-run even when output targets already exist
+gooigi pipeline:DailyReport --param date=2026-01-15 --force
 
 # Launch the Web UI directly without installing globally:
 uvx --from "gooigi[ui]" gooigi ui --target-host localhost:7233

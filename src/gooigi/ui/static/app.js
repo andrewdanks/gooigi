@@ -19,6 +19,7 @@ const state = {
   pollMs: 2000,
   pollTimer: null,
   editingRmId: null,
+  editingRmOriginalPools: new Set(),
   detailReqSeq: 0,
   closedCache: new Map(),
   readOnly: false,
@@ -217,10 +218,7 @@ function setRunStatusFilter(st, { persist = true, refresh = true } = {}) {
 
 async function fetchJson(url, opts) {
   const init = opts ? { ...opts } : {};
-  const method = (init.method || 'GET').toUpperCase();
-  if (method !== 'GET' && method !== 'HEAD') {
-    init.headers = { 'X-Gooigi-Request': '1', ...(init.headers || {}) };
-  }
+  init.headers = { 'X-Gooigi-Request': '1', ...(init.headers || {}) };
   const resp = await fetch(url, init);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
@@ -518,7 +516,14 @@ function renderRunsList() {
     `;
   }).join('');
   if (state.runsNextPageToken) {
-    container.innerHTML += `<div style="padding:10px; text-align:center;"><button class="btn btn-sm" data-action="load-more-runs">Load more runs</button></div>`;
+    const moreWrap = document.createElement('div');
+    moreWrap.style.cssText = 'padding:10px; text-align:center;';
+    const moreBtn = document.createElement('button');
+    moreBtn.className = 'btn btn-sm';
+    moreBtn.dataset.action = 'load-more-runs';
+    moreBtn.textContent = 'Load more runs';
+    moreWrap.appendChild(moreBtn);
+    container.appendChild(moreWrap);
   }
 }
 
@@ -1739,7 +1744,13 @@ function openCapModal(rmId) {
   const rm = state.resources.find(m => m.workflow_id === rmId);
   if (!rm) return;
   state.editingRmId = rmId;
+  state.editingRmOriginalPools = new Set((rm.pools || []).map(p => p.name));
   document.getElementById('capModalWfId').textContent = rmId;
+  const errEl = document.getElementById('capError');
+  if (errEl) {
+    errEl.style.display = 'none';
+    errEl.textContent = '';
+  }
   const rows = document.getElementById('capRows');
   rows.innerHTML = '';
   (rm.pools || []).forEach(p => addCapRow(p.name, p.capacity));
@@ -1753,7 +1764,7 @@ function addCapRow(name, cap) {
   row.innerHTML = `
     <input class="cap-input cap-name" placeholder="resource name" value="${esc(name)}" />
     <input class="cap-input cap-val" type="number" min="0" step="1" value="${esc(cap)}" />
-    <button class="btn btn-sm" data-remove-parent="1">✕</button>
+    <button class="btn btn-sm" data-remove-parent="1" title="Remove resource pool">✕</button>
   `;
   document.getElementById('capRows').appendChild(row);
 }
@@ -1761,29 +1772,56 @@ function addCapRow(name, cap) {
 function closeCapModal() {
   document.getElementById('capModal').classList.remove('open');
   state.editingRmId = null;
+  state.editingRmOriginalPools = new Set();
 }
 
 async function saveCapacity() {
   if (!state.editingRmId) return;
-  const capacity = {};
-  document.querySelectorAll('#capRows .cap-row').forEach(row => {
-    const name = row.querySelector('.cap-name').value.trim();
-    const val = parseInt(row.querySelector('.cap-val').value, 10);
-    if (name && !Number.isNaN(val) && val >= 0) {
-      capacity[name] = val;
+  const errEl = document.getElementById('capError');
+  const showCapErr = msg => {
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.style.display = 'block';
+    } else {
+      showToast(msg);
     }
-  });
+  };
+  if (errEl) {
+    errEl.style.display = 'none';
+    errEl.textContent = '';
+  }
+
+  const capacity = {};
+  const rowEls = Array.from(document.querySelectorAll('#capRows .cap-row'));
+  for (const row of rowEls) {
+    const name = row.querySelector('.cap-name').value.trim();
+    const rawVal = row.querySelector('.cap-val').value.trim();
+    if (!name && !rawVal) continue;
+    if (!name) {
+      showCapErr('Resource name cannot be empty.');
+      return;
+    }
+    const parsed = Number(rawVal);
+    if (!rawVal || !Number.isInteger(parsed) || parsed < 0) {
+      showCapErr(`Capacity for "${name}" must be a non-negative integer.`);
+      return;
+    }
+    capacity[name] = parsed;
+  }
+  const remove = Array.from(state.editingRmOriginalPools || []).filter(
+    name => !(name in capacity)
+  );
   try {
     await fetchJson(`/api/resources/capacity?workflow_id=${encodeURIComponent(state.editingRmId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ capacity }),
+      body: JSON.stringify({ capacity, remove }),
     });
     showToast('Resource capacity updated');
     closeCapModal();
     setTimeout(fetchResources, 250);
   } catch (err) {
-    showToast(`Update failed: ${err.message}`);
+    showCapErr(`Update failed: ${err.message}`);
   }
 }
 

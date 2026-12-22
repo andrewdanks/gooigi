@@ -26,6 +26,8 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy src tests examples
+      - name: Syntax-check Web UI JavaScript
+        run: node --check src/gooigi/ui/static/app.js
 
   test:
     name: Test (Python ${{ matrix.python-version }})

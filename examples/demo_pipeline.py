@@ -34,6 +34,7 @@ from temporalio.testing import WorkflowEnvironment
 from gooigi import (
     DEFAULT_RESOURCE_MANAGER_ID,
     LocalTarget,
+    RunOptions,
     Task,
     TaskConfig,
     create_worker,
@@ -313,12 +314,17 @@ async def _run_demos(
             task_queue=task_queue,
         )
 
+        opts = RunOptions(
+            task_queue=task_queue,
+            resource_manager_id=resource_manager_id,
+        )
+        queue_opts = RunOptions(task_queue=task_queue)
+
         print("\n--- Demo 1: Diamond DAG (first run) ---")
         summary1 = await run_task(
             client,
             DailyReport(date=datetime.date(2026, 1, 15), work_dir=work_dir),
-            task_queue=task_queue,
-            resource_manager_id=resource_manager_id,
+            options=opts,
         )
         print(summary1.format_ascii())
 
@@ -326,8 +332,7 @@ async def _run_demos(
         summary1b = await run_task(
             client,
             DailyReport(date=datetime.date(2026, 1, 15), work_dir=work_dir),
-            task_queue=task_queue,
-            resource_manager_id=resource_manager_id,
+            options=opts,
         )
         print(summary1b.format_ascii())
 
@@ -335,8 +340,7 @@ async def _run_demos(
         summary2 = await run_task(
             client,
             DynamicPartitionRollup(date=datetime.date(2026, 1, 15), work_dir=work_dir),
-            task_queue=task_queue,
-            resource_manager_id=resource_manager_id,
+            options=opts,
         )
         print(summary2.format_ascii())
 
@@ -345,8 +349,7 @@ async def _run_demos(
             await run_task(
                 client,
                 FinalDashboard(work_dir=work_dir),
-                task_queue=task_queue,
-                resource_manager_id=resource_manager_id,
+                options=opts,
             )
         except WorkflowFailureError as err:
             summary3 = extract_summary_from_error(err)
@@ -355,7 +358,7 @@ async def _run_demos(
 
         print("\n--- Demo 4: Per-task retries + checkpoint resume ---")
         batch_task = ResumableBatchJob(total_items=5, work_dir=work_dir)
-        summary4 = await run_task(client, batch_task, task_queue=task_queue)
+        summary4 = await run_task(client, batch_task, options=queue_opts)
         print(summary4.format_ascii())
         print(f"Batch output: {batch_task.output().read_json()}")
 
@@ -363,12 +366,12 @@ async def _run_demos(
             "\n--- Demo 5: Cascading target versioning (v1 -> bump extract to v2) ---"
         )
         ver_v1 = VersionedSummary(work_dir=work_dir, extract_version="1")
-        summary5a = await run_task(client, ver_v1, task_queue=task_queue)
+        summary5a = await run_task(client, ver_v1, options=queue_opts)
         print("Initial v1 run:")
         print(summary5a.format_ascii())
 
         ver_v2 = VersionedSummary(work_dir=work_dir, extract_version="2")
-        summary5b = await run_task(client, ver_v2, task_queue=task_queue)
+        summary5b = await run_task(client, ver_v2, options=queue_opts)
         print(
             "After bumping VersionedExtract to v2 (StableReference stays ALREADY_DONE):"
         )

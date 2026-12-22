@@ -20,14 +20,11 @@ from temporalio.client import ScheduleOverlapPolicy, WorkflowFailureError
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
 from gooigi import (
-    DAGRunInput,
-    DAGWorkflow,
     ExternalTask,
-    GooigiActivities,
     LocalTarget,
+    RunOptions,
     Task,
     TaskConfig,
-    TaskSpec,
     TaskStatus,
     WrapperTask,
     connect_client,
@@ -39,9 +36,10 @@ from gooigi import (
     run_task,
     schedule_task,
 )
-from gooigi.activities import _normalize_tasks
+from gooigi.activities import GooigiActivities, _normalize_tasks
+from gooigi.spec import TaskSpec
 from gooigi.task import resolve_task_outputs
-from gooigi.workflow import _MAX_ERROR_CHARS, _truncate_text
+from gooigi.workflow import _MAX_ERROR_CHARS, DAGRunInput, DAGWorkflow, _truncate_text
 
 _LOCK = threading.Lock()
 _RUN_COUNTS: dict[str, int] = {}
@@ -156,7 +154,9 @@ async def test_diamond_dag_deduplication_and_idempotency(
 
     async with create_worker(temporal_env.client, task_queue=queue):
         # First run: Root -> [B, C] -> A. Shared upstream A must run exactly once.
-        summary1 = await run_task(temporal_env.client, root, task_queue=queue)
+        summary1 = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary1.succeeded()
         assert len(summary1.outcomes) == 4
         assert all(o.status == TaskStatus.SUCCEEDED for o in summary1.outcomes.values())
@@ -167,7 +167,9 @@ async def test_diamond_dag_deduplication_and_idempotency(
         assert root.output().read_text() == "Root(B(A),C(A))"
 
         # Second run: Root is already complete -> pruned immediately, no upstream runs.
-        summary2 = await run_task(temporal_env.client, root, task_queue=queue)
+        summary2 = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary2.succeeded()
         root_id = TaskSpec.from_task(root).task_id()
         assert list(summary2.outcomes.keys()) == [root_id]
@@ -192,7 +194,9 @@ async def test_task_queue_routing_to_specialized_worker_pool(
             include_workflows=False,
         ),
     ):
-        summary = await run_task(temporal_env.client, root, task_queue=default_q)
+        summary = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=default_q)
+        )
         assert summary.succeeded()
         assert len(summary.outcomes) == 2
         assert root.output().read_text() == "consumed:computed-on-gpu"
@@ -277,7 +281,9 @@ async def test_input_dict_requires_and_multi_target_output(
     root = DictRequiresConsumer(work_dir=str(tmp_path))
 
     async with create_worker(temporal_env.client, task_queue=queue):
-        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         assert root.output().read_json() == {"version": 2, "total": 60}
 
@@ -292,7 +298,9 @@ async def test_per_task_retry_and_timeout_overrides(
     async with create_worker(temporal_env.client, task_queue=queue):
         # Workflow default max_attempts=1, but FlakyRetryingTask overrides to 3.
         summary = await run_task(
-            temporal_env.client, task, task_queue=queue, max_attempts=1
+            temporal_env.client,
+            task,
+            options=RunOptions(task_queue=queue, max_attempts=1),
         )
         assert summary.succeeded()
         assert _RUN_COUNTS[f"{run_key}:flaky"] == 3
@@ -370,7 +378,9 @@ async def test_dag_execution_with_date_datetime_timedelta_enum_and_nested_datacl
     )
 
     async with create_worker(temporal_env.client, task_queue=queue):
-        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         assert len(summary.tasks_by_status(TaskStatus.SUCCEEDED)) == 2
         assert root.output().read_json() == {
@@ -417,7 +427,9 @@ async def test_external_task_succeeds_when_present_and_fails_when_missing(
     async with create_worker(temporal_env.client, task_queue=queue):
         root = DownstreamOfExternal(raw_path=str(raw_file), out_path=str(out_file))
         with pytest.raises(WorkflowFailureError) as exc_info:
-            await run_task(temporal_env.client, root, task_queue=queue)
+            await run_task(
+                temporal_env.client, root, options=RunOptions(task_queue=queue)
+            )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
         ext_id = TaskSpec.from_task(ExternalRawFeed(path=str(raw_file))).task_id()
@@ -427,7 +439,9 @@ async def test_external_task_succeeds_when_present_and_fails_when_missing(
         )
 
         raw_file.write_text("hello-feed")
-        s2 = await run_task(temporal_env.client, root, task_queue=queue)
+        s2 = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert s2.succeeded()
         assert s2.outcomes[ext_id].status == TaskStatus.ALREADY_DONE
         assert out_file.read_text() == "processed:hello-feed"
@@ -465,13 +479,17 @@ async def test_wrapper_task_completeness_and_execution(
 
     queue = f"wrap-q-{uuid.uuid4().hex[:8]}"
     async with create_worker(temporal_env.client, task_queue=queue):
-        s1 = await run_task(temporal_env.client, wrapper, task_queue=queue)
+        s1 = await run_task(
+            temporal_env.client, wrapper, options=RunOptions(task_queue=queue)
+        )
         assert s1.succeeded()
         assert wrapper.complete()
         assert (tmp_path / "a.txt").read_text() == "val-a"
         assert (tmp_path / "b.txt").read_text() == "val-b"
 
-        s2 = await run_task(temporal_env.client, wrapper, task_queue=queue)
+        s2 = await run_task(
+            temporal_env.client, wrapper, options=RunOptions(task_queue=queue)
+        )
         assert s2.outcomes[TaskSpec.from_task(wrapper).task_id()].status == (
             TaskStatus.ALREADY_DONE
         )
@@ -515,7 +533,9 @@ async def test_verify_complete_and_non_retryable_errors(
         p1 = str(tmp_path / "missing1.txt")
         t1 = SilentNoOpTask(out_path=p1)
         with pytest.raises(WorkflowFailureError) as exc1:
-            await run_task(temporal_env.client, t1, task_queue=queue)
+            await run_task(
+                temporal_env.client, t1, options=RunOptions(task_queue=queue)
+            )
         s1 = extract_summary_from_error(exc1.value)
         assert s1 is not None
         assert _RUN_COUNTS[f"noop:{p1}"] == 1
@@ -528,12 +548,16 @@ async def test_verify_complete_and_non_retryable_errors(
             out_path=p2,
             config=TaskConfig(max_attempts=1, verify_complete=False),
         )
-        s2 = await run_task(temporal_env.client, t2, task_queue=queue)
+        s2 = await run_task(
+            temporal_env.client, t2, options=RunOptions(task_queue=queue)
+        )
         assert s2.succeeded()
 
         t3 = NonRetryableErrorTask(run_key=run_key)
         with pytest.raises(WorkflowFailureError):
-            await run_task(temporal_env.client, t3, task_queue=queue)
+            await run_task(
+                temporal_env.client, t3, options=RunOptions(task_queue=queue)
+            )
         assert _RUN_COUNTS[f"nonretry:{run_key}"] == 1
 
 
@@ -548,8 +572,8 @@ async def test_run_backfill_executes_multiple_tasks(
         results = await run_backfill(
             temporal_env.client,
             tasks,
-            task_queue=queue,
             max_concurrency=2,
+            options=RunOptions(task_queue=queue, fail_workflow_on_task_error=False),
         )
     assert len(results) == 3
     assert all(s.succeeded() for s in results.values())
@@ -567,8 +591,7 @@ async def test_schedule_task_creates_temporal_schedule(tmp_path: Path) -> None:
         leaf,
         schedule_id="daily-leaf",
         cron_expressions=["0 6 * * *"],
-        task_queue="etl",
-        resource_manager_id="rm-etl",
+        options=RunOptions(task_queue="etl", resource_manager_id="rm-etl"),
     )
     assert handle is fake_handle
     fake_client.create_schedule.assert_awaited_once()
@@ -669,7 +692,9 @@ async def test_is_complete_and_requires_route_to_specialized_task_queue(
             work_dir=str(tmp_path),
             config=TaskConfig(task_queue=spec_queue),
         )
-        summary = await run_task(temporal_env.client, task, task_queue=wf_queue)
+        summary = await run_task(
+            temporal_env.client, task, options=RunOptions(task_queue=wf_queue)
+        )
         assert summary.succeeded()
         assert task.output().read_text() == "wrapped:from-specialized-pool"
 
@@ -803,7 +828,9 @@ async def test_nested_requires_end_to_end(
     queue = f"nested-q-{uuid.uuid4().hex[:8]}"
     async with create_worker(temporal_env.client, task_queue=queue):
         task = NestedRequiresTask(work_dir=str(tmp_path))
-        summary = await run_task(temporal_env.client, task, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, task, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         assert (tmp_path / "nested_out.txt").read_text() == "val:a|val:b|val:meta"
 
@@ -863,7 +890,7 @@ async def test_activities_emit_structured_run_logs(
             summary = await run_task(
                 temporal_env.client,
                 LeafItem(item="logged", work_dir=str(tmp_path)),
-                task_queue=queue,
+                options=RunOptions(task_queue=queue),
             )
             assert summary.succeeded()
 
@@ -898,7 +925,7 @@ async def test_verify_complete_checks_custom_complete_without_output(
             await run_task(
                 temporal_env.client,
                 CustomCompleteNoOutputTask(flag_path=missing_flag, should_create=False),
-                task_queue=queue,
+                options=RunOptions(task_queue=queue),
             )
         assert "complete() still returned False" in str(exc_info.value) or (
             exc_info.value.cause is not None
@@ -909,7 +936,7 @@ async def test_verify_complete_checks_custom_complete_without_output(
         summary = await run_task(
             temporal_env.client,
             CustomCompleteNoOutputTask(flag_path=ok_flag, should_create=True),
-            task_queue=queue,
+            options=RunOptions(task_queue=queue),
         )
         assert summary.succeeded()
 
@@ -992,7 +1019,9 @@ async def test_is_complete_and_requires_retry_by_default_while_run_defaults_to_1
             fail_requires_times=1,
             fail_run_once=False,
         )
-        summary = await run_task(temporal_env.client, t_ok, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, t_ok, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         assert _CHECK_ATTEMPTS[f"{run_key}-ok:complete"] >= 2
         assert _CHECK_ATTEMPTS[f"{run_key}-ok:requires"] == 2
@@ -1004,7 +1033,9 @@ async def test_is_complete_and_requires_retry_by_default_while_run_defaults_to_1
             fail_run_once=True,
         )
         with pytest.raises(WorkflowFailureError) as exc_info:
-            await run_task(temporal_env.client, t_fail, task_queue=queue)
+            await run_task(
+                temporal_env.client, t_fail, options=RunOptions(task_queue=queue)
+            )
         summary_fail = extract_summary_from_error(exc_info.value)
         assert summary_fail is not None
         assert _CHECK_ATTEMPTS[f"{run_key}-fail:run"] == 1
@@ -1025,7 +1056,9 @@ async def test_activity_executor_used_for_sync_task_methods(
             temporal_env.client, task_queue=queue, activity_executor=pool
         ):
             task = ThreadProbeTask(run_key=run_key, work_dir=str(tmp_path))
-            summary = await run_task(temporal_env.client, task, task_queue=queue)
+            summary = await run_task(
+                temporal_env.client, task, options=RunOptions(task_queue=queue)
+            )
             assert summary.succeeded()
             assert _THREAD_NAMES[run_key].startswith("gooigi-custom")
 
@@ -1044,7 +1077,9 @@ async def test_worker_allowed_modules_blocks_disallowed_and_permits_allowed(
         allowed_modules=("some.other.package",),
     ):
         with pytest.raises(WorkflowFailureError) as exc_info:
-            await run_task(temporal_env.client, task, task_queue=queue)
+            await run_task(
+                temporal_env.client, task, options=RunOptions(task_queue=queue)
+            )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
         outcome = summary.outcomes[TaskSpec.from_task(task).task_id()]
@@ -1058,7 +1093,9 @@ async def test_worker_allowed_modules_blocks_disallowed_and_permits_allowed(
         task_queue=queue,
         allowed_modules=(ThreadProbeTask.__module__,),
     ):
-        summary_ok = await run_task(temporal_env.client, task, task_queue=queue)
+        summary_ok = await run_task(
+            temporal_env.client, task, options=RunOptions(task_queue=queue)
+        )
         assert summary_ok.succeeded()
 
 
@@ -1072,7 +1109,10 @@ async def test_run_task_deduplicate_uses_deterministic_workflow_id(
 
     async with create_worker(temporal_env.client, task_queue=queue):
         s1 = await run_task(
-            temporal_env.client, task, task_queue=queue, deduplicate=True
+            temporal_env.client,
+            task,
+            deduplicate=True,
+            options=RunOptions(task_queue=queue),
         )
         assert s1.succeeded()
         desc = await temporal_env.client.get_workflow_handle(expected_wf_id).describe()
@@ -1080,7 +1120,10 @@ async def test_run_task_deduplicate_uses_deterministic_workflow_id(
 
         # Second call with deduplicate=True reuses the deterministic ID cleanly
         s2 = await run_task(
-            temporal_env.client, task, task_queue=queue, deduplicate=True
+            temporal_env.client,
+            task,
+            deduplicate=True,
+            options=RunOptions(task_queue=queue),
         )
         assert s2.succeeded()
         assert s2.counts()[TaskStatus.ALREADY_DONE] == 1
@@ -1100,8 +1143,8 @@ async def test_schedule_task_overlap_policy_and_logical_date_injection(
             task,
             schedule_id=sched_id,
             interval=timedelta(hours=24),
-            task_queue=queue,
             logical_date_param="run_date",
+            options=RunOptions(task_queue=queue),
         )
         desc = await handle.describe()
         assert desc.schedule.policy.overlap == ScheduleOverlapPolicy.SKIP
@@ -1218,21 +1261,22 @@ async def test_per_task_class_metrics_emitted_for_outcomes_attempts_and_duration
     queue = f"metrics-q-{uuid.uuid4().hex[:8]}"
 
     async with (
-        await WorkflowEnvironment.start_time_skipping(runtime=runtime) as env,
+        await WorkflowEnvironment.start_local(runtime=runtime) as env,
         create_worker(env.client, task_queue=queue),
     ):
         parent = MetricParentTask(work_dir=str(tmp_path))
-        first = await run_task(env.client, parent, task_queue=queue)
+        first = await run_task(env.client, parent, options=RunOptions(task_queue=queue))
         assert first.succeeded()
 
-        second = await run_task(env.client, parent, task_queue=queue)
+        second = await run_task(
+            env.client, parent, options=RunOptions(task_queue=queue)
+        )
         assert second.succeeded()
 
         failed = await run_task(
             env.client,
             MetricFailingTask(),
-            task_queue=queue,
-            fail_workflow_on_task_error=False,
+            options=RunOptions(task_queue=queue, fail_workflow_on_task_error=False),
         )
         assert failed.has_failures()
 
@@ -1268,3 +1312,53 @@ async def test_per_task_class_metrics_emitted_for_outcomes_attempts_and_duration
     assert (leaf_cls, "succeeded") in durations
     assert (parent_cls, "succeeded") in durations
     assert (fail_cls, "failed") in durations
+
+
+def test_effective_heartbeat_interval_clamps_to_heartbeat_timeout() -> None:
+    from gooigi.activities import _effective_heartbeat_interval
+
+    assert _effective_heartbeat_interval(5.0, MagicMock(heartbeat_timeout=None)) == 5.0
+    assert (
+        _effective_heartbeat_interval(
+            5.0, MagicMock(heartbeat_timeout=timedelta(seconds=60))
+        )
+        == 5.0
+    )
+    assert (
+        _effective_heartbeat_interval(
+            5.0, MagicMock(heartbeat_timeout=timedelta(seconds=6))
+        )
+        == 2.0
+    )
+    assert (
+        _effective_heartbeat_interval(
+            5.0, MagicMock(heartbeat_timeout=timedelta(seconds=0.09))
+        )
+        == 0.05
+    )
+
+
+def test_activities_cache_metric_instruments_per_meter() -> None:
+    activities = GooigiActivities(MagicMock())
+    fake_counter = MagicMock()
+    fake_hist = MagicMock()
+    fake_meter = MagicMock()
+    fake_meter.create_counter.return_value = fake_counter
+    fake_meter.create_histogram_timedelta.return_value = fake_hist
+
+    spec_a = TaskSpec(module="pkg", class_name="A")
+    spec_b = TaskSpec(module="pkg", class_name="B")
+    with patch("gooigi.activities.activity.metric_meter", return_value=fake_meter):
+        activities._record_run_metrics(spec_a, "succeeded", 0.25)
+        activities._record_run_metrics(spec_b, "failed", 1.5)
+        activities._record_run_metrics(spec_a, "succeeded", 0.5)
+
+    assert fake_meter.create_counter.call_count == 1
+    assert fake_meter.create_histogram_timedelta.call_count == 1
+    assert fake_counter.add.call_count == 3
+    assert fake_hist.record.call_count == 3
+    first_call_kwargs = fake_counter.add.call_args_list[0].kwargs
+    assert first_call_kwargs["additional_attributes"] == {
+        "task_class": "pkg.A",
+        "outcome": "succeeded",
+    }

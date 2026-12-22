@@ -19,18 +19,18 @@ from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
 from gooigi import (
-    DAGRunInput,
-    DAGWorkflow,
     LocalTarget,
+    RunOptions,
     Task,
     TaskConfig,
-    TaskSpec,
     create_worker,
     ensure_resource_manager,
     run_task,
 )
 from gooigi.cli import build_ui_parser, main
+from gooigi.spec import TaskSpec
 from gooigi.ui import create_ui_app, create_ui_app_from_config
+from gooigi.workflow import DAGRunInput, DAGWorkflow
 
 _GATES: dict[str, threading.Event] = {}
 _REACHED: dict[str, threading.Event] = {}
@@ -287,8 +287,8 @@ async def test_ui_health_index_and_completed_dag_snapshot(
         summary = await run_task(
             temporal_env.client,
             root,
-            task_queue=queue,
             workflow_id=wf_id,
+            options=RunOptions(task_queue=queue),
         )
         assert summary.succeeded()
 
@@ -536,8 +536,8 @@ async def test_ui_error_responses_and_failed_workflow_fallback(
             await run_task(
                 temporal_env.client,
                 UiFailTask(reason="disk-full"),
-                task_queue=queue,
                 workflow_id=wf_id,
+                options=RunOptions(task_queue=queue),
             )
 
     app = create_ui_app(temporal_env.client)
@@ -711,8 +711,8 @@ async def test_ui_one_click_rerun_prunes_completed_branches(
             await run_task(
                 temporal_env.client,
                 root,
-                task_queue=queue,
                 workflow_id=wf_id,
+                options=RunOptions(task_queue=queue),
             )
 
         # Fix the transient outage and trigger one-click re-run via UI API
@@ -1524,3 +1524,114 @@ async def test_rerun_run_preserves_resolve_root_spec_and_root_config_override() 
             "task_queue": "gpu",
             "max_attempts": 3,
         }
+
+
+async def test_ui_app_js_sends_gooigi_header_on_get_and_inspect_succeeds() -> None:
+    js_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "gooigi"
+        / "ui"
+        / "static"
+        / "app.js"
+    )
+    js = js_path.read_text(encoding="utf-8")
+
+    # fetchJson must attach X-Gooigi-Request unconditionally (including GET requests
+    # like /api/tasks/inspect) rather than gating it on method !== 'GET'.
+    assert "'X-Gooigi-Request': '1'" in js
+    assert "method !== 'GET'" not in js
+    assert "/api/tasks/inspect?spec=" in js
+
+    app = create_ui_app(_make_fake_ui_client(), read_only=False)
+    spec_str = f"{UiAllowlistLeaf.__module__}:{UiAllowlistLeaf.__name__}"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        no_hdr = await client.get("/api/tasks/inspect", params={"spec": spec_str})
+        assert no_hdr.status_code == 403
+
+        with_hdr = await client.get(
+            "/api/tasks/inspect",
+            params={"spec": spec_str},
+            headers={"X-Gooigi-Request": "1"},
+        )
+        assert with_hdr.status_code == 200
+        assert with_hdr.json()["class_name"] == "UiAllowlistLeaf"
+
+
+async def test_list_runs_page_decodes_memos_concurrently_and_preserves_order() -> None:
+    from temporalio.client import WorkflowExecutionStatus
+
+    from gooigi.ui.service import GooigiInspector
+
+    in_flight = 0
+    peak_in_flight = 0
+
+    class _FakeWf:
+        def __init__(self, idx: int) -> None:
+            self.id = f"wf-{idx}"
+            self.run_id = f"run-{idx}"
+            self.status = WorkflowExecutionStatus.COMPLETED
+            self.task_queue = "default"
+            self.start_time = datetime(2026, 1, 15, 12, idx, tzinfo=UTC)
+            self.close_time = datetime(2026, 1, 15, 12, idx, 10, tzinfo=UTC)
+            self.execution_time = self.start_time
+            self.history_length = 12
+
+        async def memo(self) -> dict[str, Any]:
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            await asyncio.sleep(0.02)
+            in_flight -= 1
+            return {"gooigi_root": f"summary-{self.id}"}
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.current_page = [_FakeWf(i) for i in range(6)]
+            self.next_page_token = b""
+
+        async def fetch_next_page(self, *, page_size: int = 50) -> None:
+            return None
+
+    fake_client = _make_fake_ui_client()
+    fake_client.list_workflows.return_value = _FakePage()
+
+    inspector = GooigiInspector(fake_client)
+    runs, _ = await inspector.list_runs_page(limit=6)
+    assert peak_in_flight > 1
+    assert [r["workflow_id"] for r in runs] == [f"wf-{i}" for i in range(6)]
+    assert [r["summary"] for r in runs] == [f"summary-wf-{i}" for i in range(6)]
+
+
+def test_ensure_cwd_on_path_appends_and_respects_env_opt_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+
+    from gooigi.ui import introspect as introspect_mod
+    from gooigi.ui.service import _ensure_cwd_on_path
+
+    cwd_str = str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(introspect_mod, "_CWD_ADDED", False)
+    monkeypatch.setattr(sys, "path", ["/existing/first", "/existing/second"])
+    monkeypatch.delenv("GOOIGI_NO_CWD_IMPORT", raising=False)
+
+    _ensure_cwd_on_path()
+    assert sys.path == ["/existing/first", "/existing/second", cwd_str]
+
+    # Opt-out via env var leaves sys.path untouched
+    monkeypatch.setattr(introspect_mod, "_CWD_ADDED", False)
+    monkeypatch.setattr(sys, "path", ["/existing/first"])
+    monkeypatch.setenv("GOOIGI_NO_CWD_IMPORT", "1")
+    _ensure_cwd_on_path()
+    assert sys.path == ["/existing/first"]
+
+    # Opt-out via parameter leaves sys.path untouched
+    monkeypatch.setattr(introspect_mod, "_CWD_ADDED", False)
+    monkeypatch.delenv("GOOIGI_NO_CWD_IMPORT", raising=False)
+    _ensure_cwd_on_path(allow_cwd_import=False)
+    assert sys.path == ["/existing/first"]

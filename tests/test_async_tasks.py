@@ -12,15 +12,16 @@ import pytest
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
 from gooigi import (
-    GooigiActivities,
     LocalTarget,
+    RunOptions,
     Target,
     Task,
-    TaskSpec,
     TaskStatus,
     create_worker,
     run_task,
 )
+from gooigi.activities import GooigiActivities
+from gooigi.spec import TaskSpec
 
 # ---------------------------------------------------------------------------
 # Async coroutine run(), async requires(), async complete(), and ainput()
@@ -76,13 +77,17 @@ async def test_async_coroutine_run_requires_complete_and_ainput(
         root.input()
 
     async with create_worker(temporal_env.client, task_queue=queue):
-        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         assert len(summary.outcomes) == 3
         assert root.output().read_text() == "async:L+async:R"
 
         # Re-running prunes root via async complete() / Target.exists()
-        summary2 = await run_task(temporal_env.client, root, task_queue=queue)
+        summary2 = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary2.succeeded()
         assert summary2.counts()[TaskStatus.ALREADY_DONE] == 1
         assert summary2.counts()[TaskStatus.SUCCEEDED] == 0
@@ -151,7 +156,9 @@ async def test_async_generator_dynamic_yield_releases_slot_and_preserves_checkpo
         task_queue=queue,
         max_concurrent_activities=1,
     ):
-        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         assert len(summary.outcomes) == 4
         assert root.output().read_text() == "async:init|async:s1|async:s2"
@@ -208,19 +215,25 @@ async def test_async_target_exists_and_fingerprint(
     t2 = AsyncVersionedTask(key=store_key, payload="second", version="v2")
 
     async with create_worker(temporal_env.client, task_queue=queue):
-        s1 = await run_task(temporal_env.client, t1, task_queue=queue)
+        s1 = await run_task(
+            temporal_env.client, t1, options=RunOptions(task_queue=queue)
+        )
         assert s1.succeeded()
         assert s1.counts()[TaskStatus.SUCCEEDED] == 1
         assert t1.output().read() == "first"
 
         # Same fingerprint -> pruned as ALREADY_DONE via async exists()
-        s2 = await run_task(temporal_env.client, t1, task_queue=queue)
+        s2 = await run_task(
+            temporal_env.client, t1, options=RunOptions(task_queue=queue)
+        )
         assert s2.succeeded()
         assert s2.counts()[TaskStatus.ALREADY_DONE] == 1
         assert t1.output().read() == "first"
 
         # Bumped version -> new fingerprint key -> recomputed without clobbering v1
-        s3 = await run_task(temporal_env.client, t2, task_queue=queue)
+        s3 = await run_task(
+            temporal_env.client, t2, options=RunOptions(task_queue=queue)
+        )
         assert s3.succeeded()
         assert s3.counts()[TaskStatus.SUCCEEDED] == 1
         assert t2.output().read() == "second"

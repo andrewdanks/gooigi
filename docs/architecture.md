@@ -16,7 +16,7 @@ Gooigi maps classic Luigi's target-driven programming model onto Temporal's dura
 | Live progress & ASCII summary | `@workflow.query` (`get_summary`, `get_dag_snapshot`) + `format_execution_summary()` | `gooigi.models` |
 | Global `resources = {"db": 2}` | `ResourceManagerWorkflow` Entity Workflow (FIFO + Lease TTL + Continue-As-New) | `gooigi.resources` |
 | Worker routing (`task_queue="gpu"`) | Activity `task_queue` routing across dedicated worker pools | `gooigi.worker`, `gooigi.cli` |
-| Recurring runs & backfills | `schedule_task()` (Temporal Schedules) & `run_backfill()` | `gooigi.worker` |
+| Recurring runs & backfills | `schedule_task()` (Temporal Schedules) & `BackfillWorkflow` (`run_backfill()` / `start_backfill_workflow()`) | `gooigi.worker`, `gooigi.backfill` |
 | Stateless Web UI (`gooigi[ui]`) | Starlette/Uvicorn server reading Temporal Visibility, Queries & Heartbeats | `gooigi.ui` |
 
 ## Execution Flow
@@ -64,7 +64,7 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Temporal UI summary capping**: Workflow Current Details Markdown tables are capped at 100 tasks / 100 edges so large DAGs never bloat Temporal's mutable state; the full graph remains available via `get_dag_snapshot` and the Gooigi Web UI.
 - **Scale & deduplication limits**:
   - `_in_flight` deduplicates within one `DAGWorkflow` execution, **not** across two separate concurrent DAG runs targeting overlapping tasks. Pass `deduplicate=True` to `run_task()` for same-root workflow-ID deduplication, make task `run()` idempotent with atomic target writes, or guard shared tables via `resources`.
-  - At ~15–25 history events per task, a single `DAGWorkflow` approaches Temporal's 50,000-event history limit around **1,500–2,500 tasks**. Larger pipelines should partition work into separate DAG runs (e.g., via `run_backfill()`).
+  - At ~15–25 history events per task, a single `DAGWorkflow` approaches Temporal's 50,000-event history limit around **1,500–2,500 tasks**. Larger pipelines should partition work into separate DAG runs (e.g., via `BackfillWorkflow` / `run_backfill()`).
 
 ### 2. Activity Idempotency & Post-`run()` Verification
 
@@ -95,13 +95,19 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Safe Continue-As-New under contention**: When history crosses `continue_as_new_threshold`, pending `acquire` handlers yield `False` cleanly so `workflow.all_handlers_finished()` can complete without deadlocking; the `acquire_resources` activity transparently retries against the rotated run.
 - **Throughput ceiling**: Because a single Entity Workflow processes updates sequentially, very high acquisition rates (> tens of leases/sec) should shard pools into separate `ResourceManagerWorkflow` IDs (e.g., `rm-warehouse`, `rm-gpu`).
 
-### 6. Cascading Target Versioning (`Task.fingerprint()`)
+### 6. Durable Backfills (`BackfillWorkflow`)
+
+- `run_backfill()` and `start_backfill_workflow()` (plus `gooigi backfill`) orchestrate partition DAGs inside a server-side `BackfillWorkflow` executing child `DAGWorkflow` runs with bounded concurrency (`asyncio.Semaphore`).
+- Because orchestration runs inside Temporal, disconnecting a CLI client or pressing `Ctrl+C` does **not** cancel or corrupt the backfill. Use `gooigi backfill --detach` to return immediately, `gooigi backfills list/inspect` to monitor progress, and `gooigi backfills cancel` to cancel active child DAGs cleanly (`ParentClosePolicy.REQUEST_CANCEL`).
+- Duplicate `task_id()` entries are deduplicated before scheduling, and child failures are isolated in `BackfillStatus.results` so sibling partitions finish normally.
+
+### 7. Cascading Target Versioning (`Task.fingerprint()`)
 
 - **Pure-Python DAG hashing**: `task.fingerprint()` walks the static `requires()` graph in Python and returns a short SHA-256 hex digest (default 12 characters) combining this task's `task_id()` and its sorted upstream fingerprints. Declare version strings as ordinary dataclass fields (`version: str = "1"`) and embed `self.fingerprint()` in `output()` paths, S3 keys, or table names.
 - **Zero sidecars, $O(1)$ root pruning**: Because the version hash is part of the target path itself, `DAGWorkflow` does not need sidecar files, extra `Target` methods, or pre-run version-resolution activities. Bumping an upstream field produces new downstream target paths automatically while leaving untouched branches `ALREADY_DONE` and preserving prior version outputs side by side.
 - **Caveats**: `fingerprint()` covers static `requires()` graphs only (dynamic `yield` dependencies are discovered at runtime) and requires synchronous `requires()`.
 
-### 7. Execution Model: `async def` vs. Threads
+### 8. Execution Model: `async def` vs. Threads
 
 - `GooigiActivities` are `async def` activities.
 - `async def` task methods (`run`, `requires`, `complete`, and async `Target` checks) run directly on the worker's `asyncio` event loop.

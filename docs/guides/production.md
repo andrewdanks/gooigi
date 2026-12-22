@@ -167,44 +167,104 @@ Use Temporal Schedules instead of external cron daemons:
 
 ```python
 import datetime
-from gooigi import connect_client, schedule_task
+from gooigi import RunOptions, connect_client, schedule_task
 from my_pipelines import DailyRollup
 
 client = await connect_client()
 await schedule_task(
     client,
     DailyRollup(date=datetime.date(2026, 1, 1)),  # Placeholder overridden per fire
-    schedule_id="daily-rollup-utc",
+    schedule_id="daily-rollup-la",
     cron_expressions=["0 6 * * *"],
+    time_zone_name="America/Los_Angeles",
     logical_date_param="date",
     logical_date_format="date",  # or "datetime" for full ISO-8601 timestamp
-    task_queue="default",
-    resource_manager_id="resource-manager",
+    options=RunOptions(
+        task_queue="default",
+        resource_manager_id="resource-manager",
+    ),
 )
 ```
 
 !!! note "Dynamic logical dates on scheduled fires"
     Pass `logical_date_param` (with `logical_date_format="date"` or `"datetime"`) so `DAGWorkflow` injects each fire's `TemporalScheduledStartTime` into the root task's parameter before running. Without `logical_date_param`, the task parameters serialized at schedule creation time are reused on every fire.
 
-### Bounded-Concurrency Backfills (`run_backfill`)
+### Durable Backfills (`BackfillWorkflow`)
 
-Run a range of date partitions with bounded workflow concurrency:
+`run_backfill()` and `start_backfill_workflow()` (as well as `gooigi backfill`) run partition DAG batches inside a server-side `BackfillWorkflow` on Temporal:
+
+- **Survives caller disconnects**: Exiting the caller or pressing `Ctrl+C` in the CLI detaches cleanly without cancelling active partitions.
+- **Fault isolation**: Duplicate `task_id()` entries are deduplicated up front, and individual partition failures are collected in `BackfillStatus.results` so sibling partitions keep running.
+- **Child visibility & cancellation**: Each child `DAGWorkflow` receives `memo` and `static_summary` for readable names in the UI. Cancelling the backfill propagates via `ParentClosePolicy.REQUEST_CANCEL`.
 
 ```python
 import datetime
-from gooigi import connect_client, run_backfill
+from gooigi import RunOptions, connect_client, run_backfill, start_backfill_workflow
 from my_pipelines import DailyRollup
 
 client = await connect_client()
+opts = RunOptions(
+    task_queue="default",
+    resource_manager_id="resource-manager",
+    fail_workflow_on_task_error=False,
+)
 days = [datetime.date(2026, 1, 1) + datetime.timedelta(days=i) for i in range(14)]
+
+# Follow until complete (disconnecting does not cancel the backfill)
 summaries = await run_backfill(
     client,
     [DailyRollup(date=d) for d in days],
+    options=opts,
     max_concurrency=4,
-    task_queue="default",
-    resource_manager_id="resource-manager",
 )
 failed = [tid for tid, s in summaries.items() if s.has_failures()]
+
+# Or fire-and-detach immediately, then monitor with `gooigi backfills inspect`
+handle = await start_backfill_workflow(
+    client,
+    [DailyRollup(date=d) for d in days],
+    options=opts,
+    max_concurrency=4,
+    workflow_id="backfill-jan-2026",
+)
+```
+
+For hourly or sub-daily backfills from the CLI:
+
+```bash
+gooigi backfill my_pkg.pipelines:HourlyIngest \
+  --date-param hour --start 2026-01-01T00:00:00Z --end 2026-01-01T23:00:00Z \
+  --step-hours 1 --max-concurrency 4 --detach
+gooigi backfills inspect backfill-jan-2026
+gooigi backfills cancel backfill-jan-2026
+```
+
+### Lifecycle Hooks & Alerting
+
+Gooigi supports two complementary alerting/hook patterns:
+
+1. **Per-task hooks (`before_run`, `after_run`, `on_failure`)**: Define sync or `async def` methods on a base `Task` subclass shared across your pipelines. Hooks run inside the Temporal Activity worker (never in Workflows), and exceptions raised inside hooks are logged and suppressed so a flaky webhook never masks a task failure or breaks retries.
+2. **DAG-level completion/failure alerts**: Wrap `run_task()` in your trigger/CI script using `extract_summary_from_error(err)` to post one summary alert per DAG run (or alert on the `gooigi_task_outcomes` Prometheus counter).
+
+```python
+import os
+import urllib.request
+import json
+import gooigi
+
+
+class AlertingTask(gooigi.Task):
+    def on_failure(self, error: BaseException) -> None:
+        webhook = os.environ.get("SLACK_WEBHOOK_URL")
+        if not webhook:
+            return
+        payload = json.dumps(
+            {"text": f":x: *{type(self).__name__}* failed: `{error}`"}
+        ).encode()
+        req = urllib.request.Request(
+            webhook, data=payload, headers={"Content-Type": "application/json"}
+        )
+        urllib.request.urlopen(req, timeout=5)
 ```
 
 ## 6. Securing the Web UI (`gooigi[ui]`)

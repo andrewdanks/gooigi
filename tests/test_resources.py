@@ -18,14 +18,10 @@ from temporalio.client import (
 from temporalio.testing import WorkflowEnvironment
 
 from gooigi import (
-    DAGRunInput,
-    DAGWorkflow,
     LocalTarget,
-    ResourceManagerWorkflow,
-    ResourceState,
+    RunOptions,
     Task,
     TaskConfig,
-    TaskSpec,
     TaskStatus,
     create_worker,
     ensure_resource_manager,
@@ -35,7 +31,11 @@ from gooigi import (
 from gooigi.resources import (
     _MAX_CURRENT_DETAILS_LEASES,
     _MAX_CURRENT_DETAILS_WAITERS,
+    ResourceManagerWorkflow,
+    ResourceState,
 )
+from gooigi.spec import TaskSpec
+from gooigi.workflow import DAGRunInput, DAGWorkflow
 
 _LOCK = threading.Lock()
 _ACTIVE_DB: dict[str, int] = {}
@@ -127,8 +127,7 @@ async def test_resource_capacity_enforced_across_parallel_tasks(
         summary = await run_task(
             temporal_env.client,
             root,
-            task_queue=queue,
-            resource_manager_id=rm_id,
+            options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
         )
 
         assert summary.succeeded()
@@ -169,8 +168,7 @@ async def test_resource_released_when_task_raises_exception(
             await run_task(
                 temporal_env.client,
                 root,
-                task_queue=queue,
-                resource_manager_id=rm_id,
+                options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
             )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
@@ -205,8 +203,7 @@ async def test_resource_released_when_task_raises_exception(
         summary2 = await run_task(
             temporal_env.client,
             followup,
-            task_queue=queue,
-            resource_manager_id=rm_id,
+            options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
         )
         assert summary2.succeeded()
 
@@ -345,7 +342,7 @@ async def test_resource_manager_lease_ttl_expiry_and_renew(
         )
 
         assert await rm.execute_update("acquire", args=["orphan", {"db": 1}]) is True
-        await rm.signal("renew", "orphan")
+        assert await rm.execute_update("renew_lease", args=["orphan"]) is True
 
         ok = await asyncio.wait_for(
             rm.execute_update("acquire", args=["successor", {"db": 1}]),
@@ -395,16 +392,20 @@ async def test_dag_workflow_auto_renews_resource_lease_past_ttl(
             run_task(
                 temporal_env.client,
                 t1,
-                task_queue=queue,
-                resource_manager_id=rm_id,
-                lease_renew_interval_seconds=0.5,
+                options=RunOptions(
+                    task_queue=queue,
+                    resource_manager_id=rm_id,
+                    lease_renew_interval_seconds=0.5,
+                ),
             ),
             run_task(
                 temporal_env.client,
                 t2,
-                task_queue=queue,
-                resource_manager_id=rm_id,
-                lease_renew_interval_seconds=0.5,
+                options=RunOptions(
+                    task_queue=queue,
+                    resource_manager_id=rm_id,
+                    lease_renew_interval_seconds=0.5,
+                ),
             ),
         )
         assert s1.succeeded()
@@ -490,8 +491,7 @@ async def test_task_declaring_resources_without_resource_manager_fails_clearly(
             await run_task(
                 temporal_env.client,
                 task,
-                task_queue=queue,
-                resource_manager_id=None,
+                options=RunOptions(task_queue=queue, resource_manager_id=None),
             )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
@@ -519,8 +519,9 @@ async def test_missing_resource_manager_workflow_fails_fast(
             await run_task(
                 temporal_env.client,
                 task,
-                task_queue=queue,
-                resource_manager_id=f"rm-does-not-exist-{run_key}",
+                options=RunOptions(
+                    task_queue=queue, resource_manager_id=f"rm-does-not-exist-{run_key}"
+                ),
             )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
@@ -671,9 +672,8 @@ async def test_cancel_while_waiting_for_lease_does_not_leak_lease(
             run_task(
                 temporal_env.client,
                 holder_task,
-                task_queue=queue,
-                resource_manager_id=rm_id,
                 workflow_id=f"holder-{run_key}",
+                options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
             )
         )
         for _ in range(50):
@@ -736,9 +736,8 @@ async def test_reused_workflow_id_uses_distinct_run_scoped_lease_id(
         s1 = await run_task(
             temporal_env.client,
             task1,
-            task_queue=queue,
             workflow_id=fixed_wf_id,
-            resource_manager_id=rm_id,
+            options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
         )
         assert s1.succeeded()
 
@@ -748,9 +747,8 @@ async def test_reused_workflow_id_uses_distinct_run_scoped_lease_id(
         s2 = await run_task(
             temporal_env.client,
             task1,
-            task_queue=queue,
             workflow_id=fixed_wf_id,
-            resource_manager_id=rm_id,
+            options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
         )
         assert s2.succeeded()
         state = await rm.query(ResourceManagerWorkflow.get_state)
@@ -867,8 +865,7 @@ async def test_lease_renewal_auto_clamps_to_shorter_resource_manager_ttl(
         summary = await run_task(
             temporal_env.client,
             task,
-            task_queue=queue,
-            resource_manager_id=rm_id,
+            options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
         )
         assert summary.succeeded()
         assert task.output().read_text() == "ok"

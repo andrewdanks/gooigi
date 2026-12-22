@@ -20,7 +20,6 @@ from gooigi import (
     Task,
     TaskConfig,
     TaskOutcome,
-    TaskSpec,
     TaskStatus,
     format_execution_summary,
     param,
@@ -32,6 +31,7 @@ from gooigi.codec import (
     instantiate_task_class,
     instantiate_task_from_cli_params,
 )
+from gooigi.spec import TaskSpec
 from gooigi.ui.service import inspect_task_spec
 
 
@@ -740,3 +740,42 @@ def test_apply_task_config_override_all_fields_and_unknown_rejection() -> None:
 
     with pytest.raises(ValueError, match="Unknown TaskConfig override field"):
         apply_task_config_override({"max_attempt": 3})
+
+
+def test_encode_param_normalizes_aware_datetime_to_utc_and_stable_task_id() -> None:
+    from datetime import timezone
+
+    @dataclass(frozen=True)
+    class TsTask(Task):
+        ts: datetime
+
+    utc_dt = datetime(2026, 1, 15, 10, 30, 0, tzinfo=UTC)
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    ist_dt = utc_dt.astimezone(ist_tz)
+    naive_dt = datetime(2026, 1, 15, 10, 30, 0)
+
+    assert encode_param(utc_dt) == "2026-01-15T10:30:00+00:00"
+    assert encode_param(ist_dt) == "2026-01-15T10:30:00+00:00"
+    assert encode_param(naive_dt) == "2026-01-15T10:30:00"
+
+    s_utc = TaskSpec.from_task(TsTask(ts=utc_dt))
+    s_ist = TaskSpec.from_task(TsTask(ts=ist_dt))
+    assert s_utc.task_id() == s_ist.task_id()
+
+
+def test_task_spec_task_id_defaults_to_16_hex_chars_and_validates_length() -> None:
+    spec = TaskSpec(module="pkg.mod", class_name="MyTask", params={"a": 1})
+    tid_16 = spec.task_id()
+    prefix, digest_16 = tid_16.rsplit(":", 1)
+    assert prefix == "pkg.mod.MyTask"
+    assert len(digest_16) == 16
+
+    tid_12 = spec.task_id(digest_length=12)
+    _, digest_12 = tid_12.rsplit(":", 1)
+    assert len(digest_12) == 12
+    assert digest_16.startswith(digest_12)
+
+    with pytest.raises(ValueError, match="digest_length must be between 1 and 64"):
+        spec.task_id(digest_length=0)
+    with pytest.raises(ValueError, match="digest_length must be between 1 and 64"):
+        spec.task_id(digest_length=65)

@@ -18,9 +18,11 @@ import logging
 import threading
 import time
 from typing import Any
+import weakref
 
 from temporalio import activity
 from temporalio.client import Client, WorkflowUpdateFailedError
+from temporalio.common import MetricCounter, MetricHistogramTimedelta
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -45,23 +47,14 @@ _GENERATOR_EXHAUSTED = object()
 _logger = logging.getLogger(__name__)
 
 
-def _record_run_metrics(spec: TaskSpec, outcome: str, elapsed_seconds: float) -> None:
-    """Record per-task-class attempt count and duration on Temporal's activity metric meter."""
-    meter = activity.metric_meter().with_additional_attributes(
-        {
-            "task_class": f"{spec.module}.{spec.class_name}",
-            "outcome": outcome,
-        }
-    )
-    meter.create_counter(
-        "gooigi_task_run_attempts",
-        description="Count of Gooigi task run() activity attempts by task class and outcome",
-    ).add(1)
-    meter.create_histogram_timedelta(
-        "gooigi_task_run_duration",
-        description="Duration of Gooigi task run() activity attempts by task class and outcome",
-        unit="duration",
-    ).record(timedelta(seconds=max(0.0, elapsed_seconds)))
+def _effective_heartbeat_interval(
+    configured_interval: float, info: activity.Info
+) -> float:
+    """Clamp the background heartbeat interval safely below the activity heartbeat timeout."""
+    hb_timeout = info.heartbeat_timeout
+    if hb_timeout is not None and hb_timeout.total_seconds() > 0:
+        return min(configured_interval, max(0.05, hb_timeout.total_seconds() / 3.0))
+    return configured_interval
 
 
 async def _run_sync[T](
@@ -143,7 +136,10 @@ def _evaluate_yielded_wave(
     otherwise returns `(False, RunResult(done=False, ...))`.
     """
     dep_specs = _normalize_tasks(yielded)
-    if not dep_specs or all(d.task_id() in resolved_set for d in dep_specs):
+    if not dep_specs or all(
+        d.task_id() in resolved_set or d.task_id(digest_length=12) in resolved_set
+        for d in dep_specs
+    ):
         return True, resolve_task_outputs(yielded)
     return (
         False,
@@ -287,6 +283,50 @@ class GooigiActivities:
         self._allowed_modules: tuple[str, ...] | None = (
             tuple(allowed_modules) if allowed_modules is not None else None
         )
+        self._metric_meter_ref: weakref.ReferenceType[Any] | None = None
+        self._metric_meter_strong: Any = None
+        self._run_attempts_counter: MetricCounter | None = None
+        self._run_duration_histogram: MetricHistogramTimedelta | None = None
+
+    def _record_run_metrics(
+        self, spec: TaskSpec, outcome: str, elapsed_seconds: float
+    ) -> None:
+        """Record per-task-class attempt count and duration on cached Temporal metric instruments."""
+        meter = activity.metric_meter()
+        cached_meter = (
+            self._metric_meter_ref()
+            if self._metric_meter_ref is not None
+            else self._metric_meter_strong
+        )
+        if (
+            cached_meter is not meter
+            or self._run_attempts_counter is None
+            or self._run_duration_histogram is None
+        ):
+            try:
+                self._metric_meter_ref = weakref.ref(meter)
+                self._metric_meter_strong = None
+            except TypeError:
+                self._metric_meter_ref = None
+                self._metric_meter_strong = meter
+            self._run_attempts_counter = meter.create_counter(
+                "gooigi_task_run_attempts",
+                description="Count of Gooigi task run() activity attempts by task class and outcome",
+            )
+            self._run_duration_histogram = meter.create_histogram_timedelta(
+                "gooigi_task_run_duration",
+                description="Duration of Gooigi task run() activity attempts by task class and outcome",
+                unit="duration",
+            )
+        attrs = {
+            "task_class": f"{spec.module}.{spec.class_name}",
+            "outcome": outcome,
+        }
+        self._run_attempts_counter.add(1, additional_attributes=attrs)
+        self._run_duration_histogram.record(
+            timedelta(seconds=max(0.0, elapsed_seconds)),
+            additional_attributes=attrs,
+        )
 
     def _ensure_module_allowed(self, spec: TaskSpec) -> None:
         if not is_module_allowed(spec.module, self._allowed_modules):
@@ -407,29 +447,72 @@ class GooigiActivities:
         )
         return deps
 
+    async def _invoke_hook(
+        self,
+        task: Task,
+        hook_name: str,
+        spec: TaskSpec,
+        *args: Any,
+    ) -> None:
+        """Invoke an optional sync/async lifecycle hook, logging without masking task results."""
+        hook = getattr(task, hook_name, None)
+        if not callable(hook):
+            return
+        # Fast-path skip unoverridden base Task hooks.
+        base_hook = getattr(Task, hook_name, None)
+        if getattr(type(task), hook_name, None) is base_hook:
+            return
+        try:
+            if inspect.iscoroutinefunction(hook):
+                await hook(*args)
+            else:
+                res = await _run_sync(self._executor, hook, *args)
+                if inspect.isawaitable(res):
+                    await res
+        except Exception as hook_err:
+            _logger.warning(
+                "Task hook %s failed for %s: %s: %s",
+                hook_name,
+                spec.task_id(),
+                type(hook_err).__name__,
+                hook_err,
+            )
+
     @activity.defn
     async def run(
         self,
         spec: TaskSpec,
         resolved_dep_ids: list[str] | None = None,
         prior_progress: dict[str, Any] | None = None,
+        force: bool = False,
     ) -> RunResult:
-        """Execute `task.run()` with sync/async, dynamic `yield`, and checkpoint support."""
+        """Execute `task.run()` with sync/async, dynamic `yield`, hooks, and checkpoint support."""
+        raw_spec: Any = spec
+        if not isinstance(raw_spec, TaskSpec):
+            coerced = TaskSpec.from_dict(raw_spec)
+            if coerced is None:
+                raise ApplicationError(
+                    f"Invalid TaskSpec payload passed to run activity: {type(raw_spec).__name__}",
+                    type="InvalidTaskSpec",
+                    non_retryable=True,
+                )
+            spec = coerced
         self._ensure_module_allowed(spec)
         started = time.monotonic()
         info = activity.info()
         task_id = spec.task_id()
         _logger.info(
-            "Task start task_id=%s workflow_id=%s attempt=%d task_queue=%s",
+            "Task start task_id=%s workflow_id=%s attempt=%d task_queue=%s force=%s",
             task_id,
             info.workflow_id,
             info.attempt,
             info.task_queue,
+            force,
         )
         task = await _run_sync(self._executor, spec.instantiate)
-        if await _check_task_complete(task, executor=self._executor):
+        if not force and await _check_task_complete(task, executor=self._executor):
             elapsed = time.monotonic() - started
-            _record_run_metrics(spec, "skipped", elapsed)
+            self._record_run_metrics(spec, "skipped", elapsed)
             _logger.info(
                 "Task skipped (already complete) task_id=%s workflow_id=%s duration_s=%.3f",
                 task_id,
@@ -448,24 +531,32 @@ class GooigiActivities:
         resolved_set = set(resolved_dep_ids or ())
         heartbeat_task: asyncio.Task[None] | None = None
         if spec.config.auto_heartbeat:
+            hb_interval = _effective_heartbeat_interval(
+                self.heartbeat_interval_seconds, info
+            )
             heartbeat_task = asyncio.create_task(
-                _heartbeat_loop(self.heartbeat_interval_seconds, read_progress)
+                _heartbeat_loop(hb_interval, read_progress)
             )
 
         try:
             with bind_progress_context(
                 on_progress, read_progress, cancel_event=cancel_event
             ):
+                await self._invoke_hook(task, "before_run", spec)
                 run_result = await self._invoke_task_run(
                     task, resolved_set, read_progress
                 )
 
             if run_result.done:
                 await self._verify_output(task, spec)
+                with bind_progress_context(
+                    on_progress, read_progress, cancel_event=cancel_event
+                ):
+                    await self._invoke_hook(task, "after_run", spec)
 
             elapsed = time.monotonic() - started
             if run_result.done:
-                _record_run_metrics(spec, "succeeded", elapsed)
+                self._record_run_metrics(spec, "succeeded", elapsed)
                 _logger.info(
                     "Task succeeded task_id=%s workflow_id=%s attempt=%d duration_s=%.3f",
                     task_id,
@@ -474,7 +565,7 @@ class GooigiActivities:
                     elapsed,
                 )
             else:
-                _record_run_metrics(spec, "yielded", elapsed)
+                self._record_run_metrics(spec, "yielded", elapsed)
                 _logger.info(
                     "Task yielded dynamic deps task_id=%s workflow_id=%s dep_count=%d duration_s=%.3f",
                     task_id,
@@ -486,7 +577,7 @@ class GooigiActivities:
         except asyncio.CancelledError:
             cancel_event.set()
             elapsed = time.monotonic() - started
-            _record_run_metrics(spec, "cancelled", elapsed)
+            self._record_run_metrics(spec, "cancelled", elapsed)
             _logger.warning(
                 "Task cancelled task_id=%s workflow_id=%s attempt=%d duration_s=%.3f",
                 task_id,
@@ -497,7 +588,7 @@ class GooigiActivities:
             raise
         except Exception as err:
             elapsed = time.monotonic() - started
-            _record_run_metrics(spec, "failed", elapsed)
+            self._record_run_metrics(spec, "failed", elapsed)
             _logger.warning(
                 "Task failed task_id=%s workflow_id=%s attempt=%d error_type=%s duration_s=%.3f",
                 task_id,
@@ -506,6 +597,7 @@ class GooigiActivities:
                 type(err).__name__,
                 elapsed,
             )
+            await self._invoke_hook(task, "on_failure", spec, err)
             raise
         finally:
             if heartbeat_task is not None:
@@ -526,9 +618,10 @@ class GooigiActivities:
         is disabled) so `DAGWorkflow` can ensure its lease renewal interval is
         strictly shorter than the active lease TTL.
         """
-        heartbeat_task = asyncio.create_task(
-            _heartbeat_loop(self.heartbeat_interval_seconds)
+        hb_interval = _effective_heartbeat_interval(
+            self.heartbeat_interval_seconds, activity.info()
         )
+        heartbeat_task = asyncio.create_task(_heartbeat_loop(hb_interval))
         try:
             while True:
                 handle = self.client.get_workflow_handle(resource_manager_id)

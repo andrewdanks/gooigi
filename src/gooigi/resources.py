@@ -8,7 +8,7 @@ independent DAG runs using Temporal's Entity Workflow (Actor) pattern:
   enforces per-resource FIFO ordering so large requests are never starved, and
   is idempotent per `lease_id`.
 - `release` is a Workflow Signal that frees a held lease.
-- `renew` / `renew_lease` extend a held lease's TTL when `lease_ttl_seconds` is
+- `renew_lease` extends a held lease's TTL when `lease_ttl_seconds` is
   enabled (self-healing leases leaked by hard workflow termination).
 - When `continue_as_new_threshold` is reached (or Temporal suggests CAN),
   queued `acquire` updates yield `False` so `all_handlers_finished()` drains
@@ -410,16 +410,6 @@ class ResourceManagerWorkflow:
             self._mark_lease_cancelled(lease_id)
         self._update_current_details()
 
-    @workflow.signal
-    def renew(self, lease_id: str, ttl_seconds: float | None = None) -> None:
-        """Extend the TTL for an active `lease_id`."""
-        if lease_id not in self._state.leases:
-            return
-        ttl = ttl_seconds if ttl_seconds is not None else self._state.lease_ttl_seconds
-        if ttl is not None and ttl > 0:
-            self._ops += 1
-            self._state.lease_expires_at[lease_id] = workflow.time() + ttl
-
     @workflow.update
     def renew_lease(self, lease_id: str, ttl_seconds: float | None = None) -> bool:
         """Extend the TTL for an active `lease_id` and return whether it is still held."""
@@ -439,6 +429,19 @@ class ResourceManagerWorkflow:
         for name, limit in capacity.items():
             if limit >= 0:
                 self._state.capacity[name] = limit
+        self._update_current_details()
+
+    @workflow.signal
+    def remove_capacity(self, names: list[str]) -> None:
+        """Remove resource pools from capacity configuration at runtime.
+
+        Waiters requesting a removed pool see capacity `0` and fail immediately
+        with `CapacityReducedError`. Existing held leases remain tracked until
+        released or expired.
+        """
+        self._ops += 1
+        for name in names:
+            self._state.capacity.pop(name, None)
         self._update_current_details()
 
     @workflow.query

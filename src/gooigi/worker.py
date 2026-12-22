@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from concurrent.futures import Executor
+import contextlib
+from dataclasses import dataclass
 from datetime import timedelta
+import importlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -47,6 +51,7 @@ from gooigi._formatting import (
     format_resource_manager_static_summary,
 )
 from gooigi.activities import GooigiActivities
+from gooigi.backfill import BackfillInput, BackfillStatus, BackfillWorkflow
 from gooigi.models import ExecutionSummary
 from gooigi.resources import (
     DEFAULT_RESOURCE_MANAGER_ID,
@@ -57,8 +62,43 @@ from gooigi.spec import TaskSpec
 from gooigi.task import Task
 from gooigi.workflow import DAGRunInput, DAGWorkflow
 
-_logger = logging.getLogger(__name__)
 
+@dataclass(frozen=True)
+class RunOptions:
+    """Reusable DAG execution policy options for `run_task`, `schedule_task`, and backfill APIs.
+
+    Attributes:
+        task_queue: Temporal task queue for `DAGWorkflow` and default task activities.
+        resource_manager_id: Workflow ID of a running `ResourceManagerWorkflow` when
+            tasks declare `TaskConfig(resources=...)`.
+        fail_workflow_on_task_error: If `True`, fail the workflow (with
+            `ApplicationError(type="DAGFailed")`) when any task fails.
+        max_attempts: Default max attempts for `run()` activities.
+        check_max_attempts: Max attempts for read-only `is_complete()` / `requires()` checks.
+        activity_timeout_seconds: Default start-to-close timeout (s) for `run()` activities.
+        heartbeat_timeout_seconds: Default heartbeat timeout (s) for `run()` activities.
+        max_dynamic_waves: Maximum dynamic `yield` waves per task.
+        lease_renew_interval_seconds: Interval (s) between resource lease renewals, or `None`.
+        resource_acquire_timeout_seconds: Maximum wait (s) to acquire logical resources.
+        force: If `True`, bypass `is_complete()` pruning and force tasks to re-run.
+    """
+
+    task_queue: str = "default"
+    resource_manager_id: str | None = None
+    fail_workflow_on_task_error: bool = True
+    max_attempts: int = 1
+    check_max_attempts: int = 3
+    activity_timeout_seconds: int = 3600
+    heartbeat_timeout_seconds: int = 30
+    max_dynamic_waves: int = 100
+    lease_renew_interval_seconds: float | None = 1200.0
+    resource_acquire_timeout_seconds: int = 86400
+    force: bool = False
+
+
+_HEALTH_MAX_HEADER_BYTES = 8192
+
+_logger = logging.getLogger(__name__)
 GOOIGI_TASK_FAMILY_ATTR = SearchAttributeKey.for_keyword("GooigiTaskFamily")
 
 _UNSUPPORTED_SA_CLIENTS: weakref.WeakSet[Client] = weakref.WeakSet()
@@ -164,6 +204,186 @@ async def start_dag_workflow(
     return await _call_with_task_family_sa(client, spec, _start)
 
 
+def load_data_converter(spec: str) -> DataConverter:
+    """Load a Temporal `DataConverter` from a `module.path:attr` import path.
+
+    `attr` may be either a `DataConverter` instance or a zero-argument callable
+    returning a `DataConverter`.
+
+    Args:
+        spec: Import path in `module.path:attr` format.
+
+    Returns:
+        The loaded `DataConverter` instance.
+
+    Raises:
+        ValueError: If `spec` is malformed.
+        TypeError: If the resolved attribute is not a `DataConverter` (or a
+            callable returning one).
+    """
+    cleaned = spec.strip()
+    if ":" not in cleaned:
+        raise ValueError(
+            f"Invalid data converter {spec!r}. Expected 'module.path:attr'."
+        )
+    module_name, attr_name = cleaned.split(":", 1)
+    module_name = module_name.strip()
+    attr_name = attr_name.strip()
+    if not module_name or not attr_name:
+        raise ValueError(
+            f"Invalid data converter {spec!r}. Expected 'module.path:attr'."
+        )
+    mod = importlib.import_module(module_name)
+    obj: Any = getattr(mod, attr_name)
+    if isinstance(obj, DataConverter):
+        return obj
+    if callable(obj):
+        converter = obj()
+        if isinstance(converter, DataConverter):
+            return converter
+        raise TypeError(
+            f"Data converter factory {spec!r} returned {type(converter).__name__}, "
+            "expected temporalio.converter.DataConverter."
+        )
+    raise TypeError(
+        f"Data converter {spec!r} resolved to {type(obj).__name__}, "
+        "expected temporalio.converter.DataConverter or a zero-arg factory."
+    )
+
+
+@contextlib.asynccontextmanager
+async def running_worker_health_server(
+    client: Client,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8081,
+    is_ready: Callable[[], bool] | None = None,
+) -> AsyncIterator[tuple[str, int]]:
+    """Serve lightweight HTTP `/healthz` and `/readyz` endpoints for a worker.
+
+    Uses Python's stdlib `asyncio.start_server` (zero extra dependencies).
+    `/healthz` (and `/health`) returns `200 OK` while the process event loop is
+    alive. `/readyz` (and `/ready`) returns `200 OK` when `is_ready()` is true
+    and Temporal's `check_health()` succeeds within 2 seconds, or `503` while
+    draining or disconnected.
+
+    Yields:
+        The bound `(host, port)` tuple (useful when `port=0` in tests).
+    """
+
+    async def _handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            try:
+                raw_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+            except TimeoutError:
+                return
+            if not raw_line:
+                return
+            # Drain remaining request headers (bounded) to avoid TCP RST on strict probes.
+            header_bytes = len(raw_line)
+            while header_bytes < _HEALTH_MAX_HEADER_BYTES:
+                try:
+                    hdr = await asyncio.wait_for(reader.readline(), timeout=1.0)
+                except TimeoutError:
+                    break
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+                header_bytes += len(hdr)
+            parts = raw_line.decode("latin-1", errors="replace").strip().split()
+            if len(parts) < 2:
+                status_code, status_text, body = (
+                    400,
+                    "Bad Request",
+                    {"error": "malformed_request"},
+                )
+            else:
+                method, raw_path = parts[0].upper(), parts[1]
+                path = raw_path.split("?", 1)[0]
+                if method not in ("GET", "HEAD"):
+                    status_code, status_text, body = (
+                        405,
+                        "Method Not Allowed",
+                        {"error": "method_not_allowed"},
+                    )
+                elif path in ("/healthz", "/health"):
+                    status_code, status_text, body = 200, "OK", {"status": "ok"}
+                elif path in ("/readyz", "/ready"):
+                    if is_ready is not None and not is_ready():
+                        status_code, status_text, body = (
+                            503,
+                            "Service Unavailable",
+                            {"status": "not_ready", "reason": "shutting_down"},
+                        )
+                    else:
+                        healthy = True
+                        check = getattr(
+                            getattr(client, "service_client", None),
+                            "check_health",
+                            None,
+                        )
+                        if callable(check):
+                            try:
+                                healthy = bool(
+                                    await asyncio.wait_for(check(), timeout=2.0)
+                                )
+                            except Exception:
+                                healthy = False
+                        if healthy:
+                            status_code, status_text, body = (
+                                200,
+                                "OK",
+                                {"status": "ready"},
+                            )
+                        else:
+                            status_code, status_text, body = (
+                                503,
+                                "Service Unavailable",
+                                {
+                                    "status": "not_ready",
+                                    "reason": "temporal_unhealthy",
+                                },
+                            )
+                else:
+                    status_code, status_text, body = (
+                        404,
+                        "Not Found",
+                        {"error": "not_found"},
+                    )
+
+            payload = json.dumps(body).encode("utf-8")
+            head_only = len(parts) >= 1 and parts[0].upper() == "HEAD"
+            header = (
+                f"HTTP/1.1 {status_code} {status_text}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii")
+            writer.write(header if head_only else header + payload)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle, host=host, port=port)
+    bound_host = host
+    bound_port = port
+    if server.sockets:
+        sockname = server.sockets[0].getsockname()
+        bound_host = str(sockname[0])
+        bound_port = int(sockname[1])
+    try:
+        yield bound_host, bound_port
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
 async def connect_client(
     target_host: str | None = None,
     *,
@@ -250,8 +470,15 @@ async def connect_client(
     }
     if resolved_api_key:
         kwargs["api_key"] = resolved_api_key
-    if data_converter is not None:
-        kwargs["data_converter"] = data_converter
+    resolved_data_converter = data_converter
+    if resolved_data_converter is None:
+        env_dc = os.environ.get("GOOIGI_DATA_CONVERTER") or os.environ.get(
+            "TEMPORAL_DATA_CONVERTER"
+        )
+        if env_dc:
+            resolved_data_converter = load_data_converter(env_dc)
+    if resolved_data_converter is not None:
+        kwargs["data_converter"] = resolved_data_converter
     resolved_prom_addr = (
         prometheus_bind_address
         if prometheus_bind_address is not None
@@ -319,7 +546,11 @@ def create_worker(
         activity_executor=activity_executor,
         allowed_modules=allowed_modules,
     )
-    workflows = [DAGWorkflow, ResourceManagerWorkflow] if include_workflows else []
+    workflows = (
+        [DAGWorkflow, ResourceManagerWorkflow, BackfillWorkflow]
+        if include_workflows
+        else []
+    )
     kwargs: dict[str, Any] = {
         "task_queue": task_queue,
         "workflows": workflows,
@@ -431,62 +662,37 @@ async def run_task(
     client: Client,
     task: Task,
     *,
-    task_queue: str = "default",
+    options: RunOptions | None = None,
     workflow_id: str | None = None,
     deduplicate: bool = False,
     id_conflict_policy: WorkflowIDConflictPolicy | None = None,
     id_reuse_policy: WorkflowIDReusePolicy | None = None,
-    resource_manager_id: str | None = None,
-    fail_workflow_on_task_error: bool = True,
-    max_attempts: int = 1,
-    check_max_attempts: int = 3,
-    activity_timeout_seconds: int = 3600,
-    heartbeat_timeout_seconds: int = 30,
-    max_dynamic_waves: int = 100,
-    lease_renew_interval_seconds: float | None = 1200.0,
-    resource_acquire_timeout_seconds: int = 86400,
 ) -> ExecutionSummary:
     """Execute a `Task` DAG via `DAGWorkflow` and wait for its `ExecutionSummary`.
 
     Sets the `GooigiTaskFamily` keyword search attribute automatically when
-    registered on the namespace.
+    registered on the namespace. Configure task queue, resource manager, retries,
+    timeouts, and `force` via `options=RunOptions(...)`.
 
     Args:
         client: Connected Temporal `Client`.
         task: Root `Task` instance to execute.
-        task_queue: Temporal task queue for `DAGWorkflow` and default task
-            activities (default `"default"`).
+        options: Optional `RunOptions` policy bundle (defaults to `RunOptions()`).
         workflow_id: Explicit Temporal workflow ID. Auto-generated when `None`.
         deduplicate: If `True`, derive a deterministic workflow ID from
             `TaskSpec.task_id()` and attach to any already-running execution
             (`WorkflowIDConflictPolicy.USE_EXISTING`).
         id_conflict_policy: Override Temporal `WorkflowIDConflictPolicy`.
         id_reuse_policy: Override Temporal `WorkflowIDReusePolicy`.
-        resource_manager_id: Workflow ID of a running `ResourceManagerWorkflow`
-            when tasks declare `TaskConfig(resources=...)`.
-        fail_workflow_on_task_error: If `True` (default), raise
-            `WorkflowFailureError` (carrying the `ExecutionSummary`) when any
-            task fails. Set `False` to return the summary cleanly instead.
-        max_attempts: Default max attempts for `run()` activities (default `1`).
-        check_max_attempts: Max attempts for read-only `is_complete()` /
-            `requires()` checks (default `3`).
-        activity_timeout_seconds: Default start-to-close timeout in seconds for
-            `run()` activities (default `3600`).
-        heartbeat_timeout_seconds: Default heartbeat timeout in seconds
-            (default `30`).
-        max_dynamic_waves: Maximum dynamic `yield` waves per task (default `100`).
-        lease_renew_interval_seconds: Interval in seconds between resource
-            lease renewals, or `None` to disable renewal (default `1200.0`).
-        resource_acquire_timeout_seconds: Maximum wait in seconds to acquire
-            logical resources (default `86400`).
 
     Returns:
         The completed `ExecutionSummary`.
 
     Raises:
-        WorkflowFailureError: When `fail_workflow_on_task_error=True` and one
-            or more tasks fail (use `extract_summary_from_error()` to inspect).
+        WorkflowFailureError: When `options.fail_workflow_on_task_error` is `True`
+            and one or more tasks fail (use `extract_summary_from_error()` to inspect).
     """
+    opts = options or RunOptions()
     spec = TaskSpec.from_task(task)
     if workflow_id is not None:
         wf_id = workflow_id
@@ -501,22 +707,23 @@ async def run_task(
 
     dag_input = DAGRunInput(
         root=spec,
-        resource_manager_id=resource_manager_id,
-        fail_workflow_on_task_error=fail_workflow_on_task_error,
-        max_attempts=max_attempts,
-        check_max_attempts=check_max_attempts,
-        activity_timeout_seconds=activity_timeout_seconds,
-        heartbeat_timeout_seconds=heartbeat_timeout_seconds,
-        max_dynamic_waves=max_dynamic_waves,
-        lease_renew_interval_seconds=lease_renew_interval_seconds,
-        resource_acquire_timeout_seconds=resource_acquire_timeout_seconds,
+        resource_manager_id=opts.resource_manager_id,
+        fail_workflow_on_task_error=opts.fail_workflow_on_task_error,
+        max_attempts=opts.max_attempts,
+        check_max_attempts=opts.check_max_attempts,
+        activity_timeout_seconds=opts.activity_timeout_seconds,
+        heartbeat_timeout_seconds=opts.heartbeat_timeout_seconds,
+        max_dynamic_waves=opts.max_dynamic_waves,
+        lease_renew_interval_seconds=opts.lease_renew_interval_seconds,
+        resource_acquire_timeout_seconds=opts.resource_acquire_timeout_seconds,
+        force=opts.force,
     )
 
     async def _execute(sa: TypedSearchAttributes | None) -> ExecutionSummary:
         kwargs = _dag_workflow_kwargs(
             dag_input,
             workflow_id=wf_id,
-            task_queue=task_queue,
+            task_queue=opts.task_queue,
             id_conflict_policy=resolved_conflict,
             id_reuse_policy=id_reuse_policy,
             search_attributes=sa,
@@ -531,22 +738,14 @@ async def schedule_task(
     task: Task,
     *,
     schedule_id: str,
+    options: RunOptions | None = None,
     cron_expressions: Sequence[str] = (),
     interval: timedelta | None = None,
+    time_zone_name: str | None = None,
     overlap_policy: ScheduleOverlapPolicy = ScheduleOverlapPolicy.SKIP,
     logical_date_param: str | None = None,
     logical_date_format: str = "date",
-    task_queue: str = "default",
     workflow_id_prefix: str | None = None,
-    resource_manager_id: str | None = None,
-    fail_workflow_on_task_error: bool = True,
-    max_attempts: int = 1,
-    check_max_attempts: int = 3,
-    activity_timeout_seconds: int = 3600,
-    heartbeat_timeout_seconds: int = 30,
-    max_dynamic_waves: int = 100,
-    lease_renew_interval_seconds: float | None = 1200.0,
-    resource_acquire_timeout_seconds: int = 86400,
     paused: bool = False,
 ) -> ScheduleHandle:
     """Create a Temporal Schedule that runs a `Task` on a recurring cadence.
@@ -555,27 +754,19 @@ async def schedule_task(
         client: Connected Temporal `Client`.
         task: Root `Task` instance to schedule.
         schedule_id: Unique Temporal Schedule identifier.
+        options: Optional `RunOptions` policy bundle (defaults to `RunOptions()`).
         cron_expressions: One or more cron strings (e.g. `["0 2 * * *"]`).
             Provide at least one of `cron_expressions` or `interval`.
         interval: Recurring interval (e.g. `timedelta(hours=1)`).
+        time_zone_name: Optional IANA timezone name for cron evaluation (e.g.
+            `"UTC"`, `"America/Los_Angeles"`).
         overlap_policy: Temporal `ScheduleOverlapPolicy` (default `SKIP` so a
             slow run does not overlap with the next fire).
         logical_date_param: Optional root parameter name (e.g. `"run_date"`)
             populated from each fire's `TemporalScheduledStartTime`.
         logical_date_format: `"date"` (`YYYY-MM-DD`) or `"datetime"` (ISO-8601)
             for `logical_date_param`.
-        task_queue: Temporal task queue (default `"default"`).
         workflow_id_prefix: Prefix for workflow IDs started by this schedule.
-        resource_manager_id: Workflow ID of a running `ResourceManagerWorkflow`.
-        fail_workflow_on_task_error: Whether scheduled runs fail the workflow
-            on task errors (default `True`).
-        max_attempts: Default max attempts for `run()` activities.
-        check_max_attempts: Max attempts for `is_complete()`/`requires()`.
-        activity_timeout_seconds: Default `run()` start-to-close timeout (s).
-        heartbeat_timeout_seconds: Default heartbeat timeout (s).
-        max_dynamic_waves: Maximum dynamic `yield` waves per task.
-        lease_renew_interval_seconds: Lease renewal interval (s) or `None`.
-        resource_acquire_timeout_seconds: Max wait to acquire resources (s).
         paused: If `True`, create the schedule in a paused state.
 
     Returns:
@@ -587,28 +778,30 @@ async def schedule_task(
     if not cron_expressions and interval is None:
         raise ValueError("Provide at least one of 'cron_expressions' or 'interval'.")
 
+    opts = options or RunOptions()
     spec = TaskSpec.from_task(task)
     wf_prefix = workflow_id_prefix or f"gooigi-sched-{spec.class_name}"
     dag_input = DAGRunInput(
         root=spec,
-        resource_manager_id=resource_manager_id,
-        fail_workflow_on_task_error=fail_workflow_on_task_error,
-        max_attempts=max_attempts,
-        check_max_attempts=check_max_attempts,
-        activity_timeout_seconds=activity_timeout_seconds,
-        heartbeat_timeout_seconds=heartbeat_timeout_seconds,
-        max_dynamic_waves=max_dynamic_waves,
-        lease_renew_interval_seconds=lease_renew_interval_seconds,
-        resource_acquire_timeout_seconds=resource_acquire_timeout_seconds,
+        resource_manager_id=opts.resource_manager_id,
+        fail_workflow_on_task_error=opts.fail_workflow_on_task_error,
+        max_attempts=opts.max_attempts,
+        check_max_attempts=opts.check_max_attempts,
+        activity_timeout_seconds=opts.activity_timeout_seconds,
+        heartbeat_timeout_seconds=opts.heartbeat_timeout_seconds,
+        max_dynamic_waves=opts.max_dynamic_waves,
+        lease_renew_interval_seconds=opts.lease_renew_interval_seconds,
+        resource_acquire_timeout_seconds=opts.resource_acquire_timeout_seconds,
         logical_date_param=logical_date_param,
         logical_date_format=logical_date_format,
+        force=opts.force,
     )
     intervals = [ScheduleIntervalSpec(every=interval)] if interval is not None else []
 
     async def _create(sa: TypedSearchAttributes | None) -> ScheduleHandle:
         action_kwargs: dict[str, Any] = {
             "id": wf_prefix,
-            "task_queue": task_queue,
+            "task_queue": opts.task_queue,
             "memo": {"gooigi_root": spec.display_name()},
         }
         if sa is not None:
@@ -622,6 +815,7 @@ async def schedule_task(
             spec=ScheduleSpec(
                 cron_expressions=list(cron_expressions),
                 intervals=intervals,
+                time_zone_name=time_zone_name,
             ),
             policy=SchedulePolicy(overlap=overlap_policy),
         )
@@ -633,87 +827,72 @@ async def schedule_task(
     return handle
 
 
+async def start_backfill_workflow(
+    client: Client,
+    tasks: Sequence[Task],
+    *,
+    options: RunOptions | None = None,
+    workflow_id: str | None = None,
+    max_concurrency: int = 4,
+    deduplicate: bool = False,
+) -> WorkflowHandle[BackfillWorkflow, BackfillStatus]:
+    """Start a durable :class:`BackfillWorkflow` without waiting for completion.
+
+    If `options` is omitted, defaults to `RunOptions(fail_workflow_on_task_error=False)`
+    so individual partition failures are captured in `BackfillStatus.results`.
+    """
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be >= 1")
+    opts = options or RunOptions(fail_workflow_on_task_error=False)
+    specs = [TaskSpec.from_task(t) for t in tasks]
+    wf_id = workflow_id or f"gooigi-backfill-{uuid.uuid4().hex[:8]}"
+    bf_input = BackfillInput(
+        tasks=specs,
+        max_concurrency=max_concurrency,
+        resource_manager_id=opts.resource_manager_id,
+        fail_workflow_on_task_error=opts.fail_workflow_on_task_error,
+        max_attempts=opts.max_attempts,
+        check_max_attempts=opts.check_max_attempts,
+        activity_timeout_seconds=opts.activity_timeout_seconds,
+        heartbeat_timeout_seconds=opts.heartbeat_timeout_seconds,
+        max_dynamic_waves=opts.max_dynamic_waves,
+        lease_renew_interval_seconds=opts.lease_renew_interval_seconds,
+        resource_acquire_timeout_seconds=opts.resource_acquire_timeout_seconds,
+        deduplicate=deduplicate,
+        workflow_id_prefix=wf_id,
+        force=opts.force,
+    )
+    return await client.start_workflow(
+        BackfillWorkflow.run,
+        bf_input,
+        id=wf_id,
+        task_queue=opts.task_queue,
+        static_summary=f"Gooigi Backfill ({len(specs)} partitions, max={max_concurrency})",
+    )
+
+
 async def run_backfill(
     client: Client,
     tasks: Sequence[Task],
     *,
+    options: RunOptions | None = None,
+    workflow_id: str | None = None,
     max_concurrency: int = 4,
-    task_queue: str = "default",
     deduplicate: bool = False,
-    id_conflict_policy: WorkflowIDConflictPolicy | None = None,
-    id_reuse_policy: WorkflowIDReusePolicy | None = None,
-    resource_manager_id: str | None = None,
-    fail_workflow_on_task_error: bool = False,
-    max_attempts: int = 1,
-    check_max_attempts: int = 3,
-    activity_timeout_seconds: int = 3600,
-    heartbeat_timeout_seconds: int = 30,
-    max_dynamic_waves: int = 100,
-    lease_renew_interval_seconds: float | None = 1200.0,
-    resource_acquire_timeout_seconds: int = 86400,
 ) -> dict[str, ExecutionSummary]:
-    """Run a batch of `Task` DAGs (e.g., date partitions) with bounded concurrency.
+    """Execute a durable :class:`BackfillWorkflow` and wait for its results.
 
-    Args:
-        client: Connected Temporal `Client`.
-        tasks: Sequence of root `Task` instances to execute.
-        max_concurrency: Maximum concurrent DAG workflows in flight (default `4`).
-        task_queue: Temporal task queue (default `"default"`).
-        deduplicate: Derive deterministic workflow IDs and attach to existing runs.
-        id_conflict_policy: Override Temporal `WorkflowIDConflictPolicy`.
-        id_reuse_policy: Override Temporal `WorkflowIDReusePolicy`.
-        resource_manager_id: Workflow ID of a running `ResourceManagerWorkflow`.
-        fail_workflow_on_task_error: Whether individual partition workflows fail
-            on task errors (default `False`).
-        max_attempts: Default max attempts for `run()` activities.
-        check_max_attempts: Max attempts for `is_complete()`/`requires()`.
-        activity_timeout_seconds: Default `run()` start-to-close timeout (s).
-        heartbeat_timeout_seconds: Default heartbeat timeout (s).
-        max_dynamic_waves: Maximum dynamic `yield` waves per task.
-        lease_renew_interval_seconds: Lease renewal interval (s) or `None`.
-        resource_acquire_timeout_seconds: Max wait to acquire resources (s).
-
-    Returns:
-        Mapping from each root task's `TaskSpec.task_id()` to its
-        `ExecutionSummary`.
-
-    Raises:
-        ValueError: If `max_concurrency < 1`.
+    Because execution runs server-side on Temporal, disconnecting the caller
+    does not stop or corrupt the backfill. Use :func:`start_backfill_workflow`
+    to fire and detach immediately.
     """
-    if max_concurrency < 1:
-        raise ValueError("max_concurrency must be >= 1")
-
-    semaphore = asyncio.Semaphore(max_concurrency)
-    results: dict[str, ExecutionSummary] = {}
-
-    async def _run_one(task: Task) -> None:
-        spec = TaskSpec.from_task(task)
-        tid = spec.task_id()
-        async with semaphore:
-            try:
-                summary = await run_task(
-                    client,
-                    task,
-                    task_queue=task_queue,
-                    deduplicate=deduplicate,
-                    id_conflict_policy=id_conflict_policy,
-                    id_reuse_policy=id_reuse_policy,
-                    resource_manager_id=resource_manager_id,
-                    fail_workflow_on_task_error=fail_workflow_on_task_error,
-                    max_attempts=max_attempts,
-                    check_max_attempts=check_max_attempts,
-                    activity_timeout_seconds=activity_timeout_seconds,
-                    heartbeat_timeout_seconds=heartbeat_timeout_seconds,
-                    max_dynamic_waves=max_dynamic_waves,
-                    lease_renew_interval_seconds=lease_renew_interval_seconds,
-                    resource_acquire_timeout_seconds=resource_acquire_timeout_seconds,
-                )
-            except WorkflowFailureError as err:
-                extracted = extract_summary_from_error(err)
-                if extracted is None:
-                    raise
-                summary = extracted
-            results[tid] = summary
-
-    await asyncio.gather(*(_run_one(t) for t in tasks))
-    return results
+    handle = await start_backfill_workflow(
+        client,
+        tasks,
+        options=options,
+        workflow_id=workflow_id,
+        max_concurrency=max_concurrency,
+        deduplicate=deduplicate,
+    )
+    status: BackfillStatus = await handle.result()
+    return status.results

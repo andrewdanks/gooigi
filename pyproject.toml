@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gooigi"
-version = "0.2.2"
+version = "0.3.0"
 description = "A modern Python re-implementation of Spotify's Luigi data orchestration engine backed by Temporal."
 readme = "README.md"
 license = "MIT"
@@ -53,7 +53,6 @@ Homepage = "https://github.com/andrewdanks/gooigi"
 Documentation = "https://andrewdanks.github.io/gooigi/"
 Repository = "https://github.com/andrewdanks/gooigi"
 Issues = "https://github.com/andrewdanks/gooigi/issues"
-Changelog = "https://github.com/andrewdanks/gooigi/blob/main/CHANGELOG.md"
 
 [project.scripts]
 gooigi = "gooigi.cli:main"
@@ -82,7 +81,6 @@ include = [
     "/examples",
     "/README.md",
     "/LICENSE",
-    "/CHANGELOG.md",
 ]
 
 [tool.pytest.ini_options]

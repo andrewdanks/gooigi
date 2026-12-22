@@ -34,6 +34,10 @@ Every task is a frozen Python dataclass inheriting from `gooigi.Task`. User task
 
 Standard typed fields (`str`, `int`, `float`, `bool`, `date`, `datetime`, `timedelta`, `Path`, `UUID`, `Decimal`, `Enum`, `Literal`, `list`/`tuple`/`dict`, `T | None`, and nested dataclasses) are automatically encoded to canonical JSON across Temporal, the CLI, and the Web UI.
 
+!!! note "Parameter canonicalization notes"
+    - Timezone-aware `datetime` values are normalized to UTC before hashing, whereas naive `datetime` values keep no offset — prefer consistently timezone-aware UTC datetimes for deterministic `task_id()` deduplication.
+    - For CLI `--param` parsing on union fields (e.g. `int | str` vs. `str | int`), Gooigi tries union branches in declaration order. Put `str` first if numeric-looking values should stay strings.
+
 ```python
 # pipeline.py
 from dataclasses import dataclass
@@ -219,6 +223,7 @@ When dependencies are only known after inspecting data at runtime, make `run()` 
 Yielding unmet tasks releases both the worker activity slot and any held resource leases (`PENDING_DYNAMIC`) while the yielded tasks run, then resumes `run()` with the resolved `Target` objects:
 
 ```python
+import asyncio
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 import gooigi
@@ -233,7 +238,7 @@ class ProcessShard(gooigi.Task):
         return gooigi.LocalTarget(f"{self.work_dir}/shard_{self.shard}.txt")
 
     async def run(self) -> None:
-        self.output().write_text(f"ok:{self.shard}\n")
+        await asyncio.to_thread(self.output().write_text, f"ok:{self.shard}\n")
 
 
 @dataclass(frozen=True)
@@ -248,8 +253,12 @@ class DynamicRollup(gooigi.Task):
             ProcessShard(shard=s, work_dir=self.work_dir)
             for s in ("us-east", "eu-west", "ap-south")
         ]
-        self.output().write_text("".join(t.read_text() for t in outputs))
+        parts = [await asyncio.to_thread(t.read_text) for t in outputs]
+        await asyncio.to_thread(self.output().write_text, "".join(parts))
 ```
+
+!!! tip "Blocking I/O inside `async def run()`"
+    `LocalTarget` and `FsspecTarget` perform synchronous I/O. Prefer a regular `def run()` for blocking file, database, or CPU work (Gooigi executes sync tasks in a worker thread pool so heartbeats stay responsive), or wrap blocking target calls with `await asyncio.to_thread(...)` when writing `async def run()`.
 
 !!! note "Code before `yield` re-executes on resume"
     Because yielding unmet tasks releases the worker activity slot, `run()` starts again from the top once those dependencies finish (matching classic Luigi), with previously completed `yield`s resolving immediately. Keep pre-`yield` setup fast and idempotent, or cache expensive intermediate state with `self.set_checkpoint()` / `self.get_last_checkpoint()`.
@@ -338,4 +347,28 @@ class WarehouseQuery(gooigi.Task):
     def run(self) -> None: ...
 ```
 
-Start or sync the `ResourceManagerWorkflow` once with `ensure_resource_manager(client, capacity={"warehouse": 4}, sync_capacity=True)` (or pass `--resource warehouse=4` to `gooigi worker`), then pass `resource_manager_id=DEFAULT_RESOURCE_MANAGER_ID` to `run_task()`.
+Start or sync the `ResourceManagerWorkflow` once with `ensure_resource_manager(client, capacity={"warehouse": 4}, sync_capacity=True)` (or pass `--resource warehouse=4` to `gooigi worker`), then pass `options=gooigi.RunOptions(resource_manager_id=gooigi.DEFAULT_RESOURCE_MANAGER_ID)` to `run_task()`.
+
+## 8. Lifecycle Hooks & Alerting
+
+Override optional `before_run()`, `after_run()`, or `on_failure(error)` methods (sync or `async def`) on any `Task` to log audit events or send Slack/webhook alerts. Hooks execute inside the Temporal Activity worker, and errors raised by hooks are logged and suppressed so alerting glitches never mask task outcomes or retry semantics:
+
+```python
+@dataclass(frozen=True)
+class ExtractOrders(gooigi.Task):
+    date: datetime.date
+
+    def before_run(self) -> None:
+        print(f"Starting extract for {self.date}")
+
+    def after_run(self) -> None:
+        print(f"Completed extract for {self.date}")
+
+    def on_failure(self, error: BaseException) -> None:
+        # Send Slack/PagerDuty alert or emit audit record
+        print(f"ALERT: ExtractOrders({self.date}) failed: {error}")
+
+    def run(self) -> None: ...
+```
+
+To bypass `complete()` pruning and force a re-run even when output targets already exist, pass `--force` on the CLI or `options=gooigi.RunOptions(force=True)` in Python.

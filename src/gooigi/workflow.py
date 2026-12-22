@@ -9,7 +9,7 @@ from datetime import timedelta
 from typing import Any
 
 from temporalio import workflow
-from temporalio.common import RetryPolicy, SearchAttributeKey
+from temporalio.common import MetricCounter, RetryPolicy, SearchAttributeKey
 from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
 
 from gooigi._formatting import (
@@ -72,6 +72,8 @@ class DAGRunInput:
             `resolve_spec` before running (used for remote UI triggers).
         root_config_override: Optional partial `TaskConfig` JSON dict applied
             during `resolve_root_spec`.
+        force: If `True`, bypass `is_complete()` pruning and force tasks to
+            re-execute even when their output targets already exist.
     """
 
     root: TaskSpec
@@ -88,6 +90,7 @@ class DAGRunInput:
     logical_date_format: str = "date"
     resolve_root_spec: bool = False
     root_config_override: dict[str, Any] | None = None
+    force: bool = False
 
 
 def _inject_logical_date(spec: TaskSpec, param_name: str, fmt: str) -> TaskSpec:
@@ -146,7 +149,9 @@ class DAGWorkflow:
             if config.logical_date_param
             else config.root
         )
-        self._root_task_id: str = self._effective_root.task_id()
+        self._task_id_digest_len: int = 16
+        self._outcomes_counter: MetricCounter | None = None
+        self._root_task_id: str = self._task_id(self._effective_root)
         self._in_flight: dict[str, asyncio.Task[bool]] = {}
         self._edges: dict[str, set[str]] = {}
         self._dynamic_edges: set[tuple[str, str]] = set()
@@ -209,9 +214,14 @@ class DAGWorkflow:
         )
         return False
 
+    def _task_id(self, spec: TaskSpec) -> str:
+        return spec.task_id(digest_length=self._task_id_digest_len)
+
     @workflow.run
     async def run(self, config: DAGRunInput) -> ExecutionSummary:
         """Execute the DAG rooted at `config.root` and return its `ExecutionSummary`."""
+        self._task_id_digest_len = 16 if workflow.patched("task-id-16") else 12
+        self._root_task_id = self._task_id(self._effective_root)
         if config.resolve_root_spec:
             try:
                 override_queue = (
@@ -240,9 +250,9 @@ class DAGWorkflow:
                     if config.logical_date_param
                     else resolved
                 )
-                self._root_task_id = self._effective_root.task_id()
+                self._root_task_id = self._task_id(self._effective_root)
             except ActivityError as err:
-                root_id = self._effective_root.task_id()
+                root_id = self._task_id(self._effective_root)
                 self._specs[root_id] = self._effective_root
                 self._labels[root_id] = self._effective_root.display_name()
                 self._fail_from_activity_error(root_id, "resolve_spec() failed", err)
@@ -276,15 +286,18 @@ class DAGWorkflow:
             if not already_finished:
                 spec = self._specs.get(task_id)
                 if spec is not None:
-                    workflow.metric_meter().with_additional_attributes(
-                        {
+                    if self._outcomes_counter is None:
+                        self._outcomes_counter = workflow.metric_meter().create_counter(
+                            "gooigi_task_outcomes",
+                            description="Count of terminal Gooigi task outcomes by task class and status",
+                        )
+                    self._outcomes_counter.add(
+                        1,
+                        additional_attributes={
                             "task_class": f"{spec.module}.{spec.class_name}",
                             "status": status.value.lower(),
-                        }
-                    ).create_counter(
-                        "gooigi_task_outcomes",
-                        description="Count of terminal Gooigi task outcomes by task class and status",
-                    ).add(1)
+                        },
+                    )
         clean_err = truncate_text(error, _MAX_ERROR_CHARS)
         clean_tb = truncate_text(traceback, _MAX_TRACEBACK_CHARS)
         if clean_tb:
@@ -330,7 +343,7 @@ class DAGWorkflow:
 
     async def _fetch_requires(self, spec: TaskSpec) -> list[TaskSpec]:
         """Fetch, deduplicate, and cache `requires()` for `spec`."""
-        task_id = spec.task_id()
+        task_id = self._task_id(spec)
         if task_id in self._requires_cache:
             return self._requires_cache[task_id]
 
@@ -360,7 +373,7 @@ class DAGWorkflow:
 
     def _ensure(self, spec: TaskSpec) -> asyncio.Task[bool]:
         """Schedule `spec` once and return its shared `asyncio.Task` handle."""
-        task_id = spec.task_id()
+        task_id = self._task_id(spec)
         if task_id in self._in_flight:
             return self._in_flight[task_id]
 
@@ -440,7 +453,7 @@ class DAGWorkflow:
         self, spec: TaskSpec, run_queue: str
     ) -> tuple[bool, bool]:
         """Run `is_complete` activity, returning `(ok, is_already_complete)`."""
-        task_id = spec.task_id()
+        task_id = self._task_id(spec)
         try:
             is_complete: bool = await workflow.execute_activity(
                 "is_complete",
@@ -460,14 +473,14 @@ class DAGWorkflow:
 
     async def _discover_and_run_static_deps(self, spec: TaskSpec) -> bool:
         """Discover static `requires()`, validate acyclicity, and await all upstream tasks."""
-        task_id = spec.task_id()
+        task_id = self._task_id(spec)
         try:
             deps = await self._fetch_requires(spec)
         except ActivityError as err:
             return self._fail_from_activity_error(task_id, "requires() failed", err)
 
         for dep in deps:
-            dep_id = dep.task_id()
+            dep_id = self._task_id(dep)
             if self._would_create_cycle(task_id, dep_id):
                 msg = f"Cycle detected: {task_id} -> {dep_id}"
                 workflow.logger.warning(msg)
@@ -495,7 +508,7 @@ class DAGWorkflow:
         wave: int,
     ) -> RunResult | None:
         """Acquire resources (if declared), run one `run()` activity wave, and release lease."""
-        task_id = spec.task_id()
+        task_id = self._task_id(spec)
         label = spec.display_name()
         cfg = spec.config
         self._set_outcome(task_id, TaskStatus.RUNNING)
@@ -543,9 +556,12 @@ class DAGWorkflow:
                         )
                     )
 
+            run_args: list[Any] = [spec, resolved_dep_ids, prior_progress]
+            if self._config.force:
+                run_args.append(True)
             run_handle = workflow.start_activity(
                 "run",
-                args=[spec, resolved_dep_ids, prior_progress],
+                args=run_args,
                 activity_id=f"run:{task_id}{wave_suffix}",
                 task_queue=run_queue,
                 start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
@@ -592,7 +608,7 @@ class DAGWorkflow:
     ) -> bool:
         """Validate, record, and execute a wave of dynamically yielded dependencies."""
         for dep in yielded_deps:
-            dep_id = dep.task_id()
+            dep_id = self._task_id(dep)
             if self._would_create_cycle(task_id, dep_id):
                 msg = (
                     "Cycle detected while adding dynamic dependency: "
@@ -603,7 +619,7 @@ class DAGWorkflow:
                 return False
 
         for dep in yielded_deps:
-            dep_id = dep.task_id()
+            dep_id = self._task_id(dep)
             if dep_id not in self._in_flight:
                 self._dynamic_tasks.add(dep_id)
             self._specs.setdefault(dep_id, dep)
@@ -632,7 +648,7 @@ class DAGWorkflow:
         return True
 
     async def _execute_task(self, spec: TaskSpec) -> bool:
-        task_id = spec.task_id()
+        task_id = self._task_id(spec)
         (
             run_retry_policy,
             task_timeout_seconds,
@@ -641,14 +657,15 @@ class DAGWorkflow:
 
         run_queue = self._task_queue_for(spec)
 
-        # 1. Backward pruning: skip upstream traversal if already complete.
-        ok, is_complete = await self._check_complete_or_fail(spec, run_queue)
-        if not ok:
-            return False
-        if is_complete:
-            workflow.logger.debug("Pruning already-complete task %s", task_id)
-            self._set_outcome(task_id, TaskStatus.ALREADY_DONE)
-            return True
+        # 1. Backward pruning: skip upstream traversal if already complete (unless force=True).
+        if not self._config.force:
+            ok, is_complete = await self._check_complete_or_fail(spec, run_queue)
+            if not ok:
+                return False
+            if is_complete:
+                workflow.logger.debug("Pruning already-complete task %s", task_id)
+                self._set_outcome(task_id, TaskStatus.ALREADY_DONE)
+                return True
 
         # 2. Discover static dependencies and fan out.
         if not await self._discover_and_run_static_deps(spec):
@@ -697,7 +714,7 @@ class DAGWorkflow:
                 return False
 
             for dep in run_result.yielded_deps:
-                dep_id = dep.task_id()
+                dep_id = self._task_id(dep)
                 if dep_id not in resolved_dep_set:
                     resolved_dep_set.add(dep_id)
                     resolved_dep_ids.append(dep_id)

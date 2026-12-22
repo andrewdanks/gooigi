@@ -24,6 +24,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from temporalio.client import Client, TLSConfig
+from temporalio.converter import DataConverter
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 import uvicorn
@@ -34,10 +35,11 @@ from gooigi.ui.service import (
     inspect_task_spec,
     is_not_found_error,
 )
-from gooigi.worker import connect_client
+from gooigi.worker import connect_client, load_data_converter
 
 _LOCAL_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _WILDCARD_BIND_HOSTS = frozenset({"0.0.0.0", "::", ""})
+_MAX_JSON_BODY_BYTES = 1_048_576  # 1 MiB cap for UI API POST payloads
 _CSP_POLICY = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -342,6 +344,42 @@ async def _list_resources(request: Request) -> JSONResponse:
     return JSONResponse({"managers": managers})
 
 
+async def _read_json_body(
+    request: Request, *, allow_empty: bool = False
+) -> tuple[Any, JSONResponse | None]:
+    """Read and parse a size-bounded JSON request body."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_JSON_BODY_BYTES:
+                return None, JSONResponse(
+                    {"error": "Request body exceeds maximum allowed size (1 MiB)."},
+                    status_code=413,
+                )
+        except ValueError:
+            return None, JSONResponse(
+                {"error": "Invalid Content-Length header."}, status_code=400
+            )
+    raw_body = await request.body()
+    if len(raw_body) > _MAX_JSON_BODY_BYTES:
+        return None, JSONResponse(
+            {"error": "Request body exceeds maximum allowed size (1 MiB)."},
+            status_code=413,
+        )
+    if not raw_body.strip():
+        if allow_empty:
+            return {}, None
+        return None, JSONResponse(
+            {"error": "Invalid JSON request body."}, status_code=400
+        )
+    try:
+        return json.loads(raw_body), None
+    except (json.JSONDecodeError, ValueError):
+        return None, JSONResponse(
+            {"error": "Invalid JSON request body."}, status_code=400
+        )
+
+
 async def _update_capacity(request: Request) -> JSONResponse:
     blocked = _check_access_allowed(request, action_label="POST request")
     if blocked is not None:
@@ -351,10 +389,9 @@ async def _update_capacity(request: Request) -> JSONResponse:
     workflow_id = _workflow_id_from_request(request)
     if not workflow_id:
         return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
-    try:
-        body: Any = await request.json()
-    except (json.JSONDecodeError, ValueError):
-        return JSONResponse({"error": "Invalid JSON request body."}, status_code=400)
+    body, body_err = await _read_json_body(request)
+    if body_err is not None:
+        return body_err
 
     if not isinstance(body, dict) or not isinstance(body.get("capacity"), dict):
         return JSONResponse(
@@ -362,8 +399,20 @@ async def _update_capacity(request: Request) -> JSONResponse:
             status_code=400,
         )
 
+    remove_raw = body.get("remove")
+    if remove_raw is not None and (
+        not isinstance(remove_raw, list)
+        or not all(isinstance(x, str) and x for x in remove_raw)
+    ):
+        return JSONResponse(
+            {"error": "'remove' must be a list of non-empty resource names."},
+            status_code=400,
+        )
+
     try:
-        await inspector.update_resource_capacity(workflow_id, body["capacity"])
+        await inspector.update_resource_capacity(
+            workflow_id, body["capacity"], remove=remove_raw
+        )
     except Exception as err:
         return await _handle_workflow_error(
             err, entity="Resource manager", workflow_id=workflow_id
@@ -382,20 +431,12 @@ async def _rerun_run(request: Request) -> JSONResponse:
         return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
     run_id = request.query_params.get("run_id") or None
 
-    raw_body = await request.body()
-    body: dict[str, Any] = {}
-    if raw_body.strip():
-        try:
-            parsed: Any = json.loads(raw_body)
-        except json.JSONDecodeError:
-            return JSONResponse(
-                {"error": "Invalid JSON request body."}, status_code=400
-            )
-        if not isinstance(parsed, dict):
-            return JSONResponse(
-                {"error": "Expected JSON object body."}, status_code=400
-            )
-        body = parsed
+    parsed, body_err = await _read_json_body(request, allow_empty=True)
+    if body_err is not None:
+        return body_err
+    if not isinstance(parsed, dict):
+        return JSONResponse({"error": "Expected JSON object body."}, status_code=400)
+    body: dict[str, Any] = parsed
 
     params_override = body.get("params")
     if params_override is not None and not isinstance(params_override, dict):
@@ -435,10 +476,9 @@ async def _trigger_run(request: Request) -> JSONResponse:
         return blocked
 
     inspector = _get_inspector(request)
-    try:
-        body: Any = await request.json()
-    except (json.JSONDecodeError, ValueError):
-        return JSONResponse({"error": "Invalid JSON request body."}, status_code=400)
+    body, body_err = await _read_json_body(request)
+    if body_err is not None:
+        return body_err
 
     if not isinstance(body, dict) or not isinstance(body.get("task"), str):
         return JSONResponse(
@@ -596,12 +636,18 @@ def create_ui_app_from_config(
     tls_client_cert: str | Path | None = None,
     tls_client_key: str | Path | None = None,
     tls_server_root_ca: str | Path | None = None,
+    data_converter: DataConverter | str | None = None,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
     allowed_hosts: Sequence[str] | None = None,
 ) -> Starlette:
     """Create a Starlette ASGI app that connects to Temporal during lifespan startup."""
     allowed = tuple(allowed_modules) if allowed_modules is not None else None
+    resolved_dc = (
+        load_data_converter(data_converter)
+        if isinstance(data_converter, str)
+        else data_converter
+    )
     resolved_host = (
         target_host or os.environ.get("TEMPORAL_ADDRESS") or "localhost:7233"
     )
@@ -616,6 +662,7 @@ def create_ui_app_from_config(
             tls_client_cert=tls_client_cert,
             tls_client_key=tls_client_key,
             tls_server_root_ca=tls_server_root_ca,
+            data_converter=resolved_dc,
         )
         _init_app_state(
             app,
@@ -694,6 +741,7 @@ def run_ui_server(
     tls_client_cert: str | Path | None = None,
     tls_client_key: str | Path | None = None,
     tls_server_root_ca: str | Path | None = None,
+    data_converter: DataConverter | str | None = None,
     host: str = "127.0.0.1",
     port: int = 8082,
     open_browser: bool = False,
@@ -723,6 +771,7 @@ def run_ui_server(
         tls_client_cert=tls_client_cert,
         tls_client_key=tls_client_key,
         tls_server_root_ca=tls_server_root_ca,
+        data_converter=data_converter,
         read_only=read_only,
         allowed_modules=allowed_modules,
         allowed_hosts=trusted_hosts,

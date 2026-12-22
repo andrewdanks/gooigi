@@ -12,14 +12,15 @@ from temporalio.testing import WorkflowEnvironment
 
 from gooigi import (
     LocalTarget,
+    RunOptions,
     Task,
-    TaskSpec,
     TaskStatus,
     WrapperTask,
     create_worker,
     param,
     run_task,
 )
+from gooigi.spec import TaskSpec
 
 # ---------------------------------------------------------------------------
 # Unit tests for Task.fingerprint()
@@ -225,7 +226,9 @@ async def test_fingerprint_cascading_invalidation_end_to_end(
 
     async with create_worker(temporal_env.client, task_queue=queue):
         # Run 1: all 4 tasks execute
-        s1 = await run_task(temporal_env.client, report_v1, task_queue=queue)
+        s1 = await run_task(
+            temporal_env.client, report_v1, options=RunOptions(task_queue=queue)
+        )
         assert s1.succeeded()
         assert s1.counts()[TaskStatus.SUCCEEDED] == 4
         assert report_v1.output().read_text() == (
@@ -233,7 +236,9 @@ async def test_fingerprint_cascading_invalidation_end_to_end(
         )
 
         # Run 2: same version -> root pruned immediately as ALREADY_DONE
-        s2 = await run_task(temporal_env.client, report_v1, task_queue=queue)
+        s2 = await run_task(
+            temporal_env.client, report_v1, options=RunOptions(task_queue=queue)
+        )
         assert s2.succeeded()
         assert s2.counts()[TaskStatus.ALREADY_DONE] == 1
         assert s2.counts()[TaskStatus.SUCCEEDED] == 0
@@ -241,7 +246,9 @@ async def test_fingerprint_cascading_invalidation_end_to_end(
         # Run 3: bump extract_version="2" -> LeafExtract, CleanTransform, FinalReport
         # all get new fingerprint paths and recompute; ReferenceData stays ALREADY_DONE
         # and v1 outputs remain intact alongside v2 outputs.
-        s3 = await run_task(temporal_env.client, report_v2, task_queue=queue)
+        s3 = await run_task(
+            temporal_env.client, report_v2, options=RunOptions(task_queue=queue)
+        )
         assert s3.succeeded()
         assert s3.outcomes[ref_id].status == TaskStatus.ALREADY_DONE
         assert s3.counts()[TaskStatus.SUCCEEDED] == 3
@@ -359,19 +366,53 @@ async def test_versioned_wrapper_task_prunes_unchanged_and_recomputes_bumped_bra
     ).task_id()
 
     async with create_worker(temporal_env.client, task_queue=queue):
-        s1 = await run_task(temporal_env.client, wrapper_v1, task_queue=queue)
+        s1 = await run_task(
+            temporal_env.client, wrapper_v1, options=RunOptions(task_queue=queue)
+        )
         assert s1.succeeded()
         assert _WRAPPER_RUNS[f"{run_key}:a"] == 1
         assert _WRAPPER_RUNS[f"{run_key}:b"] == 1
 
-        s2 = await run_task(temporal_env.client, wrapper_v1, task_queue=queue)
+        s2 = await run_task(
+            temporal_env.client, wrapper_v1, options=RunOptions(task_queue=queue)
+        )
         assert s2.succeeded()
         assert s2.outcomes[wrapper_v1_id].status == TaskStatus.ALREADY_DONE
         assert s2.counts()[TaskStatus.SUCCEEDED] == 0
 
-        s3 = await run_task(temporal_env.client, wrapper_v2, task_queue=queue)
+        s3 = await run_task(
+            temporal_env.client, wrapper_v2, options=RunOptions(task_queue=queue)
+        )
         assert s3.succeeded()
         assert s3.outcomes[branch_a_v2_id].status == TaskStatus.SUCCEEDED
         assert s3.outcomes[branch_b_id].status == TaskStatus.ALREADY_DONE
         assert _WRAPPER_RUNS[f"{run_key}:a"] == 2
         assert _WRAPPER_RUNS[f"{run_key}:b"] == 1
+
+
+def test_fingerprint_memoizes_on_frozen_dataclass_and_excludes_cache_from_spec() -> (
+    None
+):
+    requires_calls = 0
+
+    @dataclass(frozen=True)
+    class MemoizedTask(Task):
+        work_dir: str
+
+        def requires(self) -> list[Task]:
+            nonlocal requires_calls
+            requires_calls += 1
+            return [LeafExtract(work_dir=self.work_dir, schema_version="1")]
+
+    task = MemoizedTask(work_dir="/tmp/memo")
+    fp1 = task.fingerprint()
+    fp2 = task.fingerprint()
+    fp32 = task.fingerprint(length=32)
+
+    assert fp1 == fp2
+    assert len(fp32) == 32
+    assert fp32.startswith(fp1)
+    assert requires_calls == 1
+
+    spec = TaskSpec.from_task(task)
+    assert "_fingerprint_cache" not in spec.params

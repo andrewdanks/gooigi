@@ -10,11 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, fields, is_dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import inspect
 import json
+import logging
 import math
 from pathlib import PurePath
 from types import UnionType
@@ -23,7 +24,8 @@ from uuid import UUID
 
 from gooigi.task import Task, TaskConfig
 
-_METADATA_FIELDS = frozenset({"config"})
+_METADATA_FIELDS = frozenset({"config", "_fingerprint_cache"})
+_logger = logging.getLogger(__name__)
 
 
 def parse_task_spec_str(spec_str: str) -> tuple[str, str]:
@@ -93,7 +95,11 @@ def encode_param(value: Any, annotation: Any = Any) -> Any:
         return float(value)
     if isinstance(value, (int, float, str)):
         return value
-    if isinstance(value, (datetime, date)):
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(UTC).isoformat()
+        return value.isoformat()
+    if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, timedelta):
         return value.total_seconds()
@@ -146,7 +152,13 @@ def encode_param(value: Any, annotation: Any = Any) -> Any:
 def _safe_type_hints(obj: Any) -> dict[str, Any]:
     try:
         return get_type_hints(obj)
-    except Exception:
+    except Exception as err:
+        _logger.debug(
+            "Failed to resolve type hints for %r: %s: %s",
+            obj,
+            type(err).__name__,
+            err,
+        )
         return {}
 
 

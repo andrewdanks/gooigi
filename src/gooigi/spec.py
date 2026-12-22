@@ -7,6 +7,7 @@ values and are instantiated exclusively inside Activities.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 import hashlib
 import importlib
@@ -91,6 +92,101 @@ class TaskSpec:
             insignificant_params=sorted(insignificant),
         )
 
+    @classmethod
+    def from_dict(cls, raw: Any) -> TaskSpec | None:
+        """Decode a serialized `TaskSpec` mapping (supporting legacy shapes).
+
+        Returns `None` if `raw` is not a `TaskSpec` or valid mapping containing
+        string `module` and `class_name` fields.
+        """
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, Mapping):
+            return None
+        module = raw.get("module")
+        class_name = raw.get("class_name")
+        if not isinstance(module, str) or not isinstance(class_name, str):
+            return None
+
+        params_raw = raw.get("params")
+        params = dict(params_raw) if isinstance(params_raw, Mapping) else {}
+
+        def _opt_int(val: Any) -> int | None:
+            if val is None or isinstance(val, bool):
+                return None
+            if isinstance(val, int):
+                return val
+            if isinstance(val, (float, str)):
+                try:
+                    return int(val)
+                except ValueError:
+                    return None
+            return None
+
+        def _resources_dict(val: Any) -> dict[str, int]:
+            if not isinstance(val, Mapping):
+                return {}
+            out: dict[str, int] = {}
+            for k, v in val.items():
+                parsed = _opt_int(v)
+                if parsed is not None:
+                    out[str(k)] = parsed
+            return out
+
+        def _float_val(val: Any, default: float) -> float:
+            if isinstance(val, bool) or val is None:
+                return default
+            if isinstance(val, (int, float, str)):
+                try:
+                    return float(val)
+                except ValueError:
+                    return default
+            return default
+
+        cfg_raw = raw.get("config")
+        if isinstance(cfg_raw, Mapping):
+            nre_raw = cfg_raw.get("non_retryable_error_types")
+            raw_tq = cfg_raw.get("task_queue")
+            cfg = TaskConfig(
+                task_queue=str(raw_tq) if raw_tq is not None else None,
+                resources=_resources_dict(cfg_raw.get("resources")),
+                max_attempts=_opt_int(cfg_raw.get("max_attempts")),
+                timeout_seconds=_opt_int(cfg_raw.get("timeout_seconds")),
+                heartbeat_timeout_seconds=_opt_int(
+                    cfg_raw.get("heartbeat_timeout_seconds")
+                ),
+                retry_initial_interval_seconds=_float_val(
+                    cfg_raw.get("retry_initial_interval_seconds"), 1.0
+                ),
+                retry_backoff_coefficient=_float_val(
+                    cfg_raw.get("retry_backoff_coefficient"), 2.0
+                ),
+                non_retryable_error_types=[str(x) for x in nre_raw]
+                if isinstance(nre_raw, list)
+                else [],
+                auto_heartbeat=bool(cfg_raw.get("auto_heartbeat", True)),
+                verify_complete=bool(cfg_raw.get("verify_complete", True)),
+            )
+        else:
+            raw_legacy_tq = raw.get("task_queue")
+            cfg = TaskConfig(
+                task_queue=str(raw_legacy_tq) if raw_legacy_tq is not None else None,
+                resources=_resources_dict(raw.get("resources")),
+            )
+
+        insig_raw = raw.get("insignificant_params")
+        insignificant_params = (
+            [str(x) for x in insig_raw] if isinstance(insig_raw, list) else []
+        )
+
+        return cls(
+            module=module,
+            class_name=class_name,
+            params=params,
+            config=cfg,
+            insignificant_params=insignificant_params,
+        )
+
     def instantiate(self) -> Task:
         """Dynamically import and reconstruct the `Task` instance."""
         mod = importlib.import_module(self.module)
@@ -104,21 +200,29 @@ class TaskSpec:
         excluded = set(self.insignificant_params)
         return {k: v for k, v in self.params.items() if k not in excluded}
 
-    def task_id(self) -> str:
+    def task_id(self, *, digest_length: int = 16) -> str:
         """Return a canonical, deterministic identifier for this task and significant params.
 
         Parameters are canonicalized via JSON serialization (`sort_keys=True`).
         `float`-annotated fields coerce `int` values to `float` during
         `from_task()`, while `tuple` and `list` both serialize as JSON arrays
         and dict keys are coerced to strings.
+
+        Args:
+            digest_length: Hex digest prefix length between `1` and `64`
+                (default `16`, i.e. 64 bits).
         """
+        if not 1 <= digest_length <= 64:
+            raise ValueError(
+                f"digest_length must be between 1 and 64, got {digest_length}"
+            )
         canonical = json.dumps(
             self.significant_params(),
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
         )
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:digest_length]
         return f"{self.module}.{self.class_name}:{digest}"
 
     def display_name(self, max_len: int = 80) -> str:

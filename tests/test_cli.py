@@ -380,7 +380,7 @@ async def test_cli_attaches_to_existing_resource_manager_without_resource_flag()
     ensure_mock.assert_not_awaited()
     run_mock.assert_awaited_once()
     assert run_mock.await_args is not None
-    assert run_mock.await_args.kwargs["resource_manager_id"] == "prod-rm"
+    assert run_mock.await_args.kwargs["options"].resource_manager_id == "prod-rm"
 
 
 async def test_cli_worker_registers_sigterm_handler_and_calls_shutdown() -> None:
@@ -598,3 +598,153 @@ def test_cli_backfill_failure_prints_display_name_and_error(
     out = capsys.readouterr().out
     assert "FailingBackfillPartitionTask(run_date=2026-01-02)" in out
     assert "boom-on-day-2" in out
+
+
+def test_cli_worker_and_ui_ops_flags() -> None:
+    w_args = build_worker_parser().parse_args(
+        [
+            "--log-format",
+            "json",
+            "--health-address",
+            "127.0.0.1:8085",
+            "--data-converter",
+            "my_pkg.codec:converter",
+            "--no-cwd-import",
+        ]
+    )
+    assert w_args.log_format == "json"
+    assert w_args.health_address == "127.0.0.1:8085"
+    assert w_args.data_converter == "my_pkg.codec:converter"
+    assert w_args.no_cwd_import is True
+
+    ui_args = build_ui_parser().parse_args(
+        [
+            "--data-converter",
+            "my_pkg.codec:make_converter",
+            "--no-cwd-import",
+        ]
+    )
+    assert ui_args.data_converter == "my_pkg.codec:make_converter"
+    assert ui_args.no_cwd_import is True
+
+
+def test_json_log_formatter_emits_single_line_json() -> None:
+    import json
+    import logging
+
+    from gooigi.cli import _JsonLogFormatter
+
+    formatter = _JsonLogFormatter()
+    record = logging.LogRecord(
+        name="gooigi.worker",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=42,
+        msg="worker ready on %s",
+        args=("gpu",),
+        exc_info=None,
+    )
+    line = formatter.format(record)
+    assert "\n" not in line
+    payload = json.loads(line)
+    assert payload["level"] == "INFO"
+    assert payload["logger"] == "gooigi.worker"
+    assert payload["message"] == "worker ready on gpu"
+    assert "timestamp" in payload
+
+
+_TEST_CONVERTER_INSTANCE = None
+
+
+def _make_test_converter() -> object:
+    from temporalio.converter import DataConverter
+
+    return DataConverter.default
+
+
+def _make_bad_converter() -> object:
+    return "not-a-converter"
+
+
+async def test_load_data_converter_instance_factory_and_env_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from temporalio.converter import DataConverter
+
+    from gooigi import connect_client
+    from gooigi.worker import load_data_converter
+
+    global _TEST_CONVERTER_INSTANCE
+    _TEST_CONVERTER_INSTANCE = DataConverter.default
+
+    inst_spec = f"{__name__}:_TEST_CONVERTER_INSTANCE"
+    factory_spec = f"{__name__}:_make_test_converter"
+    bad_spec = f"{__name__}:_make_bad_converter"
+
+    assert load_data_converter(inst_spec) is DataConverter.default
+    assert load_data_converter(factory_spec) is DataConverter.default
+
+    with pytest.raises(ValueError, match=r"module\.path:attr"):
+        load_data_converter("missing_colon")
+    with pytest.raises(TypeError, match="DataConverter"):
+        load_data_converter(bad_spec)
+
+    monkeypatch.setenv("GOOIGI_DATA_CONVERTER", factory_spec)
+    with patch("gooigi.worker.Client.connect", new_callable=AsyncMock) as mock_connect:
+        await connect_client("localhost:7233")
+        assert mock_connect.await_args is not None
+        assert mock_connect.await_args.kwargs["data_converter"] is DataConverter.default
+
+
+async def test_running_worker_health_server_healthz_readyz_and_draining() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    import httpx
+
+    from gooigi.worker import running_worker_health_server
+
+    healthy = True
+    ready = True
+
+    async def _check_health() -> bool:
+        return healthy
+
+    fake_client = MagicMock()
+    fake_client.service_client = MagicMock()
+    fake_client.service_client.check_health = AsyncMock(side_effect=_check_health)
+
+    async with (
+        running_worker_health_server(
+            fake_client,
+            host="127.0.0.1",
+            port=0,
+            is_ready=lambda: ready,
+        ) as (bound_host, bound_port),
+        httpx.AsyncClient(base_url=f"http://{bound_host}:{bound_port}") as http,
+    ):
+        r_health = await http.get("/healthz")
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "ok"
+
+        r_ready = await http.get("/readyz")
+        assert r_ready.status_code == 200
+        assert r_ready.json()["status"] == "ready"
+
+        # Temporal health check failing -> /readyz returns 503, /healthz still 200
+        healthy = False
+        assert (await http.get("/healthz")).status_code == 200
+        r_unhealthy = await http.get("/readyz")
+        assert r_unhealthy.status_code == 503
+        assert r_unhealthy.json()["reason"] == "temporal_unhealthy"
+
+        # Draining / shutting down -> /readyz returns 503
+        healthy = True
+        ready = False
+        r_drain = await http.get("/readyz")
+        assert r_drain.status_code == 503
+        assert r_drain.json()["reason"] == "shutting_down"
+
+        # Unknown path -> 404
+        assert (await http.get("/unknown")).status_code == 404

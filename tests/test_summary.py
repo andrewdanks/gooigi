@@ -14,19 +14,19 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
 from gooigi import (
-    DAGRunInput,
-    DAGWorkflow,
     ExecutionSummary,
-    GooigiActivities,
     LocalTarget,
+    RunOptions,
     Task,
     TaskConfig,
-    TaskSpec,
     TaskStatus,
     create_worker,
     extract_summary_from_error,
     run_task,
 )
+from gooigi.activities import GooigiActivities
+from gooigi.spec import TaskSpec
+from gooigi.workflow import DAGRunInput, DAGWorkflow
 
 _GATES: dict[str, tuple[threading.Event, threading.Event]] = {}
 
@@ -118,8 +118,7 @@ async def test_partial_failure_isolation_and_exact_summary_counts(
         summary = await run_task(
             temporal_env.client,
             root,
-            task_queue=queue,
-            fail_workflow_on_task_error=False,
+            options=RunOptions(task_queue=queue, fail_workflow_on_task_error=False),
         )
 
         assert summary.has_failures()
@@ -208,9 +207,7 @@ async def test_fail_workflow_on_task_error_by_default_attaches_summary(
     async with create_worker(temporal_env.client, task_queue=queue):
         with pytest.raises(WorkflowFailureError) as exc_info:
             await run_task(
-                temporal_env.client,
-                root,
-                task_queue=queue,
+                temporal_env.client, root, options=RunOptions(task_queue=queue)
             )
 
         cause = exc_info.value.cause
@@ -315,7 +312,9 @@ async def test_resumable_task_reads_last_checkpoint_across_retry(
         task_queue=queue,
         heartbeat_interval_seconds=0.1,
     ):
-        summary = await run_task(temporal_env.client, task, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, task, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         data = task.output().read_json()
         assert data["processed"] == [0, 1, 2, 3, 4]

@@ -1,26 +1,17 @@
-"""Gooigi: A modern Python re-implementation of Luigi backed by Temporal."""
+"""Gooigi: Target-driven Python data pipelines backed by Temporal."""
 
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 
-from gooigi.activities import GooigiActivities
+from gooigi.backfill import BackfillStatus
 from gooigi.models import (
-    DAGEdge,
-    DAGSnapshot,
     ExecutionSummary,
-    RunResult,
-    TaskNodeSnapshot,
     TaskOutcome,
     TaskStatus,
     format_execution_summary,
 )
-from gooigi.resources import (
-    DEFAULT_RESOURCE_MANAGER_ID,
-    ResourceManagerWorkflow,
-    ResourceState,
-)
-from gooigi.spec import TaskSpec
+from gooigi.resources import DEFAULT_RESOURCE_MANAGER_ID
 from gooigi.task import (
     ExternalTask,
     FsspecTarget,
@@ -32,7 +23,7 @@ from gooigi.task import (
     param,
 )
 from gooigi.worker import (
-    GOOIGI_TASK_FAMILY_ATTR,
+    RunOptions,
     connect_client,
     create_worker,
     deterministic_workflow_id,
@@ -41,9 +32,8 @@ from gooigi.worker import (
     run_backfill,
     run_task,
     schedule_task,
-    start_dag_workflow,
+    start_backfill_workflow,
 )
-from gooigi.workflow import DAGRunInput, DAGWorkflow
 
 try:
     __version__ = version("gooigi")
@@ -52,25 +42,16 @@ except PackageNotFoundError:  # pragma: no cover
 
 __all__ = [
     "DEFAULT_RESOURCE_MANAGER_ID",
-    "GOOIGI_TASK_FAMILY_ATTR",
-    "DAGEdge",
-    "DAGRunInput",
-    "DAGSnapshot",
-    "DAGWorkflow",
+    "BackfillStatus",
     "ExecutionSummary",
     "ExternalTask",
     "FsspecTarget",
-    "GooigiActivities",
     "LocalTarget",
-    "ResourceManagerWorkflow",
-    "ResourceState",
-    "RunResult",
+    "RunOptions",
     "Target",
     "Task",
     "TaskConfig",
-    "TaskNodeSnapshot",
     "TaskOutcome",
-    "TaskSpec",
     "TaskStatus",
     "WrapperTask",
     "__version__",
@@ -84,5 +65,5 @@ __all__ = [
     "run_backfill",
     "run_task",
     "schedule_task",
-    "start_dag_workflow",
+    "start_backfill_workflow",
 ]

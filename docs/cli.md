@@ -5,12 +5,15 @@ Gooigi provides five entry points via the `gooigi` console script (or `python -m
 - `gooigi MODULE:CLASS` (or `gooigi run MODULE:CLASS`) — execute a task DAG locally or against a Temporal server.
 - `gooigi worker` — run a long-lived Temporal worker process for a task queue.
 - `gooigi ui` — launch the stateless Web UI server (`gooigi[ui]`).
+- `gooigi runs` — list, inspect, cancel, and re-run DAG workflows.
+- `gooigi backfills` — list, inspect, and cancel durable `BackfillWorkflow` runs.
 - `gooigi schedule MODULE:CLASS` — create a Temporal Schedule for a recurring task.
-- `gooigi backfill MODULE:CLASS` — run a bounded-concurrency date-range backfill.
+- `gooigi schedules` — list, pause, unpause, trigger, and delete Temporal Schedules.
+- `gooigi backfill MODULE:CLASS` — run a durable bounded-concurrency date/datetime backfill.
 
 ## Shared Connection Flags
 
-All five commands accept the same Temporal connection flags (with environment variable fallbacks):
+All commands accept the same Temporal connection flags (with environment variable fallbacks):
 
 | Flag | Env Var Fallback | Default | Description |
 |---|---|---|---|
@@ -21,6 +24,7 @@ All five commands accept the same Temporal connection flags (with environment va
 | `--tls-cert PATH` | `TEMPORAL_TLS_CERT` | `None` | Client TLS certificate PEM file (mTLS). |
 | `--tls-key PATH` | `TEMPORAL_TLS_KEY` | `None` | Client TLS private key PEM file (mTLS). |
 | `--tls-ca PATH` | `TEMPORAL_TLS_CA` | `None` | Custom root CA certificate PEM file. |
+| `--data-converter MODULE:ATTR` | `GOOIGI_DATA_CONVERTER` / `TEMPORAL_DATA_CONVERTER` | `None` | Custom Temporal `DataConverter` instance or zero-arg factory import path (e.g. `my_pkg.codec:converter`). |
 
 ## Running a Task (`gooigi MODULE:CLASS`)
 
@@ -47,6 +51,7 @@ gooigi MODULE:CLASS [OPTIONS]
 | `--max-attempts N` | `1` | Default maximum attempts for task `run()` activities. |
 | `--timeout-seconds SEC` | `3600` | Default start-to-close timeout in seconds for task `run()` activities. |
 | `--no-fail-on-error` | `False` | Complete the Temporal workflow even if tasks fail (returns summary instead of failing the workflow). |
+| `--force` | `False` | Bypass `is_complete()` pruning and force tasks to re-run even when output targets already exist. |
 
 ### Exit Codes
 
@@ -89,7 +94,10 @@ gooigi worker [OPTIONS]
 | `--lease-ttl-seconds SEC` | `3600.0` | Lease TTL for `ResourceManagerWorkflow` when initialized by this worker. |
 | `--allowed-modules PREFIX` | `None` | Restrict Python module imports on this worker to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
 | `--log-level LEVEL` | `None` | Configure Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) for the worker process. |
+| `--log-format FMT` | `text` | Log output format (`text` or single-line `json`). |
 | `--prometheus-address HOST:PORT` | `None` | Bind address for Temporal SDK Prometheus metrics (e.g. `0.0.0.0:9090`). |
+| `--health-address HOST:PORT` | `None` | Bind address for lightweight HTTP `/healthz` and `/readyz` probes (default: `$GOOIGI_WORKER_HEALTH_ADDRESS`). |
+| `--no-cwd-import` | `False` | Do not append the current working directory to `sys.path` (also controlled by `GOOIGI_NO_CWD_IMPORT=1`). |
 
 ### Examples
 
@@ -125,6 +133,7 @@ gooigi ui [OPTIONS]
 | `--allowed-modules PREFIX` | `None` | Restrict local Python imports in `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/*/rerun` to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
 | `--allowed-hosts HOST` | `None` | Allowed HTTP `Host` header values for DNS rebinding protection (defaults to loopback on loopback binds). Repeatable. |
 | `--unsafe-allow-all-modules` | `False` | Explicitly allow binding to a non-loopback interface without `--read-only` or `--allowed-modules` (unsafe without external auth). |
+| `--no-cwd-import` | `False` | Do not append the current working directory to `sys.path` (also controlled by `GOOIGI_NO_CWD_IMPORT=1`). |
 
 ### Examples
 
@@ -150,6 +159,7 @@ gooigi schedule MODULE:CLASS --schedule-id ID (--cron EXPR | --interval-seconds 
 | `--schedule-id ID` | — | Required unique Temporal Schedule ID. |
 | `--cron EXPR` | `[]` | Cron expression (e.g. `0 6 * * *`). Repeatable. |
 | `--interval-seconds SEC` | `None` | Recurring interval in seconds. |
+| `--timezone IANA_TZ` | `None` | IANA timezone name for cron evaluation (e.g. `UTC`, `America/Los_Angeles`). |
 | `--overlap-policy POLICY` | `SKIP` | Temporal overlap policy (`SKIP`, `BUFFER_ONE`, `BUFFER_ALL`, `CANCEL_OTHER`, `TERMINATE_OTHER`, `ALLOW_ALL`). |
 | `--logical-date-param NAME` | `None` | Root task parameter name populated with each fire's `TemporalScheduledStartTime`. |
 | `--logical-date-format FMT` | `date` | Format for `--logical-date-param` (`date` for `YYYY-MM-DD`, or `datetime` for ISO-8601). |
@@ -168,25 +178,71 @@ gooigi schedule my_company.pipelines:DailyRollup \
 
 To list, pause, trigger, or delete existing schedules, use the Temporal CLI (`temporal schedule list`, `temporal schedule toggle --schedule-id ...`, `temporal schedule delete --schedule-id ...`).
 
-## Running a Date Backfill (`gooigi backfill`)
+## Running a Date or Sub-Daily Backfill (`gooigi backfill`)
+
+Every backfill runs inside a durable server-side `BackfillWorkflow` on Temporal so client disconnects or `Ctrl+C` never abort or corrupt in-flight partitions. By default the CLI follows the workflow until completion; pass `--detach` to exit immediately after starting it.
 
 ```bash
-gooigi backfill MODULE:CLASS --date-param NAME --start YYYY-MM-DD --end YYYY-MM-DD [OPTIONS]
+gooigi backfill MODULE:CLASS --date-param NAME --start ISO_DATE_OR_DT --end ISO_DATE_OR_DT [OPTIONS]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--date-param NAME` | — | Required name of the task's date parameter. |
-| `--start YYYY-MM-DD` | — | Required inclusive start date. |
-| `--end YYYY-MM-DD` | — | Required inclusive end date. |
-| `--step-days N` | `1` | Number of days between partitions. |
-| `--max-concurrency N` | `4` | Maximum concurrent DAG workflows. |
+| `--date-param NAME` | — | Required name of the task's `date` or `datetime` parameter. |
+| `--start ISO_DATE_OR_DT` | — | Required inclusive start (`YYYY-MM-DD` or ISO-8601 datetime). |
+| `--end ISO_DATE_OR_DT` | — | Required inclusive end (`YYYY-MM-DD` or ISO-8601 datetime). |
+| `--step-days N` | `1` | Days between backfill partitions (mutually exclusive with `--step-hours`/`--step-minutes`). |
+| `--step-hours N` | `None` | Hours between partitions (enables sub-daily `datetime` partitions). |
+| `--step-minutes N` | `None` | Minutes between partitions (enables sub-daily `datetime` partitions). |
+| `--max-concurrency N` | `4` | Maximum concurrent child `DAGWorkflow` executions. |
+| `--workflow-id ID` | `None` | Explicit workflow ID for the `BackfillWorkflow` execution. |
+| `--detach` | `False` | Start the `BackfillWorkflow` and exit immediately without waiting. |
+| `--force` | `False` | Bypass `is_complete()` pruning on child DAG runs. |
 | `--local` | `False` | Run against an ephemeral local Temporal server and embedded worker. |
-| `--deduplicate` | `False` | Use deterministic workflow IDs and attach to already-running executions. |
+| `--deduplicate` | `False` | Derive deterministic child workflow IDs (`ALLOW_DUPLICATE_FAILED_ONLY`). |
 | `--param KEY=VALUE` | `[]` | Additional constant task parameters. Repeatable. |
 
 ```bash
+# Daily local backfill
 gooigi backfill examples.demo_pipeline:DailyReport --local \
   --date-param date --start 2026-01-01 --end 2026-01-07 \
   --max-concurrency 3 --param work_dir=/tmp/gooigi_backfill
+
+# Hourly detached backfill on a remote cluster
+gooigi backfill my_pkg.pipelines:HourlyIngest \
+  --date-param hour --start 2026-01-01T00:00:00Z --end 2026-01-01T23:00:00Z \
+  --step-hours 1 --max-concurrency 4 --detach
+```
+
+## Managing Backfills (`gooigi backfills`)
+
+List, inspect progress/failures, and cancel running `BackfillWorkflow` executions:
+
+```bash
+gooigi backfills list [--status RUNNING|COMPLETED|FAILED] [--limit 25] [--json]
+gooigi backfills inspect WORKFLOW_ID [--run-id ID] [--json]
+gooigi backfills cancel WORKFLOW_ID [--run-id ID]
+```
+
+## Managing Runs (`gooigi runs`)
+
+Inspect, cancel, and re-run `DAGWorkflow` executions without requiring `gooigi[ui]` or the `temporal` CLI:
+
+```bash
+gooigi runs list [--status RUNNING|COMPLETED|FAILED] [--limit 25] [--json]
+gooigi runs inspect WORKFLOW_ID [--run-id ID] [--json]
+gooigi runs cancel WORKFLOW_ID [--run-id ID]
+gooigi runs rerun WORKFLOW_ID [--run-id ID] [--task-queue Q] [--max-attempts N] [--resource-manager-id ID] [--params JSON] [--json]
+```
+
+## Managing Schedules (`gooigi schedules`)
+
+Manage Temporal Schedules directly from `gooigi`:
+
+```bash
+gooigi schedules list [--json]
+gooigi schedules pause SCHEDULE_ID [--note TEXT]
+gooigi schedules unpause SCHEDULE_ID [--note TEXT]
+gooigi schedules trigger SCHEDULE_ID
+gooigi schedules delete SCHEDULE_ID
 ```

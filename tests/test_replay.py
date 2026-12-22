@@ -12,7 +12,8 @@ from pathlib import Path
 from temporalio.client import WorkflowHistory
 from temporalio.worker import Replayer
 
-from gooigi import DAGWorkflow, ResourceManagerWorkflow
+from gooigi.resources import ResourceManagerWorkflow
+from gooigi.workflow import DAGWorkflow
 
 _HISTORIES_DIR = Path(__file__).parent / "histories"
 

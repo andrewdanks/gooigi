@@ -30,15 +30,15 @@
       </svg>
     </div>
     <span>Gooigi</span>
-    <span class="version-tag" id="versionTag">v0.1.0</span>
+    <span class="version-tag" id="versionTag"></span>
     <span class="version-tag" id="readOnlyBadge" style="display:none;">Read-only</span>
   </div>
 
   <nav class="nav-tabs" aria-label="Primary">
-    <button class="nav-tab active" data-view="runs" data-action="switch-view" data-view="runs">
+    <button class="nav-tab active" data-view="runs" data-action="switch-view">
       DAG Runs <span class="nav-badge" id="navRunsBadge">0</span>
     </button>
-    <button class="nav-tab" data-view="resources" data-action="switch-view" data-view="resources">
+    <button class="nav-tab" data-view="resources" data-action="switch-view">
       Resources <span class="nav-badge" id="navResBadge">0</span>
     </button>
   </nav>
@@ -68,14 +68,14 @@
         <input type="search" class="search-input" id="runSearch" placeholder="Filter runs by task or workflow ID…" data-action="filter-runs" />
         <div class="sidebar-controls">
           <div class="filter-row" id="statusFilters">
-            <button class="chip active" data-status="" data-action="set-run-status" data-status="">All<span class="chip-count" data-count-for="">0</span></button>
-            <button class="chip" data-status="RUNNING" data-action="set-run-status" data-status="RUNNING">Running<span class="chip-count" data-count-for="RUNNING">0</span></button>
-            <button class="chip" data-status="COMPLETED" data-action="set-run-status" data-status="COMPLETED">OK<span class="chip-count" data-count-for="COMPLETED">0</span></button>
-            <button class="chip" data-status="FAILED" data-action="set-run-status" data-status="FAILED">Failed<span class="chip-count" data-count-for="FAILED">0</span></button>
+            <button class="chip active" data-status="" data-action="set-run-status">All<span class="chip-count" data-count-for="">0</span></button>
+            <button class="chip" data-status="RUNNING" data-action="set-run-status">Running<span class="chip-count" data-count-for="RUNNING">0</span></button>
+            <button class="chip" data-status="COMPLETED" data-action="set-run-status">OK<span class="chip-count" data-count-for="COMPLETED">0</span></button>
+            <button class="chip" data-status="FAILED" data-action="set-run-status">Failed<span class="chip-count" data-count-for="FAILED">0</span></button>
           </div>
           <div class="group-toggle" title="Group sidebar runs">
-            <button class="group-btn active" data-group="family" data-action="set-runs-group" data-group="family">Family</button>
-            <button class="group-btn" data-group="flat" data-action="set-runs-group" data-group="flat">Flat</button>
+            <button class="group-btn active" data-group="family" data-action="set-runs-group">Family</button>
+            <button class="group-btn" data-group="flat" data-action="set-runs-group">Flat</button>
           </div>
         </div>
       </div>
@@ -221,6 +221,7 @@
     <div style="font-size:12px; color:var(--text-muted); font-family:var(--mono);" id="capModalWfId"></div>
     <div id="capRows" style="display:flex; flex-direction:column; gap:8px;"></div>
     <button class="btn btn-sm" style="align-self:flex-start;" data-action="add-cap-row">+ Add Resource</button>
+    <div id="capError" class="code-block error" style="display:none;"></div>
     <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
       <button class="btn" data-action="close-cap-modal">Cancel</button>
       <button class="btn btn-primary" data-action="save-capacity">Apply Capacity</button>

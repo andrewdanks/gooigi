@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from starlette.applications import Starlette
     from temporalio.client import Client, TLSConfig
+    from temporalio.converter import DataConverter
 
 _MISSING_UI_MSG = (
     "Gooigi UI requires the optional 'ui' dependencies. "
@@ -76,6 +77,7 @@ def run_ui_server(
     tls_client_cert: str | Path | None = None,
     tls_client_key: str | Path | None = None,
     tls_server_root_ca: str | Path | None = None,
+    data_converter: DataConverter | str | None = None,
     host: str = "127.0.0.1",
     port: int = 8082,
     open_browser: bool = False,
@@ -95,6 +97,8 @@ def run_ui_server(
         tls_client_cert: Path to client certificate PEM for mTLS.
         tls_client_key: Path to client private key PEM for mTLS.
         tls_server_root_ca: Path to server root CA PEM.
+        data_converter: Optional custom Temporal `DataConverter` instance or
+            `module.path:attr` import path.
         host: Interface to bind the HTTP server to (default `"127.0.0.1"`).
         port: Port to bind the HTTP server to (default `8082`).
         open_browser: If `True`, open the UI URL in the default web browser.
@@ -118,6 +122,7 @@ def run_ui_server(
         tls_client_cert=tls_client_cert,
         tls_client_key=tls_client_key,
         tls_server_root_ca=tls_server_root_ca,
+        data_converter=data_converter,
         host=host,
         port=port,
         open_browser=open_browser,
@@ -181,6 +186,7 @@ def create_ui_app_from_config(
     tls_client_cert: str | Path | None = None,
     tls_client_key: str | Path | None = None,
     tls_server_root_ca: str | Path | None = None,
+    data_converter: DataConverter | str | None = None,
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
     allowed_hosts: Sequence[str] | None = None,
@@ -199,6 +205,8 @@ def create_ui_app_from_config(
         tls_client_cert: Path to client certificate PEM for mTLS.
         tls_client_key: Path to client private key PEM for mTLS.
         tls_server_root_ca: Path to server root CA PEM.
+        data_converter: Optional custom Temporal `DataConverter` instance or
+            `module.path:attr` import path.
         read_only: Disable all mutating UI endpoints.
         allowed_modules: Module prefix allowlist for task inspection/triggering.
         allowed_hosts: Allowed HTTP `Host` headers for DNS rebinding protection.
@@ -215,6 +223,7 @@ def create_ui_app_from_config(
         tls_client_cert=tls_client_cert,
         tls_client_key=tls_client_key,
         tls_server_root_ca=tls_server_root_ca,
+        data_converter=data_converter,
         read_only=read_only,
         allowed_modules=allowed_modules,
         allowed_hosts=allowed_hosts,

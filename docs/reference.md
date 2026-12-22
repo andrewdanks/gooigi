@@ -30,10 +30,12 @@ Client, worker, resource manager, schedule, backfill, and execution-summary APIs
         - connect_client
         - create_worker
         - ensure_resource_manager
+        - RunOptions
         - run_task
         - start_dag_workflow
         - schedule_task
         - run_backfill
+        - start_backfill_workflow
         - extract_summary_from_error
         - deterministic_workflow_id
         - GOOIGI_TASK_FAMILY_ATTR
@@ -83,6 +85,15 @@ Lower-level types used when inspecting Temporal histories, querying live workflo
       members:
         - DAGRunInput
         - DAGWorkflow
+
+### Durable Backfills
+
+::: gooigi.backfill
+    options:
+      members:
+        - BackfillInput
+        - BackfillStatus
+        - BackfillWorkflow
 
 ### Global Resource Manager
 

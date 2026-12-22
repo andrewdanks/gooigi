@@ -14,21 +14,20 @@ from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 
 from gooigi import (
-    DAGRunInput,
-    DAGWorkflow,
     ExecutionSummary,
     LocalTarget,
-    ResourceManagerWorkflow,
-    ResourceState,
+    RunOptions,
     Task,
     TaskConfig,
-    TaskSpec,
     TaskStatus,
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
     run_task,
 )
+from gooigi.resources import ResourceManagerWorkflow, ResourceState
+from gooigi.spec import TaskSpec
+from gooigi.workflow import DAGRunInput, DAGWorkflow
 
 
 @dataclass(frozen=True)
@@ -137,7 +136,9 @@ async def test_dynamic_yield_single_and_batch(
         task_queue=queue,
         heartbeat_interval_seconds=0.2,
     ):
-        summary = await run_task(temporal_env.client, parent, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, parent, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         assert len(summary.outcomes) == 4
         assert all(o.status == TaskStatus.SUCCEEDED for o in summary.outcomes.values())
@@ -152,7 +153,9 @@ async def test_dynamic_yield_self_cycle_rejected_by_validator(
 
     async with create_worker(temporal_env.client, task_queue=queue):
         with pytest.raises(WorkflowFailureError) as exc_info:
-            await run_task(temporal_env.client, task, task_queue=queue)
+            await run_task(
+                temporal_env.client, task, options=RunOptions(task_queue=queue)
+            )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
         assert summary.has_failures()
@@ -172,7 +175,9 @@ async def test_dynamic_yield_ancestor_cycle_rejected_by_validator(
 
     async with create_worker(temporal_env.client, task_queue=queue):
         with pytest.raises(WorkflowFailureError) as exc_info:
-            await run_task(temporal_env.client, root, task_queue=queue)
+            await run_task(
+                temporal_env.client, root, options=RunOptions(task_queue=queue)
+            )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
         assert summary.has_failures()
@@ -195,7 +200,9 @@ async def test_dynamic_yield_dependency_failure_propagates(
 
     async with create_worker(temporal_env.client, task_queue=queue):
         with pytest.raises(WorkflowFailureError) as exc_info:
-            await run_task(temporal_env.client, parent, task_queue=queue)
+            await run_task(
+                temporal_env.client, parent, options=RunOptions(task_queue=queue)
+            )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
         assert summary.has_failures()
@@ -255,7 +262,9 @@ async def test_recursive_fibonacci_dynamic_yield_dedup_and_single_slot_no_deadlo
         heartbeat_interval_seconds=0.2,
         max_concurrent_activities=1,
     ):
-        summary = await run_task(temporal_env.client, root, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, root, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         # fib(6) = 8, and diamond dedup ensures 7 unique tasks (not 25!)
         assert root.output().read_json() == 8
@@ -405,8 +414,7 @@ async def test_dynamic_yield_releases_logical_resource_lease_no_deadlock(
         summary = await run_task(
             temporal_env.client,
             parent,
-            task_queue=queue,
-            resource_manager_id=rm_id,
+            options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
         )
         assert summary.succeeded()
         assert parent.output().read_text() == "gpu-parent:gpu-child-done"
@@ -448,7 +456,9 @@ async def test_dynamic_yield_preserves_durable_checkpoint_across_waves(
     parent = CheckpointedDynamicParent(run_key=run_key, work_dir=str(tmp_path))
 
     async with create_worker(temporal_env.client, task_queue=queue):
-        summary = await run_task(temporal_env.client, parent, task_queue=queue)
+        summary = await run_task(
+            temporal_env.client, parent, options=RunOptions(task_queue=queue)
+        )
         assert summary.succeeded()
         # Pre-yield planning ran only ONCE because the checkpoint carried into wave 2!
         assert _CHECKPOINT_COMPUTE_CALLS[run_key] == 1
@@ -488,8 +498,7 @@ async def test_dynamic_yield_exceeding_max_waves_fails_cleanly(
             await run_task(
                 temporal_env.client,
                 task,
-                task_queue=queue,
-                max_dynamic_waves=2,
+                options=RunOptions(task_queue=queue, max_dynamic_waves=2),
             )
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
