@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
@@ -23,6 +22,7 @@ from gooigi import (
     RunOptions,
     Task,
     TaskConfig,
+    Yields,
     create_worker,
     ensure_resource_manager,
     run_task,
@@ -81,7 +81,7 @@ class UiRootTask(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/root.txt")
 
-    def run(self) -> Generator[Task, LocalTarget, None]:
+    def run(self) -> Yields[LocalTarget]:
         dyn_out = yield UiDynamicChild(shard="s1", work_dir=self.work_dir)
         self.output().write_text(dyn_out.read_text())
 

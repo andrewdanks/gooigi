@@ -165,7 +165,7 @@ class ExportPartition(gooigi.Task):
 
 ## 3. `ExternalTask`, `WrapperTask`, and Cloud Storage (`FsspecTarget`)
 
-### Waiting on External Data (`ExternalTask`)
+### Waiting on External Data
 
 Use `gooigi.ExternalTask` for upstream files or tables produced outside Gooigi. It checks `output().exists()` and fails with a clear message if the data has not arrived:
 
@@ -178,7 +178,7 @@ class RawUpstreamDrop(gooigi.ExternalTask):
         return gooigi.LocalTarget(self.path)
 ```
 
-### Grouping Tasks (`WrapperTask`)
+### Grouping Tasks
 
 Use `gooigi.WrapperTask` when a root task produces no output of its own and is complete once all `requires()` tasks are complete:
 
@@ -195,7 +195,7 @@ class AllRegions(gooigi.WrapperTask):
         ]
 ```
 
-### Cloud Targets (`FsspecTarget`)
+### Cloud Targets
 
 Install `gooigi[storage]` (plus the backend driver such as `s3fs`, `gcsfs`, or `adlfs`) to read and write cloud object stores with the same `Target` API as `LocalTarget`:
 
@@ -224,7 +224,6 @@ Yielding unmet tasks releases both the worker activity slot and any held resourc
 
 ```python
 import asyncio
-from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 import gooigi
 
@@ -248,7 +247,7 @@ class DynamicRollup(gooigi.Task):
     def output(self) -> gooigi.LocalTarget:
         return gooigi.LocalTarget(f"{self.work_dir}/rollup.txt")
 
-    async def run(self) -> AsyncGenerator[list[gooigi.Task], list[gooigi.LocalTarget]]:
+    async def run(self) -> gooigi.AsyncYields[list[gooigi.LocalTarget]]:
         outputs = yield [
             ProcessShard(shard=s, work_dir=self.work_dir)
             for s in ("us-east", "eu-west", "ap-south")
@@ -256,6 +255,9 @@ class DynamicRollup(gooigi.Task):
         parts = [await asyncio.to_thread(t.read_text) for t in outputs]
         await asyncio.to_thread(self.output().write_text, "".join(parts))
 ```
+
+!!! tip "Return-type aliases for dynamic `run()`"
+    Gooigi exports shorthand aliases for generator `run()` methods: use `gooigi.TaskRun` / `gooigi.AsyncTaskRun` for zero-bracket annotations (matching `self.input() -> Any`), or `gooigi.Yields[T]` / `gooigi.AsyncYields[T]` when you want strict typing on the targets returned by `yield`.
 
 !!! tip "Blocking I/O inside `async def run()`"
     `LocalTarget` and `FsspecTarget` perform synchronous I/O. Prefer a regular `def run()` for blocking file, database, or CPU work (Gooigi executes sync tasks in a worker thread pool so heartbeats stay responsive), or wrap blocking target calls with `await asyncio.to_thread(...)` when writing `async def run()`.
@@ -299,7 +301,7 @@ class ResumableBatchJob(gooigi.Task):
 !!! warning "Heartbeat checkpoints are best-effort bookmarks"
     Temporal SDK Core throttles heartbeats asynchronously (up to `min(heartbeat_timeout * 0.8, 60s)`). Treat `set_checkpoint()` as an at-least-once cursor for **idempotent** batch work with small payloads (an offset or page token), not a transactional commit log.
 
-## 6. Cascading Target Versioning (`Task.fingerprint()`)
+## 6. Target Versioning
 
 To invalidate downstream targets whenever an upstream parameter or version field changes, declare version fields as ordinary dataclass parameters and embed `self.fingerprint()` in `output()`.
 
@@ -349,7 +351,7 @@ class WarehouseQuery(gooigi.Task):
 
 Start or sync the `ResourceManagerWorkflow` once with `ensure_resource_manager(client, capacity={"warehouse": 4}, sync_capacity=True)` (or pass `--resource warehouse=4` to `gooigi worker`), then pass `options=gooigi.RunOptions(resource_manager_id=gooigi.DEFAULT_RESOURCE_MANAGER_ID)` to `run_task()`.
 
-## 8. Lifecycle Hooks & Alerting
+## 8. Lifecycle Hooks
 
 Override optional `before_run()`, `after_run()`, or `on_failure(error)` methods (sync or `async def`) on any `Task` to log audit events or send Slack/webhook alerts. Hooks execute inside the Temporal Activity worker, and errors raised by hooks are logged and suppressed so alerting glitches never mask task outcomes or retry semantics:
 

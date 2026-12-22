@@ -22,7 +22,7 @@ Gooigi is a modern workflow engine modeled after [Luigi's](https://github.com/sp
 - **Versioned Targets**: Each task declares an output target whose existence determines whether the task is already done and can be skipped. Changing an upstream parameter or version field only recomputes affected downstream tasks.
 - **Logical concurrency control**: Enforce cluster-wide limits on shared resources with FIFO queuing.
 - **Checkpoints**: Persist intermediate progress so retried tasks resume where they left off.
-- **Durable backfills & schedules**: Run daily, hourly, or sub-daily backfills and schedule cron jobs.
+- **Durable backfills**: Run daily, hourly, or sub-daily backfills and schedule cron jobs.
 - **Lifecycle hooks & alerting**: Run setup, completion, or failure hooks (e.g. Slack/webhook alerts, audit logs) on any task.
 - **Heartbeats**: Detect stalled workers promptly and report live status messages and progress percentages during long-running tasks.
 - **Web UI & CLI**: Inspect live DAG runs, progress, and tracebacks or manage runs, backfills, and schedules
@@ -129,7 +129,6 @@ asyncio.run(main())
 From [`examples/hockey_stats.py`](examples/hockey_stats.py), showing heartbeat checkpoints, dynamic `yield` fan-out, resource limits, and cascading fingerprints:
 
 ```python
-from collections.abc import Generator
 from dataclasses import dataclass
 import datetime
 import gooigi
@@ -173,7 +172,7 @@ class ComputeSkaterXG(gooigi.Task):
             f"{self.data_dir}/skater_xg_{self.game_date}_{self.fingerprint()}.json"
         )
 
-    def run(self) -> Generator[list[gooigi.Task], list[gooigi.LocalTarget], None]:
+    def run(self) -> gooigi.Yields[list[gooigi.LocalTarget]]:
         games = self.input().read_json()["games"]
         box_targets = yield [
             FetchBoxScore(

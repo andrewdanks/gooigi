@@ -13,13 +13,18 @@ from gooigi.models import (
 )
 from gooigi.resources import DEFAULT_RESOURCE_MANAGER_ID
 from gooigi.task import (
+    AsyncTaskRun,
+    AsyncYields,
+    DynamicDeps,
     ExternalTask,
     FsspecTarget,
     LocalTarget,
     Target,
     Task,
     TaskConfig,
+    TaskRun,
     WrapperTask,
+    Yields,
     param,
 )
 from gooigi.worker import (
@@ -42,7 +47,10 @@ except PackageNotFoundError:  # pragma: no cover
 
 __all__ = [
     "DEFAULT_RESOURCE_MANAGER_ID",
+    "AsyncTaskRun",
+    "AsyncYields",
     "BackfillStatus",
+    "DynamicDeps",
     "ExecutionSummary",
     "ExternalTask",
     "FsspecTarget",
@@ -52,8 +60,10 @@ __all__ = [
     "Task",
     "TaskConfig",
     "TaskOutcome",
+    "TaskRun",
     "TaskStatus",
     "WrapperTask",
+    "Yields",
     "__version__",
     "connect_client",
     "create_worker",

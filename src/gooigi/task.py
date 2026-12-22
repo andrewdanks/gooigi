@@ -32,6 +32,21 @@ from types import MappingProxyType
 from typing import IO, Any, Self
 import uuid
 
+type DynamicDeps = Task | Sequence[Task] | Mapping[str, Task]
+"""Valid values yielded from a dynamic `Task.run()` generator."""
+
+type TaskRun = Generator[DynamicDeps, Any, None]
+"""Return type for a synchronous dynamic `Task.run()` generator (untyped send)."""
+
+type AsyncTaskRun = AsyncGenerator[DynamicDeps, Any]
+"""Return type for an `async def` dynamic `Task.run()` generator (untyped send)."""
+
+type Yields[T] = Generator[DynamicDeps, T, None]
+"""Return type for a synchronous dynamic `Task.run()` generator receiving `T`."""
+
+type AsyncYields[T] = AsyncGenerator[DynamicDeps, T]
+"""Return type for an `async def` dynamic `Task.run()` generator receiving `T`."""
+
 ProgressUpdateCallback = Callable[[str | None, float | None, Any], None]
 ProgressReaderCallback = Callable[[], dict[str, Any] | None]
 
@@ -914,16 +929,13 @@ class Task:
 
     def run(
         self,
-    ) -> (
-        Generator[Task | Sequence[Task] | Mapping[str, Task], Any, None]
-        | AsyncGenerator[Task | Sequence[Task] | Mapping[str, Task], Any]
-        | Coroutine[Any, Any, None]
-        | None
-    ):
+    ) -> TaskRun | AsyncTaskRun | Coroutine[Any, Any, None] | None:
         """Execute the task, optionally yielding dynamic upstream dependencies.
 
         May be overridden as a synchronous function, synchronous generator,
-        `async def` coroutine, or `async def` async generator.
+        `async def` coroutine, or `async def` async generator. For generator
+        overrides, use the `TaskRun` / `AsyncTaskRun` (or typed `Yields[T]` /
+        `AsyncYields[T]`) return-type aliases.
 
         Yielded dependencies release the worker activity slot and any held
         logical resources while `DAGWorkflow` runs them, then resume the task

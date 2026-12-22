@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Generator
 from dataclasses import dataclass
 import datetime
 from pathlib import Path
@@ -42,6 +41,7 @@ from gooigi import (
     RunOptions,
     Task,
     TaskConfig,
+    Yields,
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
@@ -381,7 +381,7 @@ class ComputeSkaterXG(Task):
             f"{self.data_dir}/skater_xg_{self.game_date.isoformat()}_{self.fingerprint()}.json"
         )
 
-    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
+    def run(self) -> Yields[list[LocalTarget]]:
         schedule = self.input()["schedule"].read_json()
         games = schedule["games"]
         self.set_status_message(f"Yielding {len(games)} box scores for xG model")
@@ -451,7 +451,7 @@ class ComputeGoalieMetrics(Task):
             f"{self.data_dir}/goalie_gsax_{self.game_date.isoformat()}.json"
         )
 
-    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
+    def run(self) -> Yields[list[LocalTarget]]:
         schedule = self.input()["schedule"].read_json()
         games = schedule["games"]
         # Yields the same FetchBoxScore tasks as ComputeSkaterXG — automatically deduplicated!

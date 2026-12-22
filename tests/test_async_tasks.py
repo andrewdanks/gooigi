@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import uuid
@@ -12,6 +11,7 @@ import pytest
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 
 from gooigi import (
+    AsyncYields,
     LocalTarget,
     RunOptions,
     Target,
@@ -109,9 +109,7 @@ class AsyncDynamicOrchestrator(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/async_dyn_{self.run_key}.txt")
 
-    async def run(
-        self,
-    ) -> AsyncGenerator[Task | Sequence[Task], LocalTarget | list[LocalTarget]]:
+    async def run(self) -> AsyncYields[LocalTarget | list[LocalTarget]]:
         try:
             await asyncio.sleep(0)
             shards = self.get_last_checkpoint()

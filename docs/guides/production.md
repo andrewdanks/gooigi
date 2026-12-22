@@ -267,7 +267,7 @@ class AlertingTask(gooigi.Task):
         urllib.request.urlopen(req, timeout=5)
 ```
 
-## 6. Securing the Web UI (`gooigi[ui]`)
+## 6. Securing the Web UI
 
 The Gooigi Web UI is a stateless Starlette server that reads directly from Temporal. Both standalone `gooigi ui` and embedded `gooigi --local --ui` enforce the same non-loopback bind guard. Before binding to a non-localhost interface (`--host 0.0.0.0`), apply these controls:
 

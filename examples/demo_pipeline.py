@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Generator
 from dataclasses import dataclass
 import datetime
 from pathlib import Path
@@ -37,6 +36,7 @@ from gooigi import (
     RunOptions,
     Task,
     TaskConfig,
+    Yields,
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
@@ -151,7 +151,7 @@ class DynamicPartitionRollup(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/rollup_{self.date.isoformat()}.txt")
 
-    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
+    def run(self) -> Yields[list[LocalTarget]]:
         # Discover partitions dynamically at runtime and yield them to Temporal!
         discovered = ["us-east", "eu-west", "ap-south"]
         self.set_status_message(f"Waiting for {len(discovered)} dynamic partitions")

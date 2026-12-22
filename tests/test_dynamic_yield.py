@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 import threading
@@ -19,7 +18,9 @@ from gooigi import (
     RunOptions,
     Task,
     TaskConfig,
+    TaskRun,
     TaskStatus,
+    Yields,
     create_worker,
     ensure_resource_manager,
     extract_summary_from_error,
@@ -49,7 +50,7 @@ class DynamicParent(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/dynamic_parent.txt")
 
-    def run(self) -> Generator[Task | Sequence[Task], None, None]:
+    def run(self) -> TaskRun:
         # First yield a single task
         first = DynamicLeaf(name="alpha", work_dir=self.work_dir)
         yield first
@@ -73,7 +74,7 @@ class SelfCycleTask(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/self_cycle.txt")
 
-    def run(self) -> Generator[Task, None, None]:
+    def run(self) -> TaskRun:
         yield self
 
 
@@ -84,7 +85,7 @@ class AncestorCycleChild(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/cycle_child.txt")
 
-    def run(self) -> Generator[Task, None, None]:
+    def run(self) -> TaskRun:
         yield AncestorCycleRoot(work_dir=self.work_dir)
 
 
@@ -120,7 +121,7 @@ class DynamicParentWithFailingDep(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/parent_fail.txt")
 
-    def run(self) -> Generator[Task, None, None]:
+    def run(self) -> TaskRun:
         yield FailingDynamicDep(work_dir=self.work_dir)
         self.output().write_text("should never be written")
 
@@ -230,7 +231,7 @@ class FibTask(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/fib_{self.n}.json")
 
-    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
+    def run(self) -> Yields[list[LocalTarget]]:
         with _FIB_LOCK:
             key = f"{self.run_key}:{self.n}"
             _FIB_CALLS[key] = _FIB_CALLS.get(key, 0) + 1
@@ -304,7 +305,7 @@ class PendingDynamicParent(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/pending_parent_{self.gate_key}.txt")
 
-    def run(self) -> Generator[Task, LocalTarget, None]:
+    def run(self) -> Yields[LocalTarget]:
         try:
             child_out = yield GatedDynamicChild(
                 gate_key=self.gate_key, work_dir=self.work_dir
@@ -387,7 +388,7 @@ class GpuDynamicParent(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/gpu_dyn_parent.txt")
 
-    def run(self) -> Generator[Task, LocalTarget, None]:
+    def run(self) -> Yields[LocalTarget]:
         child_out = yield GpuDynamicChild(work_dir=self.work_dir)
         self.output().write_text(f"gpu-parent:{child_out.read_text()}")
 
@@ -431,7 +432,7 @@ class CheckpointedDynamicParent(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/ckpt_dyn_parent.json")
 
-    def run(self) -> Generator[list[Task], list[LocalTarget], None]:
+    def run(self) -> Yields[list[LocalTarget]]:
         plan = self.get_last_checkpoint()
         if plan is None:
             _CHECKPOINT_COMPUTE_CALLS[self.run_key] = (
@@ -479,7 +480,7 @@ class NonDeterministicYieldTask(Task):
     def output(self) -> LocalTarget:
         return LocalTarget(f"{self.work_dir}/nondet.txt")
 
-    def run(self) -> Generator[Task, LocalTarget, None]:
+    def run(self) -> Yields[LocalTarget]:
         idx = _NONDET_COUNTER.get(self.run_key, 0)
         _NONDET_COUNTER[self.run_key] = idx + 1
         yield DynamicLeaf(name=f"nondet_{self.run_key}_{idx}", work_dir=self.work_dir)

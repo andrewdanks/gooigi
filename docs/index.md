@@ -21,7 +21,6 @@ Gooigi separates the two concerns: **user code stays inside Temporal Activities*
 ## Quick Example
 
 ```python
-from collections.abc import Generator
 from dataclasses import dataclass
 import datetime
 import gooigi
@@ -65,7 +64,7 @@ class ComputeSkaterXG(gooigi.Task):
             f"{self.data_dir}/skater_xg_{self.game_date}_{self.fingerprint()}.json"
         )
 
-    def run(self) -> Generator[list[gooigi.Task], list[gooigi.LocalTarget], None]:
+    def run(self) -> gooigi.Yields[list[gooigi.LocalTarget]]:
         games = self.input().read_json()["games"]
         box_targets = yield [
             FetchBoxScore(
@@ -135,8 +134,8 @@ Re-running the same command skips all completed tasks as `ALREADY_DONE`.
 
 ## Where to Go Next
 
-- **[Getting Started](getting-started.md)** — Install Gooigi and build a typed, resumable pipeline step by step.
-- **[Architecture](architecture.md)** — How Luigi primitives map onto Temporal, plus guarantees and limits.
-- **[Production Deployment](guides/production.md)** — Temporal Cloud / mTLS, worker pools, resource lease tuning, schedules, and UI hardening.
-- **[Migrating from Luigi](migration-from-luigi.md)** — Translate existing Luigi pipelines and adapt from forked processes to Temporal workers.
-- **[CLI Reference](cli.md)** & **[API Reference](reference.md)** — Every command, flag, class, and helper.
+- **[Getting Started](getting-started.md)**: Install Gooigi and build a typed, resumable pipeline step by step.
+- **[Architecture](architecture.md)**: How Luigi primitives map onto Temporal, plus guarantees and limits.
+- **[Production Deployment](guides/production.md)**: Temporal Cloud / mTLS, worker pools, resource lease tuning, schedules, and UI hardening.
+- **[Migrating from Luigi](migration-from-luigi.md)**: Translate existing Luigi pipelines and adapt from forked processes to Temporal workers.
+- **[CLI Reference](cli.md)** & **[API Reference](reference.md)**: Every command, flag, class, and helper.

@@ -17,7 +17,7 @@ Gooigi maps classic Luigi's target-driven programming model onto Temporal's dura
 | Global `resources = {"db": 2}` | `ResourceManagerWorkflow` Entity Workflow (FIFO + Lease TTL + Continue-As-New) | `gooigi.resources` |
 | Worker routing (`task_queue="gpu"`) | Activity `task_queue` routing across dedicated worker pools | `gooigi.worker`, `gooigi.cli` |
 | Recurring runs & backfills | `schedule_task()` (Temporal Schedules) & `BackfillWorkflow` (`run_backfill()` / `start_backfill_workflow()`) | `gooigi.worker`, `gooigi.backfill` |
-| Stateless Web UI (`gooigi[ui]`) | Starlette/Uvicorn server reading Temporal Visibility, Queries & Heartbeats | `gooigi.ui` |
+| Stateless Web UI| Starlette/Uvicorn server reading Temporal Visibility, Queries & Heartbeats | `gooigi.ui` |
 
 ## Execution Flow
 
@@ -38,7 +38,7 @@ flowchart TD
     Release --> RM
 ```
 
-## Where State Lives (No Separate Metadata DB)
+## Where State Lives
 
 Gooigi does **not** run or require its own metadata database (no Postgres, MySQL, or SQLite to provision or migrate). All state is split across two systems you already operate:
 
@@ -85,7 +85,7 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Cycle checks and wave limits**: `DAGWorkflow` rejects cyclic dynamic yields before scheduling, deduplicates yielded tasks through `_in_flight`, carries `set_checkpoint()` state across yield waves, and bounds total waves with `DAGRunInput.max_dynamic_waves` (default `100`).
 - **Re-entry rule**: Matching classic Luigi, code before a `yield` re-executes when the task resumes after newly yielded dependencies complete. Keep pre-`yield` logic deterministic and idempotent, or guard expensive setup with `get_last_checkpoint()`.
 
-### 5. Global Logical Resources (`ResourceManagerWorkflow`)
+### 5. Global Logical Resources
 
 `ResourceManagerWorkflow` implements Temporal's Entity Workflow pattern to enforce cluster-wide concurrency limits across all DAG runs:
 
@@ -95,19 +95,19 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Safe Continue-As-New under contention**: When history crosses `continue_as_new_threshold`, pending `acquire` handlers yield `False` cleanly so `workflow.all_handlers_finished()` can complete without deadlocking; the `acquire_resources` activity transparently retries against the rotated run.
 - **Throughput ceiling**: Because a single Entity Workflow processes updates sequentially, very high acquisition rates (> tens of leases/sec) should shard pools into separate `ResourceManagerWorkflow` IDs (e.g., `rm-warehouse`, `rm-gpu`).
 
-### 6. Durable Backfills (`BackfillWorkflow`)
+### 6. Durable Backfills
 
 - `run_backfill()` and `start_backfill_workflow()` (plus `gooigi backfill`) orchestrate partition DAGs inside a server-side `BackfillWorkflow` executing child `DAGWorkflow` runs with bounded concurrency (`asyncio.Semaphore`).
 - Because orchestration runs inside Temporal, disconnecting a CLI client or pressing `Ctrl+C` does **not** cancel or corrupt the backfill. Use `gooigi backfill --detach` to return immediately, `gooigi backfills list/inspect` to monitor progress, and `gooigi backfills cancel` to cancel active child DAGs cleanly (`ParentClosePolicy.REQUEST_CANCEL`).
 - Duplicate `task_id()` entries are deduplicated before scheduling, and child failures are isolated in `BackfillStatus.results` so sibling partitions finish normally.
 
-### 7. Cascading Target Versioning (`Task.fingerprint()`)
+### 7. Target Versioning
 
 - **Pure-Python DAG hashing**: `task.fingerprint()` walks the static `requires()` graph in Python and returns a short SHA-256 hex digest (default 12 characters) combining this task's `task_id()` and its sorted upstream fingerprints. Declare version strings as ordinary dataclass fields (`version: str = "1"`) and embed `self.fingerprint()` in `output()` paths, S3 keys, or table names.
 - **Zero sidecars, $O(1)$ root pruning**: Because the version hash is part of the target path itself, `DAGWorkflow` does not need sidecar files, extra `Target` methods, or pre-run version-resolution activities. Bumping an upstream field produces new downstream target paths automatically while leaving untouched branches `ALREADY_DONE` and preserving prior version outputs side by side.
 - **Caveats**: `fingerprint()` covers static `requires()` graphs only (dynamic `yield` dependencies are discovered at runtime) and requires synchronous `requires()`.
 
-### 8. Execution Model: `async def` vs. Threads
+### 8. Execution Model
 
 - `GooigiActivities` are `async def` activities.
 - `async def` task methods (`run`, `requires`, `complete`, and async `Target` checks) run directly on the worker's `asyncio` event loop.

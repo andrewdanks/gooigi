@@ -2,7 +2,7 @@
 
 Organized by developer workflow: start with **Pipeline Authoring** to write tasks and targets, move to **Running, Workers, Schedules & Backfills** to operate pipelines, use **Web UI Server** to embed or serve the dashboard, and consult **Advanced: Wire Format, Workflows & Activities** when integrating directly with Temporal.
 
-## 1. Pipeline Authoring (`gooigi`)
+## 1. Pipeline Authoring
 
 Everything needed to define typed `@dataclass(frozen=True)` tasks, dependencies, configuration, and storage targets — with zero `temporalio` imports.
 
@@ -17,6 +17,11 @@ Everything needed to define typed `@dataclass(frozen=True)` tasks, dependencies,
         - Target
         - LocalTarget
         - FsspecTarget
+        - DynamicDeps
+        - TaskRun
+        - AsyncTaskRun
+        - Yields
+        - AsyncYields
 
 ## 2. Running, Workers, Schedules & Backfills
 
@@ -55,7 +60,7 @@ Client, worker, resource manager, schedule, backfill, and execution-summary APIs
         - TaskOutcome
         - format_execution_summary
 
-## 3. Web UI Server (`gooigi[ui]`)
+## 3. Web UI
 
 Helpers for running the stateless Gooigi Web UI standalone or embedding its Starlette ASGI app inside an existing service.
 
