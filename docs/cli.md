@@ -1,8 +1,9 @@
 # CLI Reference
 
-Gooigi provides eight subcommands via the `gooigi` console script (or `python -m gooigi`):
+Gooigi provides nine subcommands via the `gooigi` console script (or `python -m gooigi`):
 
 - `gooigi MODULE:CLASS` (or `gooigi run MODULE:CLASS`) — execute a task DAG locally or against a Temporal server.
+- `gooigi plan MODULE:CLASS` — dry-run a static task DAG locally (no Temporal required) to see what would run vs skip.
 - `gooigi worker` — run a long-lived Temporal worker process for a task queue.
 - `gooigi ui` — launch the stateless Web UI server (`gooigi[ui]`).
 - `gooigi runs` — list, inspect, cancel, and re-run DAG workflows.
@@ -79,6 +80,14 @@ gooigi my_company.pipelines:DailyRollup \
   --param date=2026-01-15
 ```
 
+## Planning a DAG (`gooigi plan`)
+
+Dry-run a task DAG locally without starting Temporal to preview which tasks will execute (`RUN`), which are already complete (`ALREADY_DONE`), and whether any `ExternalTask` targets are missing (`MISSING EXTERNAL`):
+
+```bash
+gooigi plan MODULE:CLASS [--param KEY=VALUE ...] [--force] [--force-upstream] [--json]
+```
+
 ## Running a Worker (`gooigi worker`)
 
 ```bash
@@ -133,8 +142,9 @@ gooigi ui [OPTIONS]
 | `--port PORT` | `8082` | HTTP port for the Web UI. |
 | `--open` | `False` | Open the Web UI in your default browser on startup. |
 | `--read-only` | `False` | Disable mutating UI endpoints (`trigger`, `cancel`, `rerun`, capacity edits) and `GET /api/tasks/inspect` with HTTP `403`. |
-| `--allowed-modules PREFIX` | `None` | Restrict local Python imports in `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/*/rerun` to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
+| `--allowed-modules PREFIX` | `None` | Restrict local Python imports in `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/rerun` to module prefixes (e.g. `my_company.pipelines`). Repeatable. |
 | `--allowed-hosts HOST` | `None` | Allowed HTTP `Host` header values for DNS rebinding protection (defaults to loopback on loopback binds). Repeatable. |
+| `--root-path PREFIX` | `""` | ASGI root path prefix when serving behind a reverse-proxy subpath (e.g. `/gooigi`). |
 | `--unsafe-allow-all-modules` | `False` | Explicitly allow binding to a non-loopback interface without `--read-only` or `--allowed-modules` (unsafe without external auth). |
 | `--no-cwd-import` | `False` | Do not append the current working directory to `sys.path` (also controlled by `GOOIGI_NO_CWD_IMPORT=1`). |
 

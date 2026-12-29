@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 import contextlib
 from datetime import UTC, datetime
+import json
+import math
 from typing import Any
 import uuid
 
@@ -54,7 +56,11 @@ def event_iso(ev: Any) -> str | None:
 
 def parse_lease_id(lease_id: str) -> tuple[str | None, str]:
     """Split ``<workflow_id>[:<run_id>]:<module.Class:hash>[#wN]`` into ``(workflow_id, task_id)``."""
-    base = lease_id.split("#", 1)[0]
+    base = lease_id
+    if "#w" in base:
+        head, tail = base.rsplit("#w", 1)
+        if tail.isdigit():
+            base = head
     parts = base.rsplit(":", 3)
     if len(parts) == 4:
         wf_id, maybe_run_id, class_part, digest = parts
@@ -165,8 +171,23 @@ def overlay_summary_onto_snapshot(
     )
 
 
+def _coerce_resources_map(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int):
+            out[str(k)] = v
+        elif isinstance(v, (float, str)):
+            with contextlib.suppress(ValueError):
+                out[str(k)] = int(v)
+    return out
+
+
 def coerce_snapshot(raw: Any) -> DAGSnapshot:
-    """Ensure a query result is a :class:`DAGSnapshot` instance."""
+    """Ensure a query result is a `DAGSnapshot` instance."""
     if isinstance(raw, DAGSnapshot):
         return raw
     if isinstance(raw, Mapping):
@@ -182,7 +203,7 @@ def coerce_snapshot(raw: Any) -> DAGSnapshot:
                 error=item.get("error"),
                 error_traceback=item.get("error_traceback"),
                 task_queue=item.get("task_queue", "default"),
-                resources=dict(item.get("resources", {})),
+                resources=_coerce_resources_map(item.get("resources")),
                 started_at=item.get("started_at"),
                 finished_at=item.get("finished_at"),
                 is_dynamic=bool(item.get("is_dynamic", False)),
@@ -234,14 +255,14 @@ def coerce_resource_state(raw: Any) -> ResourceState:
 async def iter_history_events_bounded(
     handle: WorkflowHandle[Any, Any], max_events: int = MAX_HISTORY_EVENTS
 ) -> tuple[list[Any], bool]:
-    """Fetch workflow history events up to ``max_events`` using paged iteration."""
+    """Fetch workflow history events up to `max_events` using paged iteration."""
     events: list[Any] = []
     truncated = False
     async for ev in handle.fetch_history_events(page_size=HISTORY_PAGE_SIZE):
-        events.append(ev)
         if len(events) >= max_events:
             truncated = True
             break
+        events.append(ev)
     return events, truncated
 
 
@@ -440,8 +461,6 @@ async def reconstruct_snapshot_from_history(
             elif act_type in _RUN_ACTIVITY_TYPES:
                 scheduled_run[ev.event_id] = tid
                 run_queues[tid] = act_queue
-                if ev_time and tid not in started_at:
-                    started_at[tid] = ev_time
                 statuses[tid] = TaskStatus.RUNNING
 
         elif ev_type == "activity_task_started_event_attributes":
@@ -545,11 +564,16 @@ async def reconstruct_snapshot_from_history(
         elif ev_type == "activity_task_canceled_event_attributes":
             cancel_attr = ev.activity_task_canceled_event_attributes
             sched_id = cancel_attr.scheduled_event_id
-            tid_opt = (
-                scheduled_run.get(sched_id)
-                or scheduled_requires.get(sched_id)
-                or scheduled_complete.get(sched_id)
-            )
+            if sched_id in scheduled_resolve:
+                tid_opt = _register_spec(scheduled_resolve[sched_id])
+                if not root_task_id:
+                    root_task_id = tid_opt
+            else:
+                tid_opt = (
+                    scheduled_run.get(sched_id)
+                    or scheduled_requires.get(sched_id)
+                    or scheduled_complete.get(sched_id)
+                )
             if tid_opt is not None and statuses.get(tid_opt) in (
                 TaskStatus.PENDING,
                 TaskStatus.RUNNING,
@@ -591,6 +615,7 @@ async def reconstruct_snapshot_from_history(
                     final_summary = coerce_execution_summary(details[0])
 
     # Overlay authoritative final outcomes (e.g. UPSTREAM_FAILED propagation)
+    summary_labels: dict[str, str] = {}
     if final_summary is not None:
         if final_summary.root_task_id:
             if (
@@ -606,6 +631,12 @@ async def reconstruct_snapshot_from_history(
             statuses[tid] = outcome.status
             if outcome.error is not None:
                 errors[tid] = outcome.error
+            if outcome.label:
+                summary_labels[tid] = outcome.label
+            if outcome.started_at and tid not in started_at:
+                started_at[tid] = outcome.started_at
+            if outcome.finished_at and tid not in finished_at:
+                finished_at[tid] = outcome.finished_at
 
     if not root_task_id:
         if first_executed_task_id is not None:
@@ -667,7 +698,7 @@ async def reconstruct_snapshot_from_history(
             module_name = class_part.rsplit(".", 1)[0] if "." in class_part else ""
             nodes[tid] = TaskNodeSnapshot(
                 task_id=tid,
-                label=tid,
+                label=summary_labels.get(tid, tid),
                 class_name=class_name,
                 module=module_name,
                 status=status,
@@ -726,11 +757,19 @@ async def extract_live_activities(
                     "progress_percentage" in hb
                     and hb["progress_percentage"] is not None
                 ):
-                    progress_percentage = float(hb["progress_percentage"])
+                    with contextlib.suppress(TypeError, ValueError):
+                        parsed_pct = float(hb["progress_percentage"])
+                        if math.isfinite(parsed_pct):
+                            progress_percentage = parsed_pct
                 if "status_message" in hb and hb["status_message"] is not None:
                     status_message = str(hb["status_message"])
                 if "checkpoint" in hb:
-                    checkpoint = hb["checkpoint"]
+                    raw_ckpt = hb["checkpoint"]
+                    try:
+                        json.dumps(raw_ckpt, allow_nan=False)
+                        checkpoint = raw_ckpt
+                    except (TypeError, ValueError):
+                        checkpoint = repr(raw_ckpt)
                     has_checkpoint = True
 
         last_heartbeat: str | None = None

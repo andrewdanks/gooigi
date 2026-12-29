@@ -132,9 +132,6 @@ ignore = [
 known-first-party = ["gooigi"]
 force-sort-within-sections = true
 
-[tool.ruff.lint.per-file-ignores]
-"examples/*" = ["T201"]
-
 [tool.mypy]
 python_version = "3.12"
 strict = true

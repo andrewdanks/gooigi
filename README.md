@@ -1,15 +1,15 @@
 <p align="left">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/logo-light.svg" />
-    <img alt="Gooigi" src="docs/images/logo-light.svg" height="84" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/andrewdanks/gooigi/main/docs/images/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/andrewdanks/gooigi/main/docs/images/logo-light.svg" />
+    <img alt="Gooigi" src="https://raw.githubusercontent.com/andrewdanks/gooigi/main/docs/images/logo-light.svg" height="84" />
   </picture>
 </p>
 <p align="left">
   <a href="https://github.com/andrewdanks/gooigi/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/andrewdanks/gooigi/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://pypi.org/project/gooigi/"><img alt="PyPI" src="https://img.shields.io/pypi/v/gooigi.svg?color=2ea87e" /></a>
   <a href="https://pypi.org/project/gooigi/"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-2ea87e.svg" /></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-475569.svg" /></a>
+  <a href="https://github.com/andrewdanks/gooigi/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-475569.svg" /></a>
   <a href="https://andrewdanks.github.io/gooigi/"><img alt="Docs" src="https://img.shields.io/badge/docs-zensical-2ea87e.svg" /></a>
 </p>
 
@@ -23,12 +23,12 @@ Gooigi is a modern workflow engine modeled after [Luigi's](https://github.com/sp
 - **Logical concurrency control**: Enforce cluster-wide limits on shared resources with FIFO queuing.
 - **Checkpoints**: Persist intermediate progress so retried tasks resume where they left off.
 - **Durable backfills & schedules**: Run recurring schedules and bounded-concurrency backfills that survive disconnects.
-- **Lifecycle hooks**: Run setup, completion, retry, and failure hooks (e.g. alerts, audit logs) on any task.
-- **Fast local testing**: Run DAGs in-process with zero external infrastructure for instant unit tests.
+- **Lifecycle hooks**: Run setup, completion, retry, failure, and timeout hooks (e.g. alerts, audit logs) on any task.
+- **Fast local testing & dry-run planning**: Run DAGs in-process (`gooigi.run_local()`) or preview what will run vs skip (`gooigi plan`) with zero external infrastructure.
 - **Heartbeats**: Detect stalled workers promptly and report live status and progress during long-running tasks.
 - **Web UI & CLI**: Inspect and manage DAG runs, backfills, schedules, resources, and tracebacks.
 
-![Gooigi Web UI demo showing live task progress, dynamic yield fan-out, resource contention, and traceback inspection](docs/images/gooigi-demo.gif)
+![Gooigi Web UI demo showing live task progress, dynamic yield fan-out, resource contention, and traceback inspection](https://raw.githubusercontent.com/andrewdanks/gooigi/main/docs/images/gooigi-demo.gif)
 
 ## Motivation
 
@@ -59,13 +59,14 @@ Data orchestration maps naturally to durable execution. Temporal provides distri
 
 ```bash
 pip install "gooigi[ui]"
-# UI and Cloud Storage integration:
-pip install "gooigi[ui,storage]"
+# Cloud storage (S3/GCS/Azure via fsspec; also install backend e.g. s3fs or gcsfs):
+pip install "gooigi[ui,storage]" s3fs
 ```
 
-From [`examples/simple.py`](examples/simple.py):
+Save the following as `pipeline.py` (or try [`examples/simple.py`](https://github.com/andrewdanks/gooigi/blob/main/examples/simple.py) in a cloned repo):
 
 ```python
+# pipeline.py
 from dataclasses import dataclass
 import datetime
 import gooigi
@@ -97,10 +98,11 @@ class DailyReport(gooigi.Task):
         self.output().write_text(f"{metrics['date']}: {metrics['visits']} visits\n")
 ```
 
-Run it locally with an ephemeral Temporal server and inspect it in the Web UI (re-running skips completed tasks as `ALREADY_DONE`):
+Preview the execution plan locally without starting Temporal, then run it with an ephemeral Temporal server and inspect it in the Web UI (re-running skips completed tasks as `ALREADY_DONE`):
 
 ```bash
-gooigi examples.simple:DailyReport --local --ui --param date=2026-01-15
+gooigi plan pipeline:DailyReport --param date=2026-01-15
+gooigi pipeline:DailyReport --local --ui --param date=2026-01-15
 ```
 
 Or run it from Python against a Temporal server (or in-process with `gooigi.run_local(DailyReport(...))` for unit tests):
@@ -109,7 +111,7 @@ Or run it from Python against a Temporal server (or in-process with `gooigi.run_
 import asyncio
 import datetime
 import gooigi
-from examples.simple import DailyReport
+from pipeline import DailyReport
 
 
 async def main() -> None:
@@ -128,7 +130,7 @@ asyncio.run(main())
 
 ## Extended Example
 
-From [`examples/hockey_stats.py`](examples/hockey_stats.py), showing heartbeat checkpoints, dynamic `yield` fan-out, resource limits, and versioning:
+Adapted from [`examples/hockey_stats.py`](https://github.com/andrewdanks/gooigi/blob/main/examples/hockey_stats.py), showing heartbeat checkpoints, dynamic `yield` fan-out, resource limits, and versioning (also see [`examples/lakehouse_duckdb.py`](https://github.com/andrewdanks/gooigi/blob/main/examples/lakehouse_duckdb.py) for an S3 + DuckDB Parquet lakehouse pipeline with a custom SQL partition `Target`):
 
 ```python
 from dataclasses import dataclass
@@ -201,19 +203,21 @@ gooigi worker --target-host localhost:7233 --task-queue default --resource stats
 gooigi ui --target-host localhost:7233 --port 8082
 
 # Schedule with an IANA timezone and logical date injection
-gooigi schedule examples.simple:DailyReport --schedule-id daily-la \
-  --cron "0 6 * * *" --timezone America/Los_Angeles --logical-date-param date
+gooigi schedule pipeline:DailyReport --schedule-id daily-la \
+  --cron "0 6 * * *" --timezone America/Los_Angeles \
+  --logical-date-param date --param date=2026-01-01
 
 # Launch a durable daily backfill (detached) and inspect or cancel it
-gooigi backfill examples.simple:DailyReport \
+gooigi backfill pipeline:DailyReport \
   --date-param date --start 2026-01-01 --end 2026-01-07 \
   --max-concurrency 4 --detach
 gooigi backfills list
 gooigi runs list --status RUNNING
 gooigi schedules list
 
-# Force re-run root task (or --force-upstream for the whole non-ExternalTask DAG)
-gooigi examples.simple:DailyReport --param date=2026-01-15 --force
+# Dry-run plan or force re-run root task (or --force-upstream for non-ExternalTask DAG)
+gooigi plan pipeline:DailyReport --param date=2026-01-15
+gooigi pipeline:DailyReport --param date=2026-01-15 --force
 
 # Launch the Web UI directly without installing globally:
 uvx --from "gooigi[ui]" gooigi ui --target-host localhost:7233
@@ -235,8 +239,8 @@ uv run python examples/hockey_stats.py --include-failure
 
 Full docs at [andrewdanks.github.io/gooigi](https://andrewdanks.github.io/gooigi/):
 
-- [Getting Started](docs/getting-started.md)
-- [Architecture & Tradeoffs](docs/architecture.md) (including [Limitations](docs/architecture.md#limitations))
-- [Production Deployment](docs/guides/production.md)
-- [Migrating from Classic Luigi](docs/migration-from-luigi.md)
-- [CLI Reference](docs/cli.md) & [API Reference](docs/reference.md)
+- [Getting Started](https://andrewdanks.github.io/gooigi/getting-started/)
+- [Architecture & Tradeoffs](https://andrewdanks.github.io/gooigi/architecture/) (including [Limitations](https://andrewdanks.github.io/gooigi/architecture/#limitations))
+- [Production Deployment](https://andrewdanks.github.io/gooigi/guides/production/)
+- [Migrating from Classic Luigi](https://andrewdanks.github.io/gooigi/migration-from-luigi/)
+- [CLI Reference](https://andrewdanks.github.io/gooigi/cli/) & [API Reference](https://andrewdanks.github.io/gooigi/reference/)

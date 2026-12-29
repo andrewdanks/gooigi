@@ -447,7 +447,17 @@ async def test_operational_cli_runs_and_schedules(
 
         return _gen()
 
+    from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleSpec
+
     fake_handle = MagicMock()
+    fake_desc = MagicMock()
+    fake_desc.schedule = Schedule(
+        action=ScheduleActionStartWorkflow(
+            "DAGWorkflow", id="sched-1", task_queue="default"
+        ),
+        spec=ScheduleSpec(cron_expressions=["0 * * * *"]),
+    )
+    fake_handle.describe = AsyncMock(return_value=fake_desc)
     fake_handle.pause = AsyncMock()
     fake_handle.unpause = AsyncMock()
     fake_handle.trigger = AsyncMock()

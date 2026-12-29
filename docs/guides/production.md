@@ -206,7 +206,6 @@ client = await connect_client()
 opts = RunOptions(
     task_queue="default",
     resource_manager_id="resource-manager",
-    fail_workflow_on_task_error=False,
 )
 days = [datetime.date(2026, 1, 1) + datetime.timedelta(days=i) for i in range(14)]
 
@@ -243,7 +242,7 @@ gooigi backfills cancel backfill-jan-2026
 
 Gooigi supports two complementary alerting/hook patterns:
 
-1. **Per-task hooks (`before_run`, `after_run`, `on_retry`, `on_failure`)**: Define sync or `async def` methods on a base `Task` subclass shared across your pipelines. Hooks run inside the Temporal Activity worker (never in Workflows), and exceptions raised inside hooks are logged and suppressed so a flaky webhook never masks a task failure or breaks retries. `on_retry(error)` fires on non-final retryable attempts, while `on_failure(error)` fires **only on the final failed attempt** (retries exhausted or non-retryable error) so Slack/PagerDuty alerts do not spam on transient retries. Call `self.execution_context()` inside any hook for `attempt`, `max_attempts`, `workflow_id`, and `task_queue`.
+1. **Per-task hooks (`before_run`, `after_run`, `on_retry`, `on_failure`, `on_timeout`)**: Define sync or `async def` methods on a base `Task` subclass shared across your pipelines. Hooks run inside the Temporal Activity worker (never in Workflows), and exceptions raised inside hooks are logged and suppressed so a flaky webhook never masks a task failure or breaks retries. `on_retry(error)` fires on non-final retryable attempts, `on_failure(error)` fires **only on the final failed attempt** (retries exhausted or non-retryable error), and `on_timeout(error)` fires when `run()` exhausts `StartToClose` or `Heartbeat` timeouts (dispatched to any healthy worker). Call `self.execution_context()` inside any hook for `attempt`, `max_attempts`, `workflow_id`, and `task_queue`.
 2. **DAG-level completion/failure alerts**: Wrap `run_task()` in your trigger/CI script using `extract_summary_from_error(err)` to post one summary alert per DAG run (or alert on the `gooigi_task_outcomes` Prometheus counter).
 
 ```python
@@ -264,7 +263,8 @@ class AlertingTask(gooigi.Task):
         req = urllib.request.Request(
             webhook, data=payload, headers={"Content-Type": "application/json"}
         )
-        urllib.request.urlopen(req, timeout=5)
+        with urllib.request.urlopen(req, timeout=5):
+            pass
 ```
 
 ## 6. Securing the Web UI

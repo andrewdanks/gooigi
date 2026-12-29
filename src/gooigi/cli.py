@@ -10,11 +10,13 @@ from datetime import UTC, date, datetime, timedelta
 import importlib
 import json
 import logging
+import math
 import os
 import signal
 import sys
 
 from temporalio.client import Client, ScheduleOverlapPolicy, WorkflowFailureError
+from temporalio.service import RPCError
 from temporalio.testing import WorkflowEnvironment
 
 from gooigi import __version__
@@ -25,6 +27,7 @@ from gooigi._cli_ops import (
     run_backfills_cli,
     run_runs_cli,
     run_schedules_cli,
+    should_use_color,
 )
 from gooigi.codec import (
     ensure_cwd_on_path as _ensure_cwd_on_path,
@@ -34,6 +37,7 @@ from gooigi.codec import (
     parse_task_spec_str,
 )
 from gooigi.models import ExecutionSummary
+from gooigi.plan import aplan_task
 from gooigi.resources import DEFAULT_RESOURCE_MANAGER_ID
 from gooigi.spec import TaskSpec
 from gooigi.task import Task
@@ -50,21 +54,19 @@ from gooigi.worker import (
     start_backfill_workflow,
 )
 
+_should_use_color = should_use_color
 
-def _should_use_color(stream: object = None) -> bool:
-    """Return `True` when ANSI colors should be emitted to `stream`.
-
-    Honors `NO_COLOR`, `FORCE_COLOR`, `TERM=dumb`, and TTY detection.
-    """
-    if os.environ.get("NO_COLOR"):
-        return False
-    if os.environ.get("FORCE_COLOR"):
-        return True
-    if os.environ.get("TERM") == "dumb":
-        return False
-    target = sys.stdout if stream is None else stream
-    is_tty = getattr(target, "isatty", None)
-    return bool(callable(is_tty) and is_tty())
+_CLI_HANDLED_ERRORS = (
+    ImportError,
+    AttributeError,
+    TypeError,
+    ValueError,
+    PermissionError,
+    OSError,
+    RPCError,
+    RuntimeError,
+    json.JSONDecodeError,
+)
 
 
 class _JsonLogFormatter(logging.Formatter):
@@ -79,6 +81,8 @@ class _JsonLogFormatter(logging.Formatter):
         }
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            payload["stack_info"] = self.formatStack(record.stack_info)
         return json.dumps(payload, separators=(",", ":"))
 
 
@@ -94,6 +98,7 @@ def _configure_worker_logging(log_level: str | None, log_format: str) -> None:
         logging.basicConfig(
             level=level,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            force=True,
         )
 
 
@@ -236,9 +241,12 @@ def _add_execution_args(
     )
 
 
-async def _connect_from_args(args: argparse.Namespace) -> Client:
+async def _connect_from_args(
+    args: argparse.Namespace, *, enable_prometheus: bool = False
+) -> Client:
     dc_spec = getattr(args, "data_converter", None)
     data_converter = load_data_converter(dc_spec) if dc_spec else None
+    prom_addr = getattr(args, "prometheus_address", None) if enable_prometheus else ""
     return await connect_client(
         args.target_host,
         namespace=args.namespace,
@@ -248,7 +256,7 @@ async def _connect_from_args(args: argparse.Namespace) -> Client:
         tls_client_key=args.tls_key,
         tls_server_root_ca=args.tls_ca,
         data_converter=data_converter,
-        prometheus_bind_address=getattr(args, "prometheus_address", None),
+        prometheus_bind_address=prom_addr,
     )
 
 
@@ -418,7 +426,7 @@ async def _run_worker_cli(args: argparse.Namespace) -> None:
     health_addr = args.health_address or os.environ.get("GOOIGI_WORKER_HEALTH_ADDRESS")
     health_bind = _parse_host_port(health_addr) if health_addr else None
 
-    client = await _connect_from_args(args)
+    client = await _connect_from_args(args, enable_prometheus=True)
 
     resources_capacity = dict(args.resource)
     if resources_capacity:
@@ -465,6 +473,7 @@ async def _run_worker_cli(args: argparse.Namespace) -> None:
     )
     loop = asyncio.get_running_loop()
     shutdown_task: asyncio.Task[None] | None = None
+    run_task_handle: asyncio.Task[None] | None = None
     registered_signals: list[signal.Signals] = []
     ready = True
 
@@ -473,6 +482,10 @@ async def _run_worker_cli(args: argparse.Namespace) -> None:
         ready = False
         if shutdown_task is None:
             shutdown_task = loop.create_task(worker.shutdown())
+        elif run_task_handle is not None and not run_task_handle.done():
+            # Second SIGINT/SIGTERM forces immediate exit if draining is hung.
+            print("Force-cancelling worker shutdown...", file=sys.stderr, flush=True)
+            run_task_handle.cancel()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -485,29 +498,35 @@ async def _run_worker_cli(args: argparse.Namespace) -> None:
         async with contextlib.AsyncExitStack() as stack:
             if health_bind is not None:
                 worker_activities = getattr(worker, "_gooigi_activities", None)
+
+                def _not_ready_reason() -> str | None:
+                    if not ready:
+                        return "shutting_down"
+                    if (
+                        worker_activities is not None
+                        and worker_activities.is_thread_pool_saturated()
+                    ):
+                        return "thread_pool_saturated"
+                    return None
+
                 await stack.enter_async_context(
                     running_worker_health_server(
                         client,
                         host=health_bind[0],
                         port=health_bind[1],
-                        is_ready=lambda: (
-                            ready
-                            and (
-                                worker_activities is None
-                                or not worker_activities.is_thread_pool_saturated()
-                            )
-                        ),
+                        not_ready_reason=_not_ready_reason,
                     )
                 )
+            run_task_handle = asyncio.create_task(worker.run())
             with contextlib.suppress(KeyboardInterrupt, asyncio.CancelledError):
-                await worker.run()
+                await run_task_handle
     finally:
         ready = False
         for sig in registered_signals:
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 loop.remove_signal_handler(sig)
         if shutdown_task is not None:
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await shutdown_task
 
 
@@ -611,6 +630,14 @@ def build_worker_parser() -> argparse.ArgumentParser:
             "(also controlled by GOOIGI_NO_CWD_IMPORT=1)."
         ),
     )
+    parser.add_argument(
+        "--root-path",
+        default="",
+        help=(
+            "ASGI root path prefix when serving behind a reverse-proxy subpath "
+            "(e.g. '/gooigi')."
+        ),
+    )
     return parser
 
 
@@ -677,6 +704,14 @@ def build_ui_parser() -> argparse.ArgumentParser:
         help=(
             "Do not append the current working directory to sys.path "
             "(also controlled by GOOIGI_NO_CWD_IMPORT=1)."
+        ),
+    )
+    parser.add_argument(
+        "--root-path",
+        default="",
+        help=(
+            "ASGI root path prefix when serving behind a reverse-proxy subpath "
+            "(e.g. '/gooigi')."
         ),
     )
     return parser
@@ -899,15 +934,18 @@ async def _run_schedule_cli(args: argparse.Namespace) -> None:
 
 async def _run_backfill_cli(
     args: argparse.Namespace,
-) -> tuple[str | None, dict[str, ExecutionSummary] | None, dict[str, str]]:
+    *,
+    partition_values: list[str] | None = None,
+) -> tuple[str | None, dict[str, ExecutionSummary] | None, dict[str, str], bool]:
     module_name, class_name = args.task
     task_cls = _load_task_class(module_name, class_name)
     base_params = dict(args.param)
 
-    step, is_subdaily = _resolve_backfill_step(args)
-    partition_values = _generate_backfill_partitions(
-        args.start, args.end, step, as_datetime=is_subdaily
-    )
+    if partition_values is None:
+        step, is_subdaily = _resolve_backfill_step(args)
+        partition_values = _generate_backfill_partitions(
+            args.start, args.end, step, as_datetime=is_subdaily
+        )
 
     tasks: list[Task] = []
     display_names: dict[str, str] = {}
@@ -957,10 +995,8 @@ async def _run_backfill_cli(
                 max_concurrency=args.max_concurrency,
                 deduplicate=args.deduplicate,
             )
-            if args.detach:
-                return handle.id, None, display_names
             status = await handle.result()
-            return handle.id, status.results, display_names
+            return handle.id, status.results, display_names, False
 
     client = await _connect_from_args(args)
     if resources_capacity and rm_id is not None:
@@ -985,7 +1021,7 @@ async def _run_backfill_cli(
         flush=True,
     )
     if args.detach:
-        return handle.id, None, display_names
+        return handle.id, None, display_names, False
     try:
         status = await handle.result()
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -995,8 +1031,8 @@ async def _run_backfill_cli(
             f"  Cancel:  gooigi backfills cancel {handle.id}",
             flush=True,
         )
-        return handle.id, None, display_names
-    return handle.id, status.results, display_names
+        return handle.id, None, display_names, True
+    return handle.id, status.results, display_names, False
 
 
 def build_schedule_parser() -> argparse.ArgumentParser:
@@ -1167,6 +1203,52 @@ def build_backfill_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_plan_parser() -> argparse.ArgumentParser:
+    """Build the `argparse.ArgumentParser` for `gooigi plan`."""
+    parser = argparse.ArgumentParser(
+        prog="gooigi plan",
+        description=(
+            "Dry-run a Gooigi task DAG locally (no Temporal required) to inspect "
+            "which tasks would run vs be pruned as ALREADY_DONE."
+        ),
+    )
+    parser.add_argument(
+        "task",
+        type=_parse_task_spec,
+        help="Task to plan in 'module.path:ClassName' format.",
+    )
+    parser.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        type=_parse_param,
+        metavar="KEY=VALUE",
+        help="Task parameter parsed using the task's dataclass field type. Repeatable.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Plan with root task complete() pruning bypassed.",
+    )
+    parser.add_argument(
+        "--force-upstream",
+        action="store_true",
+        help="Plan with complete() pruning bypassed on root and all non-ExternalTask upstream tasks.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Output the execution plan as JSON.",
+    )
+    parser.add_argument(
+        "--no-cwd-import",
+        action="store_true",
+        help="Do not append the current working directory to sys.path.",
+    )
+    return parser
+
+
 def build_root_parser() -> argparse.ArgumentParser:
     """Build the top-level parser exposing all Gooigi CLI commands."""
     parser = argparse.ArgumentParser(
@@ -1183,6 +1265,10 @@ def build_root_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
     sub.add_parser("run", help="Run a Gooigi task (also the default command).")
+    sub.add_parser(
+        "plan",
+        help="Dry-run a task DAG locally and show which tasks would run vs skip.",
+    )
     sub.add_parser("worker", help="Run a Temporal worker polling for Gooigi tasks.")
     sub.add_parser("ui", help="Launch the stateless Gooigi Web UI server.")
     sub.add_parser("runs", help="Inspect, cancel, and re-run DAG workflows.")
@@ -1202,20 +1288,86 @@ def build_root_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _cmd_worker(argv: list[str]) -> int:
-    worker_args = build_worker_parser().parse_args(argv)
+def _validate_execution_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    if args.max_attempts < 1:
+        parser.error("--max-attempts must be >= 1.")
+    if args.timeout_seconds < 1:
+        parser.error("--timeout-seconds must be >= 1.")
+
+
+def _cmd_plan(argv: list[str]) -> int:
+    plan_args = build_plan_parser().parse_args(argv)
+    module_name, class_name = plan_args.task
+    _ensure_cwd_on_path(allow_cwd_import=not plan_args.no_cwd_import)
     try:
-        asyncio.run(_run_worker_cli(worker_args))
-    except (ImportError, AttributeError, TypeError, ValueError) as err:
+        task_cls = _load_task_class(module_name, class_name)
+        try:
+            task = instantiate_task_from_cli_params(task_cls, dict(plan_args.param))
+        except (TypeError, ValueError) as err:
+            raise SystemExit(
+                f"Invalid parameters for {module_name}.{class_name}: {err}"
+            ) from err
+        plan = asyncio.run(
+            aplan_task(
+                task,
+                force=plan_args.force,
+                force_upstream=plan_args.force_upstream,
+            )
+        )
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
+
+    if plan_args.as_json:
+        print(json.dumps(plan.to_dict(), indent=2))
+    else:
+        print(plan.format(color=_should_use_color()))
+    return 0
+
+
+def _cmd_worker(argv: list[str]) -> int:
+    worker_parser = build_worker_parser()
+    worker_args = worker_parser.parse_args(argv)
+    if (
+        worker_args.max_concurrent_activities is not None
+        and worker_args.max_concurrent_activities < 1
+    ):
+        worker_parser.error("--max-concurrent-activities must be >= 1.")
+    if (
+        worker_args.max_concurrent_workflow_tasks is not None
+        and worker_args.max_concurrent_workflow_tasks < 1
+    ):
+        worker_parser.error("--max-concurrent-workflow-tasks must be >= 1.")
+    if worker_args.graceful_shutdown_seconds is not None and (
+        not math.isfinite(worker_args.graceful_shutdown_seconds)
+        or worker_args.graceful_shutdown_seconds < 0
+    ):
+        worker_parser.error(
+            "--graceful-shutdown-seconds must be a non-negative number."
+        )
+    if worker_args.lease_ttl_seconds is not None and not math.isfinite(
+        worker_args.lease_ttl_seconds
+    ):
+        worker_parser.error("--lease-ttl-seconds must be a finite number.")
+    try:
+        asyncio.run(_run_worker_cli(worker_args))
+    except _CLI_HANDLED_ERRORS as err:
+        print(str(err), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 
 def _cmd_ui(argv: list[str]) -> int:
-    ui_args = build_ui_parser().parse_args(argv)
-    if ui_args.no_cwd_import:
-        os.environ["GOOIGI_NO_CWD_IMPORT"] = "1"
+    ui_parser = build_ui_parser()
+    ui_args = ui_parser.parse_args(argv)
+    if not 1 <= ui_args.port <= 65535:
+        ui_parser.error("--port must be between 1 and 65535.")
     try:
         from gooigi.ui import run_ui_server
     except ImportError as err:
@@ -1238,10 +1390,14 @@ def _cmd_ui(argv: list[str]) -> int:
             allowed_modules=ui_args.allowed_modules,
             allowed_hosts=ui_args.allowed_hosts,
             unsafe_allow_all_modules=ui_args.unsafe_allow_all_modules,
+            allow_cwd_import=not ui_args.no_cwd_import,
+            root_path=ui_args.root_path,
         )
-    except (ImportError, AttributeError, TypeError, ValueError) as err:
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 
@@ -1254,9 +1410,11 @@ def _cmd_runs(argv: list[str]) -> int:
 
     try:
         return asyncio.run(_exec())
-    except (ImportError, AttributeError, ValueError, json.JSONDecodeError) as err:
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 def _cmd_backfills(argv: list[str]) -> int:
@@ -1268,9 +1426,11 @@ def _cmd_backfills(argv: list[str]) -> int:
 
     try:
         return asyncio.run(_exec())
-    except (ImportError, AttributeError, ValueError) as err:
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 def _cmd_schedules(argv: list[str]) -> int:
@@ -1282,51 +1442,73 @@ def _cmd_schedules(argv: list[str]) -> int:
 
     try:
         return asyncio.run(_exec())
-    except (ImportError, AttributeError, ValueError) as err:
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 def _cmd_schedule(argv: list[str]) -> int:
     sched_parser = build_schedule_parser()
     sched_args = sched_parser.parse_args(argv)
+    _validate_execution_args(sched_parser, sched_args)
     if not sched_args.cron and sched_args.interval_seconds is None:
         sched_parser.error("Provide at least one of --cron or --interval-seconds.")
-    if sched_args.interval_seconds is not None and sched_args.interval_seconds <= 0:
-        sched_parser.error("--interval-seconds must be > 0.")
+    if sched_args.interval_seconds is not None and (
+        not math.isfinite(sched_args.interval_seconds)
+        or sched_args.interval_seconds <= 0
+    ):
+        sched_parser.error("--interval-seconds must be a finite number > 0.")
     try:
         asyncio.run(_run_schedule_cli(sched_args))
-    except (ImportError, AttributeError, ValueError) as err:
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 
 def _cmd_backfill(argv: list[str]) -> int:
     bf_parser = build_backfill_parser()
     bf_args = bf_parser.parse_args(argv)
+    _validate_execution_args(bf_parser, bf_args)
     if bf_args.step_days is not None and bf_args.step_days < 1:
         bf_parser.error("--step-days must be >= 1.")
-    if bf_args.step_hours is not None and bf_args.step_hours <= 0:
-        bf_parser.error("--step-hours must be > 0.")
-    if bf_args.step_minutes is not None and bf_args.step_minutes <= 0:
-        bf_parser.error("--step-minutes must be > 0.")
+    if bf_args.step_hours is not None and (
+        not math.isfinite(bf_args.step_hours) or bf_args.step_hours <= 0
+    ):
+        bf_parser.error("--step-hours must be a finite number > 0.")
+    if bf_args.step_minutes is not None and (
+        not math.isfinite(bf_args.step_minutes) or bf_args.step_minutes <= 0
+    ):
+        bf_parser.error("--step-minutes must be a finite number > 0.")
     if bf_args.max_concurrency < 1:
         bf_parser.error("--max-concurrency must be >= 1.")
     if bf_args.detach and bf_args.local:
         bf_parser.error("--detach cannot be used with --local.")
     step, is_subdaily = _resolve_backfill_step(bf_args)
     try:
-        _generate_backfill_partitions(
+        partition_values = _generate_backfill_partitions(
             bf_args.start, bf_args.end, step, as_datetime=is_subdaily
         )
-    except ValueError as err:
+    except (ValueError, OverflowError) as err:
         bf_parser.error(str(err))
     try:
-        bf_id, summaries, display_names = asyncio.run(_run_backfill_cli(bf_args))
-    except (ImportError, AttributeError, ValueError) as err:
+        bf_id, summaries, display_names, interrupted = asyncio.run(
+            _run_backfill_cli(bf_args, partition_values=partition_values)
+        )
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except WorkflowFailureError as err:
+        print(f"Backfill failed: {err.cause or err}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    if interrupted:
+        return 130
     if summaries is None:
         if bf_args.detach and bf_id is not None:
             print(
@@ -1349,21 +1531,27 @@ def _cmd_backfill(argv: list[str]) -> int:
 def _cmd_run(argv: list[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _validate_execution_args(parser, args)
+    if not 1 <= args.ui_port <= 65535:
+        parser.error("--ui-port must be between 1 and 65535.")
     if args.ui and not args.local:
         parser.error("--ui requires --local (or run `gooigi ui` standalone).")
     use_color = _should_use_color()
     verbose = bool(getattr(args, "verbose", False))
     try:
         summary = asyncio.run(_run_cli(args))
-    except (ImportError, AttributeError, ValueError) as err:
+    except _CLI_HANDLED_ERRORS as err:
         print(str(err), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
     except WorkflowFailureError as err:
         err_summary = extract_summary_from_error(err)
         if err_summary is not None:
             print(err_summary.format(color=use_color, verbose=verbose))
             return 1
-        raise
+        print(f"Workflow failed: {err.cause or err}", file=sys.stderr)
+        return 1
     if not args.ui:
         print(summary.format(color=use_color, verbose=verbose))
     return 1 if summary.has_failures() else 0
@@ -1371,6 +1559,7 @@ def _cmd_run(argv: list[str]) -> int:
 
 _COMMAND_HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "run": _cmd_run,
+    "plan": _cmd_plan,
     "worker": _cmd_worker,
     "ui": _cmd_ui,
     "runs": _cmd_runs,
@@ -1385,7 +1574,11 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point for the `gooigi` CLI."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
-    if not raw_argv or raw_argv[0] in ("-h", "--help", "--version"):
+    if not raw_argv:
+        build_root_parser().print_help()
+        return 2
+
+    if raw_argv[0] in ("-h", "--help", "--version"):
         build_root_parser().parse_args(raw_argv)
         return 0
 

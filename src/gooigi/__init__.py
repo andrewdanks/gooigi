@@ -11,6 +11,13 @@ from gooigi.models import (
     TaskStatus,
     format_execution_summary,
 )
+from gooigi.plan import (
+    DAGPlan,
+    PlanAction,
+    PlannedTask,
+    aplan_task,
+    plan_task,
+)
 from gooigi.resources import DEFAULT_RESOURCE_MANAGER_ID
 from gooigi.task import (
     AsyncTaskRun,
@@ -52,11 +59,14 @@ __all__ = [
     "AsyncTaskRun",
     "AsyncYields",
     "BackfillStatus",
+    "DAGPlan",
     "DynamicDeps",
     "ExecutionSummary",
     "ExternalTask",
     "FsspecTarget",
     "LocalTarget",
+    "PlanAction",
+    "PlannedTask",
     "RunOptions",
     "Target",
     "Task",
@@ -68,6 +78,7 @@ __all__ = [
     "WrapperTask",
     "Yields",
     "__version__",
+    "aplan_task",
     "arun_local",
     "connect_client",
     "create_worker",
@@ -76,6 +87,7 @@ __all__ = [
     "extract_summary_from_error",
     "format_execution_summary",
     "param",
+    "plan_task",
     "run_backfill",
     "run_local",
     "run_task",

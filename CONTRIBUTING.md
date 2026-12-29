@@ -7,7 +7,7 @@ Thanks for your interest in contributing! This guide covers local setup, code qu
 This project uses [`uv`](https://docs.astral.sh/uv/) for dependency management and Python 3.12+.
 
 ```bash
-uv sync --all-groups
+uv sync --all-groups --extra ui --extra storage
 ```
 
 ## Running Checks Locally

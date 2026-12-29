@@ -24,15 +24,24 @@ Everything needed to define typed `@dataclass(frozen=True)` tasks, dependencies,
         - Yields
         - AsyncYields
 
-### In-Process Testing Runner
+### In-Process Testing & Dry-Run Planning
 
-Fast zero-Temporal execution helpers for unit tests and notebooks.
+Fast zero-Temporal execution and dry-run DAG planning helpers for unit tests, scripts, and notebooks.
 
 ::: gooigi.testing
     options:
       members:
         - run_local
         - arun_local
+
+::: gooigi.plan
+    options:
+      members:
+        - plan_task
+        - aplan_task
+        - DAGPlan
+        - PlannedTask
+        - PlanAction
 
 ## 2. Running, Workers, Schedules & Backfills
 

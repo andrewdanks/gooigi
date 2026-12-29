@@ -1098,8 +1098,10 @@ def test_ui_index_html_theme_filter_counts_and_xss_hardening() -> None:
     css = (static_dir / "app.css").read_text(encoding="utf-8")
     js = (static_dir / "app.js").read_text(encoding="utf-8")
 
-    assert "/static/app.css" in html
-    assert "/static/app.js" in html
+    assert 'href="static/app.css"' in html
+    assert 'src="static/app.js"' in html
+    assert 'href="/static/' not in html
+    assert 'src="/static/' not in html
     assert "<script>" not in html
     assert "<style>" not in html
     assert "onclick=" not in html.lower()

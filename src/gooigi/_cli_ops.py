@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
-from datetime import UTC
 import json
 import os
 import sys
@@ -12,21 +11,29 @@ from typing import Any
 
 from temporalio.client import Client
 
-from gooigi.backfill import BackfillStatus, BackfillWorkflow
 from gooigi.models import ExecutionSummary, TaskOutcome, TaskStatus
-from gooigi.ui.service import WORKFLOW_STATUS_QUERY_MAP, GooigiInspector
+from gooigi.ui.service import GooigiInspector
 
 
-def _should_use_color(stream: object = None) -> bool:
+def should_use_color(stream: object = None) -> bool:
+    """Return `True` when ANSI colors should be emitted to `stream`.
+
+    Honors `NO_COLOR`, `FORCE_COLOR` (ignoring `0`/`false`/`no`), `TERM=dumb`,
+    and TTY detection.
+    """
     if os.environ.get("NO_COLOR"):
         return False
-    if os.environ.get("FORCE_COLOR"):
+    force_val = os.environ.get("FORCE_COLOR", "").strip().lower()
+    if force_val and force_val not in ("0", "false", "no"):
         return True
     if os.environ.get("TERM") == "dumb":
         return False
     target = sys.stdout if stream is None else stream
     is_tty = getattr(target, "isatty", None)
     return bool(callable(is_tty) and is_tty())
+
+
+_should_use_color = should_use_color
 
 
 def _format_inspect_summary(
@@ -138,15 +145,15 @@ def build_runs_parser(
     )
     p_rerun.add_argument(
         "--force",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Bypass is_complete() pruning on the root task.",
+        help="Bypass (or keep) is_complete() pruning on the root task.",
     )
     p_rerun.add_argument(
         "--force-upstream",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Bypass is_complete() pruning on the root task and all non-ExternalTask upstream tasks.",
+        help="Bypass (or keep) is_complete() pruning on the root task and all non-ExternalTask upstream tasks.",
     )
     p_rerun.add_argument(
         "--json",
@@ -226,6 +233,12 @@ def build_schedules_parser(
     p_list = sub.add_parser("list", help="List Temporal Schedules in the namespace.")
     add_connection_args(p_list)
     p_list.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum schedules to return (default: 100, max: 500).",
+    )
+    p_list.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -274,7 +287,10 @@ async def run_runs_cli(args: argparse.Namespace, client: Client) -> int:
         return 0
 
     if action == "inspect":
-        detail = await inspector.get_run_detail(args.workflow_id, run_id=args.run_id)
+        verbose = bool(getattr(args, "verbose", False))
+        detail = await inspector.get_run_detail(
+            args.workflow_id, run_id=args.run_id, verbose=verbose
+        )
         if args.as_json:
             print(json.dumps(detail, indent=2))
             return 0
@@ -282,10 +298,15 @@ async def run_runs_cli(args: argparse.Namespace, client: Client) -> int:
         print(f"Run ID:   {detail['run_id']}")
         print(f"Queue:    {detail['task_queue']}")
         print(f"Summary:  {detail['summary']}")
+        if detail.get("history_truncated"):
+            print(
+                "Note:     Event history was truncated at 10,000 events; "
+                "final summary counts remain authoritative."
+            )
         rendered = _format_inspect_summary(
             detail,
-            color=_should_use_color(),
-            verbose=bool(getattr(args, "verbose", False)),
+            color=should_use_color(),
+            verbose=verbose,
         )
         if rendered:
             print()
@@ -330,39 +351,12 @@ async def run_runs_cli(args: argparse.Namespace, client: Client) -> int:
 
 async def run_backfills_cli(args: argparse.Namespace, client: Client) -> int:
     """Execute a `gooigi backfills <action>` command."""
+    inspector = GooigiInspector(client)
     action: str = args.backfills_command
 
     if action == "list":
         limit = max(1, min(args.limit, 200))
-        clauses = ['WorkflowType = "BackfillWorkflow"']
-        if args.status:
-            mapped = WORKFLOW_STATUS_QUERY_MAP.get(args.status.upper())
-            if mapped is None:
-                valid = ", ".join(sorted(WORKFLOW_STATUS_QUERY_MAP))
-                raise ValueError(
-                    f"Invalid status {args.status!r}. Expected one of: {valid}"
-                )
-            clauses.append(f'ExecutionStatus = "{mapped}"')
-        query = " AND ".join(clauses)
-        entries: list[dict[str, Any]] = []
-        iterator = client.list_workflows(query=query, limit=limit, page_size=limit)
-        async for wf in iterator:
-            start_iso = (
-                wf.start_time.astimezone(UTC).isoformat()
-                if wf.start_time is not None and wf.start_time.tzinfo is not None
-                else (wf.start_time.isoformat() if wf.start_time is not None else None)
-            )
-            entries.append(
-                {
-                    "workflow_id": wf.id,
-                    "run_id": wf.run_id,
-                    "status": wf.status.name if wf.status is not None else "UNKNOWN",
-                    "task_queue": wf.task_queue,
-                    "start_time": start_iso,
-                }
-            )
-            if len(entries) >= limit:
-                break
+        entries = await inspector.list_backfills(limit=limit, status=args.status)
         if args.as_json:
             print(json.dumps(entries, indent=2))
             return 0
@@ -370,66 +364,39 @@ async def run_backfills_cli(args: argparse.Namespace, client: Client) -> int:
             print("No backfills found.")
             return 0
         for item in entries:
+            prog = (
+                f"  {item['completed']}/{item['total']}"
+                if item.get("total") is not None
+                else ""
+            )
             print(
-                f"{item['status']:10s}  {item['workflow_id']}  "
-                f"[{item['task_queue']}]  {item['start_time'] or ''}"
+                f"{item['status']:16s}  {item['workflow_id']}  "
+                f"[{item['task_queue']}]{prog}  {item['start_time'] or ''}"
             )
         return 0
 
-    handle = client.get_workflow_handle(args.workflow_id, run_id=args.run_id)
-    desc = await handle.describe()
-    if desc.workflow_type != "BackfillWorkflow":
-        raise ValueError(
-            f"Workflow {args.workflow_id!r} has type {desc.workflow_type!r}; "
-            "expected 'BackfillWorkflow'."
-        )
-
     if action == "cancel":
-        await handle.cancel()
+        await inspector.cancel_backfill(args.workflow_id, run_id=args.run_id)
         print(f"Cancellation requested for backfill {args.workflow_id!r}.")
         return 0
 
     if action == "inspect":
-        status_name = desc.status.name if desc.status is not None else "UNKNOWN"
-        bf_status: BackfillStatus | None = None
-        if status_name == "RUNNING":
-            bf_status = await handle.query(BackfillWorkflow.get_status)
-        else:
-            try:
-                bf_status = await handle.result()
-            except Exception:
-                bf_status = None
+        detail = await inspector.get_backfill_detail(
+            args.workflow_id, run_id=args.run_id
+        )
         if args.as_json:
-            payload: dict[str, Any] = {
-                "workflow_id": desc.id,
-                "run_id": desc.run_id,
-                "status": status_name,
-                "task_queue": desc.task_queue,
-            }
-            if bf_status is not None:
-                payload.update(
-                    {
-                        "total": bf_status.total,
-                        "completed": bf_status.completed,
-                        "succeeded": bf_status.succeeded,
-                        "failed": bf_status.failed,
-                        "running": bf_status.running,
-                        "pending": bf_status.pending,
-                        "failed_task_ids": list(bf_status.failed_task_ids),
-                    }
-                )
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(detail, indent=2))
             return 0
-        print(f"Backfill: {desc.id} ({status_name})")
-        print(f"Run ID:   {desc.run_id}")
-        print(f"Queue:    {desc.task_queue}")
-        if bf_status is not None:
+        print(f"Backfill: {detail['workflow_id']} ({detail['status']})")
+        print(f"Run ID:   {detail['run_id']}")
+        print(f"Queue:    {detail['task_queue']}")
+        if detail["total"] > 0 or detail["status"] in ("RUNNING", "COMPLETED"):
             print(
-                f"Progress: {bf_status.completed}/{bf_status.total} "
-                f"(succeeded={bf_status.succeeded}, failed={bf_status.failed}, "
-                f"running={bf_status.running}, pending={bf_status.pending})"
+                f"Progress: {detail['completed']}/{detail['total']} "
+                f"(succeeded={detail['succeeded']}, failed={detail['failed']}, "
+                f"running={detail['running']}, pending={detail['pending']})"
             )
-            for tid in bf_status.failed_task_ids:
+            for tid in detail["failed_task_ids"]:
                 print(f"  FAILED: {tid}")
         return 0
 
@@ -438,20 +405,12 @@ async def run_backfills_cli(args: argparse.Namespace, client: Client) -> int:
 
 async def run_schedules_cli(args: argparse.Namespace, client: Client) -> int:
     """Execute a `gooigi schedules <action>` command."""
+    inspector = GooigiInspector(client)
     action: str = args.schedules_command
 
     if action == "list":
-        entries: list[dict[str, Any]] = []
-        iterator = await client.list_schedules()
-        async for entry in iterator:
-            state = entry.schedule.state if entry.schedule is not None else None
-            entries.append(
-                {
-                    "id": entry.id,
-                    "paused": bool(state.paused) if state is not None else False,
-                    "note": state.note if state is not None else None,
-                }
-            )
+        limit = max(1, min(getattr(args, "limit", 100), 500))
+        entries = await inspector.list_schedules(limit=limit)
         if args.as_json:
             print(json.dumps(entries, indent=2))
             return 0
@@ -460,34 +419,31 @@ async def run_schedules_cli(args: argparse.Namespace, client: Client) -> int:
             return 0
         for item in entries:
             status = "PAUSED" if item["paused"] else "ACTIVE"
+            cadence_parts = list(item.get("cron_expressions") or [])
+            for iv in item.get("intervals_seconds") or []:
+                cadence_parts.append(f"every {iv:g}s")
+            cadence = f"  [{', '.join(cadence_parts)}]" if cadence_parts else ""
             suffix = f"  ({item['note']})" if item["note"] else ""
-            print(f"{status:6s}  {item['id']}{suffix}")
+            print(f"{status:6s}  {item['id']}{cadence}{suffix}")
         return 0
 
-    handle = client.get_schedule_handle(args.schedule_id)
     if action == "pause":
-        if args.note is not None:
-            await handle.pause(note=args.note)
-        else:
-            await handle.pause()
+        await inspector.pause_schedule(args.schedule_id, note=args.note)
         print(f"Paused schedule {args.schedule_id!r}.")
         return 0
 
     if action == "unpause":
-        if args.note is not None:
-            await handle.unpause(note=args.note)
-        else:
-            await handle.unpause()
+        await inspector.unpause_schedule(args.schedule_id, note=args.note)
         print(f"Unpaused schedule {args.schedule_id!r}.")
         return 0
 
     if action == "trigger":
-        await handle.trigger()
+        await inspector.trigger_schedule(args.schedule_id)
         print(f"Triggered schedule {args.schedule_id!r}.")
         return 0
 
     if action == "delete":
-        await handle.delete()
+        await inspector.delete_schedule(args.schedule_id)
         print(f"Deleted schedule {args.schedule_id!r}.")
         return 0
 

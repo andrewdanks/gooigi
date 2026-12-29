@@ -263,6 +263,7 @@ async def running_worker_health_server(
     host: str = "127.0.0.1",
     port: int = 8081,
     is_ready: Callable[[], bool] | None = None,
+    not_ready_reason: Callable[[], str | None] | None = None,
 ) -> AsyncIterator[tuple[str, int]]:
     """Serve lightweight HTTP `/healthz` and `/readyz` endpoints for a worker.
 
@@ -315,11 +316,17 @@ async def running_worker_health_server(
                 elif path in ("/healthz", "/health"):
                     status_code, status_text, body = 200, "OK", {"status": "ok"}
                 elif path in ("/readyz", "/ready"):
-                    if is_ready is not None and not is_ready():
+                    reason = (
+                        not_ready_reason() if not_ready_reason is not None else None
+                    )
+                    if reason is not None or (is_ready is not None and not is_ready()):
                         status_code, status_text, body = (
                             503,
                             "Service Unavailable",
-                            {"status": "not_ready", "reason": "shutting_down"},
+                            {
+                                "status": "not_ready",
+                                "reason": reason or "shutting_down",
+                            },
                         )
                     else:
                         healthy = True
@@ -546,15 +553,17 @@ def create_worker(
         or `await worker.run()`.
     """
     resolved_executor = activity_executor
+    owned_executor: ThreadPoolExecutor | None = None
     default_pool_cap = min(32, (os.cpu_count() or 1) + 4)
     if resolved_executor is None and max_concurrent_activities is not None:
         headroom = max(4, min(32, max_concurrent_activities // 2))
         desired_workers = max_concurrent_activities + headroom
         if desired_workers > default_pool_cap:
-            resolved_executor = ThreadPoolExecutor(
+            owned_executor = ThreadPoolExecutor(
                 max_workers=desired_workers,
                 thread_name_prefix=f"gooigi-{task_queue}-",
             )
+            resolved_executor = owned_executor
     activities = GooigiActivities(
         client,
         heartbeat_interval_seconds=heartbeat_interval_seconds,
@@ -588,6 +597,16 @@ def create_worker(
         kwargs["graceful_shutdown_timeout"] = graceful_shutdown_timeout
     worker = Worker(client, **kwargs)
     worker._gooigi_activities = activities  # type: ignore[attr-defined]
+    if owned_executor is not None:
+        orig_shutdown = worker.shutdown
+
+        async def _shutdown_with_executor() -> None:
+            try:
+                await orig_shutdown()
+            finally:
+                owned_executor.shutdown(wait=False, cancel_futures=True)
+
+        worker.shutdown = _shutdown_with_executor  # type: ignore[method-assign]
     return worker
 
 

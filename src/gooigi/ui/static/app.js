@@ -202,15 +202,22 @@ function switchSubTab(sub, { pushUrl = true, persist = true } = {}) {
 }
 
 function updateRunFilterCounts() {
-  const counts = {
-    '': state.runs.length,
-    'RUNNING': 0,
-    'COMPLETED': 0,
-    'FAILED': 0,
-  };
-  for (const r of state.runs) {
-    if (r.status in counts) counts[r.status] += 1;
+  if (!state.runStatusFilter) {
+    const counts = {
+      '': state.runs.length,
+      'RUNNING': 0,
+      'COMPLETED': 0,
+      'FAILED': 0,
+    };
+    for (const r of state.runs) {
+      if (r.status in counts) counts[r.status] += 1;
+    }
+    state._lastFilterCounts = counts;
+  } else {
+    const prev = state._lastFilterCounts || { '': 0, 'RUNNING': 0, 'COMPLETED': 0, 'FAILED': 0 };
+    state._lastFilterCounts = { ...prev, [state.runStatusFilter]: state.runs.length };
   }
+  const counts = state._lastFilterCounts;
   document.querySelectorAll('#statusFilters .chip-count').forEach(el => {
     const key = el.dataset.countFor ?? '';
     el.textContent = String(counts[key] ?? 0);
@@ -225,6 +232,7 @@ function setRunStatusFilter(st, { persist = true, refresh = true } = {}) {
   if (refresh) {
     if (changed) {
       state.runsNextPageToken = null;
+      state.runsPagesLoaded = 1;
       fetchRuns({ append: false });
     } else {
       renderRunsList();
@@ -232,10 +240,21 @@ function setRunStatusFilter(st, { persist = true, refresh = true } = {}) {
   }
 }
 
+function apiUrl(path) {
+  const clean = String(path || '').replace(/^\/+/, '');
+  let basePath = window.location.pathname || '/';
+  if (!basePath.endsWith('/')) {
+    const idx = basePath.lastIndexOf('/');
+    basePath = idx >= 0 ? basePath.slice(0, idx + 1) : '/';
+  }
+  return `${basePath}${clean}`;
+}
+
 async function fetchJson(url, opts) {
   const init = opts ? { ...opts } : {};
   init.headers = { 'X-Gooigi-Request': '1', ...(init.headers || {}) };
-  const resp = await fetch(url, init);
+  const target = /^https?:\/\//i.test(url) ? url : apiUrl(url);
+  const resp = await fetch(target, init);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
   return data;
@@ -253,12 +272,15 @@ function applyReadOnlyUi() {
     const cancelBtn = document.getElementById('cancelRunBtn');
     if (cancelBtn) cancelBtn.style.display = 'none';
   }
+  if (state.view === 'resources' && state.resources?.length) renderResources();
+  else if (state.view === 'backfills' && state.backfills?.length) renderBackfills();
+  else if (state.view === 'schedules' && state.schedules?.length) renderSchedules();
 }
 
 async function fetchHealth() {
   try {
-    const h = await fetchJson('/api/health');
-    document.getElementById('versionTag').textContent = `v${h.version}`;
+    const h = await fetchJson('/api/ready');
+    if (h.version) document.getElementById('versionTag').textContent = `v${h.version}`;
     state.readOnly = Boolean(h.read_only);
     applyReadOnlyUi();
     document.getElementById('connDot').classList.remove('err');
@@ -266,6 +288,12 @@ async function fetchHealth() {
   } catch (err) {
     document.getElementById('connDot').classList.add('err');
     document.getElementById('connText').textContent = 'disconnected';
+    try {
+      const liveness = await fetchJson('/api/health');
+      if (liveness.version) document.getElementById('versionTag').textContent = `v${liveness.version}`;
+      state.readOnly = Boolean(liveness.read_only);
+      applyReadOnlyUi();
+    } catch (_) {}
   }
 }
 
@@ -280,8 +308,9 @@ async function fetchRuns({ append = false } = {}) {
     }
     const data = await fetchJson(`/api/runs?${q}`);
     const fetched = data.runs || [];
-    state.runsNextPageToken = data.next_page_token || null;
     if (append) {
+      state.runsNextPageToken = data.next_page_token || null;
+      state.runsPagesLoaded = (state.runsPagesLoaded || 1) + 1;
       const seen = new Set(state.runs.map(r => `${r.workflow_id}::${r.run_id || ''}`));
       for (const item of fetched) {
         const key = `${item.workflow_id}::${item.run_id || ''}`;
@@ -290,7 +319,14 @@ async function fetchRuns({ append = false } = {}) {
           seen.add(key);
         }
       }
+    } else if ((state.runsPagesLoaded || 1) > 1 && state.runs.length > fetched.length) {
+      // Preserve previously loaded additional pages while refreshing page 1
+      const freshKeys = new Set(fetched.map(r => `${r.workflow_id}::${r.run_id || ''}`));
+      const tail = state.runs.filter(r => !freshKeys.has(`${r.workflow_id}::${r.run_id || ''}`));
+      state.runs = [...fetched, ...tail];
     } else {
+      state.runsNextPageToken = data.next_page_token || null;
+      state.runsPagesLoaded = 1;
       state.runs = fetched;
     }
     updateRunFilterCounts();
@@ -303,7 +339,7 @@ async function fetchRuns({ append = false } = {}) {
     const visible = state.runStatusFilter
       ? state.runs.filter(r => r.status === state.runStatusFilter)
       : state.runs;
-    if (!state.selectedWorkflowId && visible.length > 0) {
+    if (state.view === 'runs' && !state.selectedWorkflowId && visible.length > 0) {
       const firstRunning = visible.find(r => r.status === 'RUNNING') || visible[0];
       await selectRun(firstRunning.workflow_id, firstRunning.run_id, null, { pushUrl: false });
     } else {
@@ -486,54 +522,53 @@ function renderRunsList() {
 
   if (state.runsGroupBy === 'flat') {
     container.innerHTML = filtered.map(r => renderRunRow(r, { compact: false })).join('');
-    return;
+  } else {
+    // Group by task family, preserving most-recent ordering
+    const groups = new Map();
+    filtered.forEach(r => {
+      const fam = r.task_family || r.summary || r.workflow_id;
+      if (!groups.has(fam)) groups.set(fam, []);
+      groups.get(fam).push(r);
+    });
+
+    const sortedFamilies = [...groups.entries()].sort(([, a], [, b]) => {
+      const aRun = a.some(x => x.status === 'RUNNING') ? 1 : 0;
+      const bRun = b.some(x => x.status === 'RUNNING') ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      return 0; // preserve Temporal Visibility recency order
+    });
+
+    container.innerHTML = sortedFamilies.map(([fam, items]) => {
+      const hasSelected = items.some(
+        r => r.workflow_id === state.selectedWorkflowId && (!state.selectedRunId || r.run_id === state.selectedRunId)
+      );
+      const runningN = items.filter(r => r.status === 'RUNNING').length;
+      const okN = items.filter(r => r.status === 'COMPLETED').length;
+      const failN = items.filter(r => r.status === 'FAILED').length;
+      const isCollapsed = !needle && !hasSelected && runningN === 0 && state.collapsedFamilies.has(fam);
+
+      const badges = [];
+      if (runningN > 0) badges.push(`<span class="fcount fcount-run">${runningN} live</span>`);
+      if (okN > 0) badges.push(`<span class="fcount fcount-ok">${okN}</span>`);
+      if (failN > 0) badges.push(`<span class="fcount fcount-fail">${failN}</span>`);
+      if (!badges.length) badges.push(`<span class="fcount fcount-total">${items.length}</span>`);
+
+      return `
+        <div class="family-group">
+          <div class="family-header" data-family="${esc(fam)}">
+            <span class="family-header-left">
+              <span class="family-chevron">${isCollapsed ? '▸' : '▾'}</span>
+              <span class="family-name" title="${esc(fam)}">${esc(fam)}</span>
+            </span>
+            <span class="family-counts">${badges.join('')}</span>
+          </div>
+          <div class="family-items ${isCollapsed ? 'collapsed' : ''}">
+            ${items.map(r => renderRunRow(r, { compact: true })).join('')}
+          </div>
+        </div>
+      `;
+    }).join('');
   }
-
-  // Group by task family, preserving most-recent ordering
-  const groups = new Map();
-  filtered.forEach(r => {
-    const fam = r.task_family || r.summary || r.workflow_id;
-    if (!groups.has(fam)) groups.set(fam, []);
-    groups.get(fam).push(r);
-  });
-
-  const sortedFamilies = [...groups.entries()].sort(([, a], [, b]) => {
-    const aRun = a.some(x => x.status === 'RUNNING') ? 1 : 0;
-    const bRun = b.some(x => x.status === 'RUNNING') ? 1 : 0;
-    if (aRun !== bRun) return bRun - aRun;
-    return 0; // preserve Temporal Visibility recency order
-  });
-
-  container.innerHTML = sortedFamilies.map(([fam, items]) => {
-    const hasSelected = items.some(
-      r => r.workflow_id === state.selectedWorkflowId && (!state.selectedRunId || r.run_id === state.selectedRunId)
-    );
-    const runningN = items.filter(r => r.status === 'RUNNING').length;
-    const okN = items.filter(r => r.status === 'COMPLETED').length;
-    const failN = items.filter(r => r.status === 'FAILED').length;
-    const isCollapsed = !needle && !hasSelected && runningN === 0 && state.collapsedFamilies.has(fam);
-
-    const badges = [];
-    if (runningN > 0) badges.push(`<span class="fcount fcount-run">${runningN} live</span>`);
-    if (okN > 0) badges.push(`<span class="fcount fcount-ok">${okN}</span>`);
-    if (failN > 0) badges.push(`<span class="fcount fcount-fail">${failN}</span>`);
-    if (!badges.length) badges.push(`<span class="fcount fcount-total">${items.length}</span>`);
-
-    return `
-      <div class="family-group">
-        <div class="family-header" data-family="${esc(fam)}">
-          <span class="family-header-left">
-            <span class="family-chevron">${isCollapsed ? '▸' : '▾'}</span>
-            <span class="family-name" title="${esc(fam)}">${esc(fam)}</span>
-          </span>
-          <span class="family-counts">${badges.join('')}</span>
-        </div>
-        <div class="family-items ${isCollapsed ? 'collapsed' : ''}">
-          ${items.map(r => renderRunRow(r, { compact: true })).join('')}
-        </div>
-      </div>
-    `;
-  }).join('');
   if (state.runsNextPageToken) {
     const moreWrap = document.createElement('div');
     moreWrap.style.cssText = 'padding:10px; text-align:center;';
@@ -579,7 +614,7 @@ async function fetchSelectedRun(autoFit = false, force = false) {
     if (state.summaryVerbose) qp.set('verbose', '1');
     const detail = await fetchJson(`/api/runs/detail?${qp}`);
     if (seq !== state.detailReqSeq) return;
-    if (detail.status && detail.status !== 'RUNNING') {
+    if (detail.status && detail.status !== 'RUNNING' && detail.query_source !== 'unavailable') {
       state.closedCache.set(cacheKey, detail);
       if (state.closedCache.size > 100) {
         const oldest = state.closedCache.keys().next().value;
@@ -1525,7 +1560,7 @@ function renderTaskTable() {
       `;
     }
 
-    const resEntries = Object.entries(n.resources || {}).map(([k, v]) => `<span class="mini-tag">${esc(k)}:${v}</span>`).join(' ');
+    const resEntries = Object.entries(n.resources || {}).map(([k, v]) => `<span class="mini-tag">${esc(k)}:${esc(v)}</span>`).join(' ');
 
     return `
       <tr class="${n.task_id === state.selectedTaskId ? 'selected' : ''}" data-task-id="${esc(n.task_id)}">
@@ -1755,7 +1790,11 @@ function renderInspector() {
     `;
   }
 
-  document.getElementById('inspBody').innerHTML = html;
+  const inspBodyEl = document.getElementById('inspBody');
+  if (inspBodyEl && state._lastInspHtml !== html) {
+    inspBodyEl.innerHTML = html;
+    state._lastInspHtml = html;
+  }
 }
 
 /* ---------------- BACKFILLS VIEW ---------------- */
@@ -2014,7 +2053,7 @@ function renderResources() {
       <tr ${l.workflow_id ? `data-jump-wf="${esc(l.workflow_id)}" data-jump-task="${esc(l.task_id)}"` : ''}>
         <td style="font-family:var(--mono); font-size:11.5px;">${esc(l.task_id)}</td>
         <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${esc(l.workflow_id || '—')}</td>
-        <td>${Object.entries(l.resources || {}).map(([k,v]) => `<span class="mini-tag">${esc(k)}:${v}</span>`).join(' ')}</td>
+        <td>${Object.entries(l.resources || {}).map(([k,v]) => `<span class="mini-tag">${esc(k)}:${esc(v)}</span>`).join(' ')}</td>
         <td style="text-align:right;">${l.workflow_id ? `<span style="color:var(--accent); font-weight:500;">Inspect DAG →</span>` : ''}</td>
       </tr>
     `).join('');
@@ -2023,7 +2062,7 @@ function renderResources() {
       <tr ${w.workflow_id ? `data-jump-wf="${esc(w.workflow_id)}" data-jump-task="${esc(w.task_id)}"` : ''}>
         <td style="font-family:var(--mono); font-size:11.5px;">${esc(w.task_id)}</td>
         <td style="font-family:var(--mono); font-size:11.5px; color:var(--text-muted);">${esc(w.workflow_id || '—')}</td>
-        <td>${Object.entries(w.resources || {}).map(([k,v]) => `<span class="mini-tag wait">⏳ ${esc(k)}:${v}</span>`).join(' ')}</td>
+        <td>${Object.entries(w.resources || {}).map(([k,v]) => `<span class="mini-tag wait">⏳ ${esc(k)}:${esc(v)}</span>`).join(' ')}</td>
         <td style="text-align:right;">${w.workflow_id ? `<span style="color:var(--accent); font-weight:500;">Inspect DAG →</span>` : ''}</td>
       </tr>
     `).join('');
@@ -2155,26 +2194,37 @@ async function saveCapacity() {
 
 /* ---------------- POLLING LOOP ---------------- */
 async function refreshAll(manual = false) {
-  const isRunningSelected = !state.runDetail || state.runDetail.status === 'RUNNING';
-  const hasRunningAny = state.runs.some(r => r.status === 'RUNNING');
-  const shouldFetchResources = manual || state.view === 'resources' || hasRunningAny || !state._resLoaded;
-  const shouldFetchBackfills = manual || state.view === 'backfills' || !state._bfLoaded;
-  const shouldFetchSchedules = manual || state.view === 'schedules' || !state._schedLoaded;
-  if (shouldFetchResources) state._resLoaded = true;
-  if (shouldFetchBackfills) state._bfLoaded = true;
-  if (shouldFetchSchedules) state._schedLoaded = true;
+  if (state._refreshInFlight && !manual) return;
+  state._refreshInFlight = true;
+  try {
+    const isRunningSelected = !state.runDetail || state.runDetail.status === 'RUNNING';
+    const hasRunningAny = state.runs.some(r => r.status === 'RUNNING');
+    const shouldFetchResources = manual || state.view === 'resources' || hasRunningAny || !state._resLoaded;
+    const shouldFetchBackfills = manual || state.view === 'backfills' || !state._bfLoaded;
+    const shouldFetchSchedules = manual || state.view === 'schedules' || !state._schedLoaded;
+    if (shouldFetchResources) state._resLoaded = true;
+    if (shouldFetchBackfills) state._bfLoaded = true;
+    if (shouldFetchSchedules) state._schedLoaded = true;
 
-  await Promise.all([
-    fetchHealth(),
-    fetchRuns(),
-    shouldFetchResources ? fetchResources() : Promise.resolve(),
-    shouldFetchBackfills ? fetchBackfills() : Promise.resolve(),
-    shouldFetchSchedules ? fetchSchedules() : Promise.resolve(),
-    state.selectedWorkflowId && (manual || isRunningSelected)
-      ? fetchSelectedRun(false, manual)
-      : Promise.resolve(),
-  ]);
-  if (manual) showToast('Refreshed');
+    if (!state._healthLoaded) {
+      await fetchHealth();
+      state._healthLoaded = true;
+    }
+
+    await Promise.all([
+      state._healthLoaded ? fetchHealth() : Promise.resolve(),
+      fetchRuns(),
+      shouldFetchResources ? fetchResources() : Promise.resolve(),
+      shouldFetchBackfills ? fetchBackfills() : Promise.resolve(),
+      shouldFetchSchedules ? fetchSchedules() : Promise.resolve(),
+      state.selectedWorkflowId && (manual || isRunningSelected)
+        ? fetchSelectedRun(false, manual)
+        : Promise.resolve(),
+    ]);
+    if (manual) showToast('Refreshed');
+  } finally {
+    state._refreshInFlight = false;
+  }
 }
 
 function updatePollInterval({ persist = true } = {}) {

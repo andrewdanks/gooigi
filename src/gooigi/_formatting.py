@@ -36,16 +36,6 @@ def bound_execution_summary(
     failed tasks first). Normal summaries are returned untouched.
     """
     outcomes = summary.outcomes
-    num_errors = sum(1 for o in outcomes.values() if o.error)
-    per_err_cap = (
-        max(80, max_error_chars_total // num_errors) if num_errors > 0 else 4096
-    )
-    needs_error_trim = any(
-        o.error and len(o.error) > per_err_cap for o in outcomes.values()
-    )
-    if len(outcomes) <= max_outcomes and not needs_error_trim:
-        return summary
-
     items = list(outcomes.items())
     if len(items) > max_outcomes:
         items.sort(
@@ -60,6 +50,14 @@ def bound_execution_summary(
             )
         )
         items = items[:max_outcomes]
+
+    num_errors = sum(1 for _, o in items if o.error)
+    per_err_cap = (
+        max(80, max_error_chars_total // num_errors) if num_errors > 0 else 4096
+    )
+    needs_error_trim = any(o.error and len(o.error) > per_err_cap for _, o in items)
+    if len(outcomes) <= max_outcomes and not needs_error_trim:
+        return summary
 
     return ExecutionSummary(
         root_task_id=summary.root_task_id,
@@ -79,14 +77,19 @@ def bound_execution_summary(
     )
 
 
+_MAX_FAILURE_CHAIN_DEPTH = 32
+
+
 def format_failure_traceback(failure: Any) -> str | None:
     """Format the Python stack trace chain from a Temporal protobuf ``Failure``."""
     if failure is None:
         return None
     chain: list[Any] = []
     cur = failure
-    while cur is not None and (cur.message or cur.stack_trace):
+    depth = 0
+    while cur is not None and depth < _MAX_FAILURE_CHAIN_DEPTH:
         chain.append(cur)
+        depth += 1
         cur = cur.cause if cur.HasField("cause") else None
     if not any(item.stack_trace for item in chain):
         return None
@@ -109,7 +112,15 @@ def format_failure_traceback(failure: Any) -> str | None:
             sections.append(
                 f"Traceback (most recent call last):\n{item.stack_trace.rstrip()}\n{header}"
             )
-    return "\n\nCaused by:\n".join(sections) if sections else None
+        elif header:
+            sections.append(header)
+    return (
+        "\n\nThe above exception was the direct cause of the following exception:\n\n".join(
+            sections
+        )
+        if sections
+        else None
+    )
 
 
 def coerce_execution_summary(raw: Any) -> ExecutionSummary:
@@ -117,19 +128,40 @@ def coerce_execution_summary(raw: Any) -> ExecutionSummary:
     if isinstance(raw, ExecutionSummary):
         return raw
     if isinstance(raw, Mapping):
-        outcomes = {
-            tid: TaskOutcome(
-                task_id=item["task_id"],
-                status=TaskStatus(item["status"]),
+        raw_outcomes = raw.get("outcomes")
+        if raw_outcomes is None:
+            raw_outcomes = {}
+        if not isinstance(raw_outcomes, Mapping):
+            raise TypeError(
+                f"Unexpected ExecutionSummary outcomes type: {type(raw_outcomes).__name__}"
+            )
+        outcomes: dict[str, TaskOutcome] = {}
+        for tid, item in raw_outcomes.items():
+            if isinstance(item, TaskOutcome):
+                outcomes[str(tid)] = item
+                continue
+            if not isinstance(item, Mapping):
+                raise TypeError(
+                    f"Unexpected TaskOutcome payload type for {tid!r}: {type(item).__name__}"
+                )
+            try:
+                task_id_val = item["task_id"]
+                status_val = TaskStatus(item["status"])
+            except (KeyError, ValueError) as err:
+                raise TypeError(
+                    f"Invalid TaskOutcome payload for {tid!r}: {err}"
+                ) from err
+            outcomes[str(tid)] = TaskOutcome(
+                task_id=str(task_id_val),
+                status=status_val,
                 error=item.get("error"),
                 label=item.get("label"),
                 started_at=item.get("started_at"),
                 finished_at=item.get("finished_at"),
             )
-            for tid, item in raw.get("outcomes", {}).items()
-        }
+        root_tid = raw.get("root_task_id")
         return ExecutionSummary(
-            root_task_id=raw.get("root_task_id", ""),
+            root_task_id=str(root_tid) if root_tid is not None else "",
             outcomes=outcomes,
             started_at=raw.get("started_at"),
             finished_at=raw.get("finished_at"),
@@ -148,6 +180,16 @@ def format_dag_static_details(spec: TaskSpec, resource_manager_id: str | None) -
         f"**Root task:** `{spec.task_id()}`\n\n"
         f"**Resource manager:** `{resource_manager_id or 'none'}`"
     )
+
+
+def _escape_md_inline(text: str) -> str:
+    return (
+        text.replace("`", "'").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    )
+
+
+_MAX_DETAILS_CELL_ERROR_CHARS = 200
+_MAX_CURRENT_DETAILS_TOTAL_CHARS = 20_000
 
 
 def format_dag_current_details(
@@ -179,8 +221,9 @@ def format_dag_current_details(
             remaining = total_tasks - shown
             lines.append(f"| _…and {remaining} more tasks_ | | |")
             break
-        label = labels.get(tid, tid)
-        err = (outcome.error or "").replace("|", "\\|").replace("\n", " ")
+        label = _escape_md_inline(labels.get(tid, tid))
+        raw_err = truncate_text(outcome.error, _MAX_DETAILS_CELL_ERROR_CHARS) or ""
+        err = _escape_md_inline(raw_err)
         lines.append(f"| `{label}` | `{outcome.status.value}` | {err} |")
 
     if edges:
@@ -194,12 +237,15 @@ def format_dag_current_details(
                     "_…additional edges omitted; use Gooigi UI for full graph._"
                 )
                 break
-            p_label = labels.get(parent_id, parent_id)
-            dep_labels = ", ".join(f"`{labels.get(d, d)}`" for d in sorted(deps))
+            p_label = _escape_md_inline(labels.get(parent_id, parent_id))
+            dep_labels = ", ".join(
+                f"`{_escape_md_inline(labels.get(d, d))}`" for d in sorted(deps)
+            )
             lines.append(f"- `{p_label}` -> {dep_labels}")
             edge_lines += 1
 
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    return truncate_text(rendered, _MAX_CURRENT_DETAILS_TOTAL_CHARS) or rendered
 
 
 def format_resource_manager_static_summary(capacity: Mapping[str, int]) -> str:
@@ -234,10 +280,16 @@ def format_resource_pool_current_details(
         "| Resource | Used | Capacity | Waiting |",
         "|---|---:|---:|---:|",
     ]
-    for name, cap in sorted(capacity.items()):
+    pool_names: set[str] = set(capacity)
+    for lease in leases.values():
+        pool_names.update(lease)
+    for req in waiters.values():
+        pool_names.update(req)
+    for name in sorted(pool_names):
+        cap = capacity.get(name, 0)
         used = sum(lease.get(name, 0) for lease in leases.values())
         waiting = sum(1 for req in waiters.values() if req.get(name, 0) > 0)
-        lines.append(f"| `{name}` | {used} | {cap} | {waiting} |")
+        lines.append(f"| `{_escape_md_inline(name)}` | {used} | {cap} | {waiting} |")
     if leases:
         total_leases = len(leases)
         lines.extend(["", f"### Active Leases ({total_leases})", ""])

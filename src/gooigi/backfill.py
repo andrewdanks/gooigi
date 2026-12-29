@@ -328,6 +328,8 @@ class BackfillWorkflow:
                             id_reuse_policy=(
                                 WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY
                                 if config.deduplicate
+                                and not config.force
+                                and not config.force_upstream
                                 else WorkflowIDReusePolicy.ALLOW_DUPLICATE
                             ),
                         )

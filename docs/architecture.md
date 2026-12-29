@@ -92,7 +92,7 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - **Atomic multi-resource acquisition**: Requesting `{"postgres": 2, "gpu": 1}` acquires all units atomically or waits — preventing multi-resource deadlocks.
 - **FIFO fairness**: Waiters are tracked in an ordered per-resource queue so a continuous stream of small 1-unit requests cannot starve a waiting multi-unit request.
 - **Fenced lease TTLs & renewal**: Leases carry a configurable `lease_ttl_seconds` (default `3600s`) and are periodically renewed via the `renew_lease` update. If a lease expires or is revoked while a task is running, `DAGWorkflow` cancels and fails the running activity with `ResourceLeaseLost` rather than allowing overlap (long-running synchronous `run()` loops should poll `self.is_cancelled()` to abort promptly). Even if a DAG workflow is hard-terminated, expired leases are automatically reaped so capacity cannot leak permanently.
-- **Safe Continue-As-New under contention**: When history crosses `continue_as_new_threshold`, pending `acquire` handlers yield `False` cleanly so `workflow.all_handlers_finished()` can complete without deadlocking; the `acquire_resources` activity transparently retries against the rotated run.
+- **Safe Continue-As-New under contention**: `ResourceManagerWorkflow` uses a synchronous, non-blocking `try_acquire` Update paired with read-only `check_lease` Query polling (zero in-flight update slots held open), persisting active leases, FIFO waiter order, and failure tombstones cleanly across Continue-As-New generations.
 - **Throughput ceiling**: Because a single Entity Workflow processes updates sequentially, very high acquisition rates (> tens of leases/sec) should shard pools into separate `ResourceManagerWorkflow` IDs (e.g., `rm-warehouse`, `rm-gpu`).
 
 ### 6. Durable Backfills
@@ -100,7 +100,7 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 - `run_backfill()` and `start_backfill_workflow()` (plus `gooigi backfill`) orchestrate partition DAGs inside a server-side `BackfillWorkflow` executing child `DAGWorkflow` runs with bounded concurrency (`asyncio.Semaphore`).
 - Because orchestration runs inside Temporal, disconnecting a CLI client or pressing `Ctrl+C` does **not** cancel or corrupt the backfill. Use `gooigi backfill --detach` to return immediately, `gooigi backfills list/inspect` or the **Backfills** tab in `gooigi ui` to monitor progress, and `gooigi backfills cancel` to cancel active child DAGs cleanly (`ParentClosePolicy.REQUEST_CANCEL`).
 - Duplicate `task_id()` entries are deduplicated before scheduling, and child failures are isolated in `BackfillStatus.results` so sibling partitions finish normally (re-running with `deduplicate=True` skips already-completed partitions as `ALREADY_DONE` and retries only failed ones).
-- **Scale note**: Because `BackfillWorkflow` tracks all partition specs and summaries in a single workflow execution, keep individual backfills under ~1,000–2,000 partitions (split multi-year hourly backfills into monthly or quarterly `BackfillWorkflow` runs).
+- **Scale note**: `BackfillWorkflow` rotates automatically via Continue-As-New every `continue_as_new_batch_size` (default `500`) partitions and compacts `BackfillStatus.results` past 2,000 outcomes. Keep individual backfills under ~2,000–3,000 partitions to stay safely below Temporal's 2 MB payload limit on `BackfillInput` / `BackfillStatus`.
 
 ### 7. Target Versioning
 

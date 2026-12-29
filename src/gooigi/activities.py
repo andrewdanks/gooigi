@@ -13,8 +13,11 @@ import contextlib
 import contextvars
 from datetime import timedelta
 import functools
+import importlib
 import inspect
 import logging
+import os
+import random
 import threading
 import time
 from typing import Any
@@ -32,7 +35,11 @@ from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
 from gooigi._formatting import coerce_execution_summary
-from gooigi.codec import apply_task_config_override, is_module_allowed
+from gooigi.codec import (
+    apply_task_config_override,
+    instantiate_task_class,
+    is_module_allowed,
+)
 from gooigi.models import ExecutionSummary, RunResult, TaskOutcome, TaskStatus
 from gooigi.spec import TaskSpec
 from gooigi.task import (
@@ -204,11 +211,18 @@ async def _drive_sync_generator(
     read_status: ProgressReaderCallback,
     *,
     executor: Executor | None = None,
+    zombie_tracker: _ZombieThreadTracker | None = None,
 ) -> RunResult:
     try:
         send_value: Any = None
         while True:
-            yielded = await _run_sync(executor, _advance_generator, gen, send_value)
+            yielded = await _run_sync(
+                executor,
+                _advance_generator,
+                gen,
+                send_value,
+                zombie_tracker=zombie_tracker,
+            )
             if yielded is _GENERATOR_EXHAUSTED:
                 return RunResult(done=True)
             should_continue, payload = _evaluate_yielded_wave(
@@ -389,10 +403,16 @@ class GooigiActivities:
         return self._zombies.count
 
     def is_thread_pool_saturated(self) -> bool:
-        """Return ``True`` when leaked zombie sync threads fill the configured executor."""
-        max_workers = getattr(self._executor, "_max_workers", None)
+        """Return ``True`` when leaked zombie sync threads fill the worker executor."""
+        executor = self._executor
+        if executor is None:
+            with contextlib.suppress(RuntimeError):
+                executor = getattr(
+                    asyncio.get_running_loop(), "_default_executor", None
+                )
+        max_workers = getattr(executor, "_max_workers", None)
         if not isinstance(max_workers, int) or max_workers <= 0:
-            return False
+            max_workers = min(32, (os.cpu_count() or 1) + 4)
         return self._zombies.count >= max_workers
 
     def _record_run_metrics(
@@ -467,7 +487,11 @@ class GooigiActivities:
             return await _drive_async_generator(result, resolved_set, read_progress)
         if inspect.isgenerator(result):
             return await _drive_sync_generator(
-                result, resolved_set, read_progress, executor=self._executor
+                result,
+                resolved_set,
+                read_progress,
+                executor=self._executor,
+                zombie_tracker=self._zombies,
             )
         return RunResult(done=True)
 
@@ -506,7 +530,13 @@ class GooigiActivities:
     ) -> TaskSpec:
         """Hydrate a remote `TaskSpec` on the worker with real class `TaskConfig` and field metadata."""
         self._ensure_module_allowed(spec)
-        task = await _run_sync(self._executor, spec.instantiate)
+
+        def _hydrate() -> Task:
+            mod = importlib.import_module(spec.module)
+            task_cls = getattr(mod, spec.class_name)
+            return instantiate_task_class(task_cls, spec.params, config=None)
+
+        task = await _run_sync(self._executor, _hydrate)
         resolved = TaskSpec.from_task(task)
         if config_override:
             resolved = TaskSpec(
@@ -942,16 +972,28 @@ class GooigiActivities:
                     ttl = None
 
                 # Queued in ResourceManagerWorkflow FIFO queue: poll read-only
-                # check_lease query (zero history events, zero in-flight updates).
+                # check_lease query (zero history events, zero in-flight updates)
+                # with exponential backoff and jitter to avoid query storms on
+                # long waits.
                 poll_delay = 0.05
-                refresh_interval = (
-                    min(120.0, max(15.0, ttl / 3.0)) if ttl and ttl > 0 else 120.0
+                refresh_interval: float | None = (
+                    min(600.0, max(20.0, max(60.0, ttl) / 2.0))
+                    if ttl and ttl > 0
+                    else None
                 )
                 last_refresh = time.monotonic()
                 while True:
-                    await asyncio.sleep(poll_delay)
-                    poll_delay = min(0.25, poll_delay * 1.5)
-                    if time.monotonic() - last_refresh >= refresh_interval:
+                    sleep_for = (
+                        poll_delay * random.uniform(0.85, 1.15)
+                        if poll_delay >= 0.2
+                        else poll_delay
+                    )
+                    await asyncio.sleep(sleep_for)
+                    poll_delay = min(2.0, poll_delay * 1.5)
+                    if (
+                        refresh_interval is not None
+                        and time.monotonic() - last_refresh >= refresh_interval
+                    ):
                         break
                     q_handle = self.client.get_workflow_handle(resource_manager_id)
                     try:

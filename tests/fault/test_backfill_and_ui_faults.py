@@ -405,7 +405,7 @@ async def test_ui_inspector_survives_transient_query_timeouts_by_falling_back_to
                 "simulated query timeout", RPCStatusCode.DEADLINE_EXCEEDED, b""
             )
 
-        h.query = _boom_query  # type: ignore[assignment]
+        h.query = _boom_query  # type: ignore[method-assign]
         return h
 
     async with (

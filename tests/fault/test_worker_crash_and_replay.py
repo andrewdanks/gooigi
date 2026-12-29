@@ -53,7 +53,8 @@ class _CheckpointCrashTask(Task):
         st = _CRASH_STATE[self.run_key]
         ckpt = self.get_last_checkpoint()
         if ckpt is None:
-            st["phase1_runs"] = int(st.get("phase1_runs", 0)) + 1  # type: ignore[arg-type]
+            prev_runs = st.get("phase1_runs", 0)
+            st["phase1_runs"] = (prev_runs if isinstance(prev_runs, int) else 0) + 1
             self.set_checkpoint({"phase": 1, "token": "abc-123"})
             # Wait briefly so heartbeat flushes to Temporal server before worker crash
             time.sleep(0.35)
@@ -114,7 +115,8 @@ class _DynamicParentCrashable(Task):
         st = _CRASH_STATE[self.run_key]
         plan = self.get_last_checkpoint()
         if plan is None:
-            st["plan_runs"] = int(st.get("plan_runs", 0)) + 1  # type: ignore[arg-type]
+            prev_plans = st.get("plan_runs", 0)
+            st["plan_runs"] = (prev_plans if isinstance(prev_plans, int) else 0) + 1
             plan = ["a", "b"]
             self.set_checkpoint(plan)
         outs = yield [

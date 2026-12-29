@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from starlette.applications import Starlette
+    from starlette.middleware import Middleware
     from temporalio.client import Client, TLSConfig
     from temporalio.converter import DataConverter
 
@@ -41,6 +42,7 @@ def create_ui_app(
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
     allowed_hosts: Sequence[str] | None = None,
+    middleware: Sequence[Middleware] = (),
 ) -> Starlette:
     """Create the Gooigi Starlette ASGI application backed by an existing `Client`.
 
@@ -48,11 +50,15 @@ def create_ui_app(
         client: Connected Temporal `Client`.
         target_host: Display label for the connected Temporal server.
         read_only: If `True`, disable mutating endpoints (cancel, rerun,
-            trigger, resource capacity updates).
+            trigger, resource capacity updates, schedule mutations, and task
+            inspection).
         allowed_modules: Optional module prefix allowlist restricting local
-            imports in `/api/tasks/inspect` and `/api/runs/trigger`.
+            imports in `/api/tasks/inspect`, `/api/runs/trigger`, and
+            `/api/runs/rerun`.
         allowed_hosts: Optional HTTP `Host` header allowlist for DNS rebinding
-            protection (`TrustedHostMiddleware`).
+            protection.
+        middleware: Optional sequence of Starlette `Middleware` (e.g., auth or
+            audit middleware) added to the ASGI app.
 
     Returns:
         A configured `starlette.applications.Starlette` ASGI application.
@@ -64,6 +70,7 @@ def create_ui_app(
         read_only=read_only,
         allowed_modules=allowed_modules,
         allowed_hosts=allowed_hosts,
+        middleware=middleware,
     )
     return app
 
@@ -85,34 +92,10 @@ def run_ui_server(
     allowed_modules: Sequence[str] | None = None,
     allowed_hosts: Sequence[str] | None = None,
     unsafe_allow_all_modules: bool = False,
+    allow_cwd_import: bool = True,
+    root_path: str = "",
 ) -> None:
-    """Launch the standalone Gooigi Web UI server (blocking via Uvicorn).
-
-    Args:
-        target_host: Temporal frontend `host:port` (default `$TEMPORAL_ADDRESS`
-            or `"localhost:7233"`).
-        namespace: Temporal namespace (default `$TEMPORAL_NAMESPACE` or `"default"`).
-        api_key: Temporal Cloud API key (default `$TEMPORAL_API_KEY`).
-        tls: `True`/`False` or an explicit `TLSConfig`.
-        tls_client_cert: Path to client certificate PEM for mTLS.
-        tls_client_key: Path to client private key PEM for mTLS.
-        tls_server_root_ca: Path to server root CA PEM.
-        data_converter: Optional custom Temporal `DataConverter` instance or
-            `module.path:attr` import path.
-        host: Interface to bind the HTTP server to (default `"127.0.0.1"`).
-        port: Port to bind the HTTP server to (default `8082`).
-        open_browser: If `True`, open the UI URL in the default web browser.
-        read_only: Disable all mutating UI endpoints.
-        allowed_modules: Module prefix allowlist for task inspection/triggering.
-        allowed_hosts: Allowed HTTP `Host` headers for DNS rebinding protection.
-        unsafe_allow_all_modules: Explicitly permit binding to a non-loopback
-            `host` without `read_only=True` or `allowed_modules`.
-
-    Raises:
-        ValueError: If binding to a non-loopback `host` without `read_only`,
-            `allowed_modules`, or `unsafe_allow_all_modules`.
-        ImportError: If `gooigi[ui]` optional dependencies are not installed.
-    """
+    """Launch the standalone Gooigi Web UI server (blocking via Uvicorn)."""
     ui_app = _import_app_module()
     ui_app.run_ui_server(
         target_host=target_host,
@@ -130,6 +113,8 @@ def run_ui_server(
         allowed_modules=allowed_modules,
         allowed_hosts=allowed_hosts,
         unsafe_allow_all_modules=unsafe_allow_all_modules,
+        allow_cwd_import=allow_cwd_import,
+        root_path=root_path,
     )
 
 
@@ -190,30 +175,11 @@ def create_ui_app_from_config(
     read_only: bool = False,
     allowed_modules: Sequence[str] | None = None,
     allowed_hosts: Sequence[str] | None = None,
+    unsafe_allow_all_modules: bool = False,
+    allow_cwd_import: bool = True,
+    middleware: Sequence[Middleware] = (),
 ) -> Starlette:
-    """Create a Starlette ASGI app that connects to Temporal during lifespan startup.
-
-    Suitable for mounting behind external ASGI servers such as Uvicorn,
-    Hypercorn, or Gunicorn.
-
-    Args:
-        target_host: Temporal frontend `host:port` (default `$TEMPORAL_ADDRESS`
-            or `"localhost:7233"`).
-        namespace: Temporal namespace (default `$TEMPORAL_NAMESPACE` or `"default"`).
-        api_key: Temporal Cloud API key (default `$TEMPORAL_API_KEY`).
-        tls: `True`/`False` or an explicit `TLSConfig`.
-        tls_client_cert: Path to client certificate PEM for mTLS.
-        tls_client_key: Path to client private key PEM for mTLS.
-        tls_server_root_ca: Path to server root CA PEM.
-        data_converter: Optional custom Temporal `DataConverter` instance or
-            `module.path:attr` import path.
-        read_only: Disable all mutating UI endpoints.
-        allowed_modules: Module prefix allowlist for task inspection/triggering.
-        allowed_hosts: Allowed HTTP `Host` headers for DNS rebinding protection.
-
-    Returns:
-        A configured `starlette.applications.Starlette` ASGI application.
-    """
+    """Create a Starlette ASGI app that connects to Temporal during lifespan startup."""
     ui_app = _import_app_module()
     app: Starlette = ui_app.create_ui_app_from_config(
         target_host=target_host,
@@ -227,6 +193,9 @@ def create_ui_app_from_config(
         read_only=read_only,
         allowed_modules=allowed_modules,
         allowed_hosts=allowed_hosts,
+        unsafe_allow_all_modules=unsafe_allow_all_modules,
+        allow_cwd_import=allow_cwd_import,
+        middleware=middleware,
     )
     return app
 

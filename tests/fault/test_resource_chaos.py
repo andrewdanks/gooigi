@@ -369,7 +369,7 @@ async def test_transient_rpc_errors_during_acquire_recover_cleanly(
                 raise injected_errors.pop(0)
             return await orig_update(update, *u_args, **u_kwargs)
 
-        handle.execute_update = _flaky_update  # type: ignore[assignment]
+        handle.execute_update = _flaky_update  # type: ignore[method-assign]
         return handle
 
     async with create_worker(temporal_env.client, task_queue=queue):
@@ -443,7 +443,7 @@ async def test_transient_renewal_outage_does_not_kill_healthy_task_within_ttl(
                 )
             return await orig_update(update, *u_args, **u_kwargs)
 
-        handle.execute_update = _flaky_renew  # type: ignore[assignment]
+        handle.execute_update = _flaky_renew  # type: ignore[method-assign]
         return handle
 
     async with create_worker(

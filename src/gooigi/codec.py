@@ -9,6 +9,7 @@ deterministic ``task_id()`` hashing, CLI flags, and Web UI forms.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import contextlib
 from dataclasses import MISSING, fields, is_dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -633,7 +634,13 @@ def instantiate_task_class(
         if "config" in init_field_names:
             kwargs["config"] = copy_task_config(config)
 
-    return task_cls(**kwargs)
+    instance: Task = task_cls(**kwargs)
+    if config is not None and "config" not in kwargs:
+        existing_cfg = getattr(instance, "config", None)
+        if existing_cfg != config:
+            with contextlib.suppress(AttributeError, TypeError):
+                object.__setattr__(instance, "config", copy_task_config(config))
+    return instance
 
 
 _ALLOWED_CONFIG_OVERRIDE_KEYS = frozenset(

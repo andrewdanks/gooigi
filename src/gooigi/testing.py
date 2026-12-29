@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Generator
 from datetime import UTC, datetime
 import inspect
+import json
 import logging
 import threading
 from typing import Any
@@ -39,11 +40,14 @@ _GENERATOR_EXHAUSTED = object()
 
 async def _check_complete(task: Task) -> bool:
     if type(task).complete is not Task.complete:
-        return bool(await _maybe_await(task.complete()))
-    output = task.output()
+        if inspect.iscoroutinefunction(task.complete):
+            return bool(await task.complete())
+        res = await asyncio.to_thread(task.complete)
+        return bool(await _maybe_await(res))
+    output = await asyncio.to_thread(task.output)
     if _targets_have_async_check(output):
         return await _targets_complete_async(output)
-    return _targets_complete(output)
+    return await asyncio.to_thread(_targets_complete, output)
 
 
 async def _invoke_hook(task: Task, hook_name: str, *args: Any) -> None:
@@ -54,9 +58,12 @@ async def _invoke_hook(task: Task, hook_name: str, *args: Any) -> None:
     if getattr(type(task), hook_name, None) is base_hook:
         return
     try:
-        res = hook(*args)
-        if inspect.isawaitable(res):
-            await res
+        if inspect.iscoroutinefunction(hook):
+            await hook(*args)
+        else:
+            res = await asyncio.to_thread(hook, *args)
+            if inspect.isawaitable(res):
+                await res
     except Exception as err:
         _logger.warning(
             "Task hook %s failed for %s: %s: %s",
@@ -65,6 +72,13 @@ async def _invoke_hook(task: Task, hook_name: str, *args: Any) -> None:
             type(err).__name__,
             err,
         )
+
+
+def _advance_sync_generator(gen: Generator[Any, Any, Any], send_val: Any) -> Any:
+    try:
+        return gen.send(send_val)
+    except StopIteration:
+        return _GENERATOR_EXHAUSTED
 
 
 def _normalize_task_objs(value: Any) -> list[Task]:
@@ -185,18 +199,30 @@ class _LocalDAGRunner:
             is_final_attempt=is_final,
         )
 
+        progress_lock = threading.Lock()
+
         def _on_progress(
             message: str | None, percentage: float | None, checkpoint: Any
         ) -> None:
-            if message is not None:
-                progress_state["status_message"] = message
-            if percentage is not None:
-                progress_state["progress_percentage"] = percentage
+            encoded_ckpt = _UNSET
             if checkpoint is not _UNSET:
-                progress_state["checkpoint"] = checkpoint
+                # Mirror Temporal heartbeat JSON serialization so non-JSON
+                # checkpoints fail fast in local tests and nested dicts cannot
+                # mutate across retries.
+                encoded_ckpt = json.loads(json.dumps(checkpoint, allow_nan=False))
+            with progress_lock:
+                if message is not None:
+                    progress_state["status_message"] = message
+                if percentage is not None:
+                    progress_state["progress_percentage"] = percentage
+                if encoded_ckpt is not _UNSET:
+                    progress_state["checkpoint"] = encoded_ckpt
 
         def _read_progress() -> dict[str, Any] | None:
-            return dict(progress_state) if progress_state else None
+            with progress_lock:
+                if not progress_state:
+                    return None
+                return dict(json.loads(json.dumps(progress_state, allow_nan=False)))
 
         non_retryable = set(spec.config.non_retryable_error_types)
 
@@ -211,7 +237,7 @@ class _LocalDAGRunner:
                 done, yielded_tasks = await self._drive_run(task, resolved_set)
 
             if done:
-                declared_output = task.output()
+                declared_output = await asyncio.to_thread(task.output)
                 has_custom_complete = type(task).complete is not Task.complete
                 should_verify = (
                     spec.config.verify_complete
@@ -236,6 +262,9 @@ class _LocalDAGRunner:
                     await _invoke_hook(task, "after_run")
 
             return done, yielded_tasks
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
         except Exception as err:
             is_non_retryable = (
                 isinstance(err, _IncompleteTargetError)
@@ -274,25 +303,26 @@ class _LocalDAGRunner:
         if inspect.iscoroutinefunction(task.run):
             result: Any = await task.run()
         else:
-            result = task.run()
+            result = await asyncio.to_thread(task.run)
             if inspect.isawaitable(result):
                 await result
                 return True, []
         if inspect.isasyncgen(result):
             return await self._drive_async_gen(result, resolved_set)
         if inspect.isgenerator(result):
-            return self._drive_sync_gen(result, resolved_set)
+            return await self._drive_sync_gen(result, resolved_set)
         return True, []
 
-    def _drive_sync_gen(
+    async def _drive_sync_gen(
         self, gen: Generator[Any, Any, Any], resolved_set: set[str]
     ) -> tuple[bool, list[Task]]:
         try:
             send_val: Any = None
             while True:
-                try:
-                    yielded = gen.send(send_val)
-                except StopIteration:
+                yielded = await asyncio.to_thread(
+                    _advance_sync_generator, gen, send_val
+                )
+                if yielded is _GENERATOR_EXHAUSTED:
                     return True, []
                 dep_tasks = _normalize_task_objs(yielded)
                 if not dep_tasks or all(
@@ -302,7 +332,7 @@ class _LocalDAGRunner:
                     continue
                 return False, dep_tasks
         finally:
-            gen.close()
+            await asyncio.to_thread(gen.close)
 
     async def _drive_async_gen(
         self, agen: AsyncGenerator[Any, Any], resolved_set: set[str]
@@ -342,21 +372,28 @@ class _LocalDAGRunner:
 
         # 2. Discover static dependencies
         try:
-            raw_deps = await _maybe_await(task.requires())
+            if inspect.iscoroutinefunction(task.requires):
+                raw_deps: Any = await task.requires()
+            else:
+                raw_deps = await asyncio.to_thread(task.requires)
+                if inspect.isawaitable(raw_deps):
+                    raw_deps = await raw_deps
             deps = _normalize_task_objs(raw_deps)
+            dep_ids = [TaskSpec.from_task(dep).task_id() for dep in deps]
         except Exception as err:
             self._set_outcome(
                 task_id, TaskStatus.FAILED, f"{type(err).__name__}: {err}"
             )
             return False
 
-        for dep in deps:
-            dep_id = TaskSpec.from_task(dep).task_id()
+        # Two-pass cycle check so a failing sibling never leaves dangling edges.
+        for dep_id in dep_ids:
             if self._would_create_cycle(task_id, dep_id):
                 self._set_outcome(
                     task_id, TaskStatus.FAILED, f"Cycle detected: {task_id} -> {dep_id}"
                 )
                 return False
+        for dep_id in dep_ids:
             self._edges.setdefault(task_id, set()).add(dep_id)
 
         if deps:
@@ -366,11 +403,21 @@ class _LocalDAGRunner:
                 return False
 
         # 3. Execute run() across dynamic yield waves with retry support
-        task_max_attempts = (
+        configured_max = (
             spec.config.max_attempts
             if spec.config.max_attempts is not None
             else self._max_attempts
         )
+        if configured_max <= 0:
+            _logger.warning(
+                "Task %s has max_attempts=%d (unlimited in Temporal); capping to %d in run_local().",
+                task_id,
+                configured_max,
+                self._max_attempts,
+            )
+            task_max_attempts = self._max_attempts
+        else:
+            task_max_attempts = configured_max
         non_retryable = set(spec.config.non_retryable_error_types)
         resolved_set: set[str] = set()
         progress_state: dict[str, Any] = {}
@@ -378,10 +425,6 @@ class _LocalDAGRunner:
 
         while True:
             self._set_outcome(task_id, TaskStatus.RUNNING)
-            if (not should_force or isinstance(task, ExternalTask)) and (
-                await _check_complete(task)
-            ):
-                break
 
             done = False
             yielded_tasks: list[Task] = []
@@ -390,6 +433,12 @@ class _LocalDAGRunner:
             while True:
                 attempt += 1
                 try:
+                    if (not should_force or isinstance(task, ExternalTask)) and (
+                        await _check_complete(task)
+                    ):
+                        done = True
+                        last_err = None
+                        break
                     done, yielded_tasks = await self._run_single_attempt(
                         task,
                         spec,
@@ -408,9 +457,7 @@ class _LocalDAGRunner:
                         isinstance(err, _IncompleteTargetError)
                         or type(err).__name__ in non_retryable
                     )
-                    if is_non_retryable or (
-                        task_max_attempts > 0 and attempt >= task_max_attempts
-                    ):
+                    if is_non_retryable or attempt >= task_max_attempts:
                         break
 
             if last_err is not None:
@@ -434,8 +481,17 @@ class _LocalDAGRunner:
                 )
                 return False
 
-            for dep in yielded_tasks:
-                dep_id = TaskSpec.from_task(dep).task_id()
+            try:
+                yielded_ids = [
+                    TaskSpec.from_task(dep).task_id() for dep in yielded_tasks
+                ]
+            except Exception as err:
+                self._set_outcome(
+                    task_id, TaskStatus.FAILED, f"{type(err).__name__}: {err}"
+                )
+                return False
+
+            for dep_id in yielded_ids:
                 if self._would_create_cycle(task_id, dep_id):
                     self._set_outcome(
                         task_id,
@@ -443,6 +499,7 @@ class _LocalDAGRunner:
                         f"Cycle detected while adding dynamic dependency: {task_id} -> {dep_id}",
                     )
                     return False
+            for dep_id in yielded_ids:
                 self._edges.setdefault(task_id, set()).add(dep_id)
 
             self._set_outcome(task_id, TaskStatus.PENDING_DYNAMIC)
@@ -457,8 +514,8 @@ class _LocalDAGRunner:
                 )
                 return False
 
-            for dep in yielded_tasks:
-                resolved_set.add(TaskSpec.from_task(dep).task_id())
+            for dep_id in yielded_ids:
+                resolved_set.add(dep_id)
 
         self._set_outcome(task_id, TaskStatus.SUCCEEDED)
         return True
@@ -530,7 +587,7 @@ def run_local(
 ) -> ExecutionSummary:
     """Execute a `Task` DAG synchronously in-process without starting Temporal.
 
-    Wrapper around :func:`arun_local` for standard synchronous `pytest` unit
+    Wrapper around `arun_local()` for standard synchronous `pytest` unit
     tests. Inside an existing asyncio event loop, `await arun_local(...)`
     instead.
     """

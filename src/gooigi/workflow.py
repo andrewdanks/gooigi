@@ -203,6 +203,12 @@ class DAGWorkflow:
             and config.max_concurrent_tasks > 0
             else None
         )
+        self._resource_wait_semaphore: asyncio.Semaphore | None = (
+            asyncio.Semaphore(min(1000, max(256, config.max_concurrent_tasks * 2)))
+            if config.max_concurrent_tasks is not None
+            and config.max_concurrent_tasks > 0
+            else None
+        )
         self._last_details_update_time: float = -1.0
         self._details_updates_skipped: int = 0
 
@@ -212,6 +218,14 @@ class DAGWorkflow:
             yield
             return
         async with self._task_semaphore:
+            yield
+
+    @contextlib.asynccontextmanager
+    async def _acquire_resource_wait_slot(self) -> Any:
+        if self._resource_wait_semaphore is None:
+            yield
+            return
+        async with self._resource_wait_semaphore:
             yield
 
     def _raise_if_dag_failed(
@@ -638,12 +652,13 @@ class DAGWorkflow:
         wf_info = workflow.info()
         lease_id = f"{wf_info.workflow_id}:{wf_info.run_id}:{task_id}#w{wave}"
         acquire_attempted = False
+        run_started = False
         renew_task: asyncio.Task[None] | None = None
         evicted = False
 
         try:
-            async with self._acquire_task_slot():
-                if cfg.resources and self._resource_manager_id:
+            if cfg.resources and self._resource_manager_id:
+                async with self._acquire_resource_wait_slot():
                     acquire_attempted = True
                     granted_ttl: float | None = await workflow.execute_activity(
                         "acquire_resources",
@@ -664,35 +679,37 @@ class DAGWorkflow:
                         ),
                         summary=f"acquire {cfg.resources} for {label}",
                     )
-                    lease_confirmed_at = workflow.time()
-                    effective_renew = self._lease_renew_interval_seconds
-                    if (
-                        effective_renew is not None
-                        and effective_renew > 0
-                        and isinstance(granted_ttl, (int, float))
-                        and granted_ttl > 0
-                        and effective_renew >= granted_ttl * 0.8
-                    ):
-                        effective_renew = max(0.1, float(granted_ttl) / 3.0)
-                    if effective_renew is not None and effective_renew > 0:
-                        renew_task = asyncio.create_task(
-                            self._renew_lease_loop(
-                                lease_id,
-                                effective_renew,
-                                task_id,
-                                label,
-                                granted_ttl=(
-                                    float(granted_ttl)
-                                    if isinstance(granted_ttl, (int, float))
-                                    else None
-                                ),
-                                lease_confirmed_at=lease_confirmed_at,
-                            )
+                lease_confirmed_at = workflow.time()
+                effective_renew = self._lease_renew_interval_seconds
+                if (
+                    effective_renew is not None
+                    and effective_renew > 0
+                    and isinstance(granted_ttl, (int, float))
+                    and granted_ttl > 0
+                    and effective_renew >= granted_ttl * 0.8
+                ):
+                    effective_renew = max(0.1, float(granted_ttl) / 3.0)
+                if effective_renew is not None and effective_renew > 0:
+                    renew_task = asyncio.create_task(
+                        self._renew_lease_loop(
+                            lease_id,
+                            effective_renew,
+                            task_id,
+                            label,
+                            granted_ttl=(
+                                float(granted_ttl)
+                                if isinstance(granted_ttl, (int, float))
+                                else None
+                            ),
+                            lease_confirmed_at=lease_confirmed_at,
                         )
+                    )
 
+            async with self._acquire_task_slot():
                 run_args: list[Any] = [spec, resolved_dep_ids, prior_progress]
                 if force_task:
                     run_args.append(True)
+                run_started = True
                 run_handle = workflow.start_activity(
                     "run",
                     args=run_args,
@@ -726,7 +743,17 @@ class DAGWorkflow:
             raise
         except ActivityError as err:
             self._fail_from_activity_error(task_id, "Task failed", err)
-            if spec.has_on_timeout and isinstance(err.cause, TemporalTimeoutError):
+            if (
+                run_started
+                and spec.has_on_timeout
+                and isinstance(err.cause, TemporalTimeoutError)
+            ):
+                configured_max = (
+                    run_retry_policy.maximum_attempts
+                    if run_retry_policy.maximum_attempts
+                    and run_retry_policy.maximum_attempts > 0
+                    else None
+                )
                 with contextlib.suppress(Exception):
                     await workflow.execute_activity(
                         "notify_timeout",
@@ -735,8 +762,8 @@ class DAGWorkflow:
                             _format_activity_error(err),
                             wf_info.workflow_id,
                             wf_info.run_id,
-                            run_retry_policy.maximum_attempts or 1,
-                            run_retry_policy.maximum_attempts,
+                            configured_max or 1,
+                            configured_max,
                             wave,
                         ],
                         task_queue=run_queue,
