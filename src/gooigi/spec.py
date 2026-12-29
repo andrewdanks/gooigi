@@ -21,7 +21,7 @@ from gooigi.codec import (
     encode_param,
     instantiate_task_class,
 )
-from gooigi.task import Task, TaskConfig
+from gooigi.task import ExternalTask, Task, TaskConfig
 
 
 @dataclass
@@ -35,6 +35,8 @@ class TaskSpec:
         config: Scheduling, retry, timeout, and versioning `TaskConfig`.
         insignificant_params: Sorted parameter names marked with
             `param(significant=False)` that are excluded from `task_id()`.
+        is_external: `True` if this task subclasses `ExternalTask` (never
+            force-executed even when `force_upstream=True`).
     """
 
     module: str
@@ -42,6 +44,8 @@ class TaskSpec:
     params: dict[str, Any] = field(default_factory=dict)
     config: TaskConfig = field(default_factory=TaskConfig)
     insignificant_params: list[str] = field(default_factory=list)
+    is_external: bool = False
+    has_on_timeout: bool = False
 
     @classmethod
     def from_task(cls, task: Task) -> TaskSpec:
@@ -90,6 +94,8 @@ class TaskSpec:
             params=params,
             config=config_copy,
             insignificant_params=sorted(insignificant),
+            is_external=isinstance(task, ExternalTask),
+            has_on_timeout=task_cls.on_timeout is not Task.on_timeout,
         )
 
     @classmethod
@@ -185,6 +191,8 @@ class TaskSpec:
             params=params,
             config=cfg,
             insignificant_params=insignificant_params,
+            is_external=bool(raw.get("is_external", False)),
+            has_on_timeout=bool(raw.get("has_on_timeout", False)),
         )
 
     def instantiate(self) -> Task:

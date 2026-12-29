@@ -243,7 +243,7 @@ gooigi backfills cancel backfill-jan-2026
 
 Gooigi supports two complementary alerting/hook patterns:
 
-1. **Per-task hooks (`before_run`, `after_run`, `on_failure`)**: Define sync or `async def` methods on a base `Task` subclass shared across your pipelines. Hooks run inside the Temporal Activity worker (never in Workflows), and exceptions raised inside hooks are logged and suppressed so a flaky webhook never masks a task failure or breaks retries.
+1. **Per-task hooks (`before_run`, `after_run`, `on_retry`, `on_failure`)**: Define sync or `async def` methods on a base `Task` subclass shared across your pipelines. Hooks run inside the Temporal Activity worker (never in Workflows), and exceptions raised inside hooks are logged and suppressed so a flaky webhook never masks a task failure or breaks retries. `on_retry(error)` fires on non-final retryable attempts, while `on_failure(error)` fires **only on the final failed attempt** (retries exhausted or non-retryable error) so Slack/PagerDuty alerts do not spam on transient retries. Call `self.execution_context()` inside any hook for `attempt`, `max_attempts`, `workflow_id`, and `task_queue`.
 2. **DAG-level completion/failure alerts**: Wrap `run_task()` in your trigger/CI script using `extract_summary_from_error(err)` to post one summary alert per DAG run (or alert on the `gooigi_task_outcomes` Prometheus counter).
 
 ```python
@@ -272,14 +272,14 @@ class AlertingTask(gooigi.Task):
 The Gooigi Web UI is a stateless Starlette server that reads directly from Temporal. Both standalone `gooigi ui` and embedded `gooigi --local --ui` enforce the same non-loopback bind guard. Before binding to a non-localhost interface (`--host 0.0.0.0`), apply these controls:
 
 1. **Put authentication in front of it**: The UI does not implement user login; deploy it behind an authenticating reverse proxy (OAuth2 Proxy, Tailscale, IAP, or internal VPN).
-2. **Restrict local Python imports (`--allowed-modules`)**: `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/*/rerun` enforce `allowed_modules` so only approved package prefixes can be imported or re-run (when the UI server cannot import a remote worker's task module, `/api/runs/trigger` submits with `resolve_root_spec=True` so the worker hydrates `TaskConfig` and `param(significant=False)` metadata before running):
+2. **Restrict local Python imports (`--allowed-modules`)**: `/api/tasks/inspect`, `/api/runs/trigger`, and `/api/runs/rerun` enforce `allowed_modules` so only approved package prefixes can be imported or re-run (when the UI server cannot import a remote worker's task module, `/api/runs/trigger` submits with `resolve_root_spec=True` so the worker hydrates `TaskConfig` and `param(significant=False)` metadata before running):
    ```bash
    gooigi ui \
      --host 0.0.0.0 --port 8082 \
      --allowed-modules my_company.pipelines \
      --allowed-hosts gooigi.internal
    ```
-3. **Use `--read-only` for shared dashboards**: Disables all mutating `POST` endpoints (`trigger`, `cancel`, `rerun`, and resource capacity edits) **and** disables `GET /api/tasks/inspect` (no module imports) with `403 Forbidden`, and hides mutation controls in the UI:
+3. **Use `--read-only` for shared dashboards**: Disables all mutating `POST` endpoints (`trigger`, `cancel`, `rerun`, backfill cancel, schedule pause/unpause/trigger/delete, and resource capacity edits) **and** disables `GET /api/tasks/inspect` (no module imports) with `403 Forbidden`, and hides mutation controls in the UI:
    ```bash
    gooigi ui --host 0.0.0.0 --port 8082 --read-only --allowed-hosts gooigi.internal
    ```

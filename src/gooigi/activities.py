@@ -21,19 +21,27 @@ from typing import Any
 import weakref
 
 from temporalio import activity
-from temporalio.client import Client, WorkflowUpdateFailedError
+from temporalio.client import (
+    Client,
+    WorkflowExecutionStatus,
+    WorkflowFailureError,
+    WorkflowUpdateFailedError,
+)
 from temporalio.common import MetricCounter, MetricHistogramTimedelta
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
+from gooigi._formatting import coerce_execution_summary
 from gooigi.codec import apply_task_config_override, is_module_allowed
-from gooigi.models import RunResult
+from gooigi.models import ExecutionSummary, RunResult, TaskOutcome, TaskStatus
 from gooigi.spec import TaskSpec
 from gooigi.task import (
     _UNSET,
+    ExternalTask,
     ProgressReaderCallback,
     ProgressUpdateCallback,
     Task,
+    TaskContext,
     WrapperTask,
     _maybe_await,
     _targets_complete,
@@ -57,17 +65,56 @@ def _effective_heartbeat_interval(
     return configured_interval
 
 
+class _ZombieThreadTracker:
+    """Thread-safe tracker for cancelled sync activity threads still running in an executor."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: set[threading.Event] = set()
+
+    def mark_zombie(self, done_event: threading.Event) -> None:
+        with self._lock:
+            if not done_event.is_set():
+                self._active.add(done_event)
+
+    def finish(self, done_event: threading.Event) -> None:
+        with self._lock:
+            done_event.set()
+            self._active.discard(done_event)
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+
 async def _run_sync[T](
     executor: Executor | None,
     fn: Callable[..., T],
     *args: Any,
+    zombie_tracker: _ZombieThreadTracker | None = None,
     **kwargs: Any,
 ) -> T:
     """Run `fn` in `executor` (or default thread pool), preserving `contextvars`."""
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
-    call = functools.partial(ctx.run, fn, *args, **kwargs)
-    return await loop.run_in_executor(executor, call)
+    if zombie_tracker is None:
+        call = functools.partial(ctx.run, fn, *args, **kwargs)
+        return await loop.run_in_executor(executor, call)
+
+    done_event = threading.Event()
+
+    def _wrapped() -> T:
+        try:
+            return ctx.run(fn, *args, **kwargs)
+        finally:
+            zombie_tracker.finish(done_event)
+
+    try:
+        return await loop.run_in_executor(executor, _wrapped)
+    except asyncio.CancelledError:
+        zombie_tracker.mark_zombie(done_event)
+        raise
 
 
 def _normalize_tasks(value: Any) -> list[TaskSpec]:
@@ -212,11 +259,49 @@ async def _heartbeat_loop(
             activity.heartbeat()
 
 
+def _parse_wave_from_activity_id(activity_id: str) -> int:
+    if "#w" in activity_id:
+        suffix = activity_id.rsplit("#w", 1)[-1]
+        try:
+            return max(0, int(suffix))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _is_final_attempt_for_error(
+    err: BaseException,
+    info: activity.Info,
+    spec: TaskSpec,
+) -> bool:
+    """Return `True` if Temporal will NOT retry this activity after `err`."""
+    if isinstance(err, ApplicationError) and err.non_retryable:
+        return True
+    non_retryable: set[str] = set(spec.config.non_retryable_error_types)
+    if info.retry_policy and info.retry_policy.non_retryable_error_types:
+        non_retryable.update(info.retry_policy.non_retryable_error_types)
+    if type(err).__name__ in non_retryable:
+        return True
+    if isinstance(err, ApplicationError) and err.type and err.type in non_retryable:
+        return True
+
+    max_attempts: int | None = None
+    if info.retry_policy is not None:
+        max_attempts = info.retry_policy.maximum_attempts
+    elif spec.config.max_attempts is not None:
+        max_attempts = spec.config.max_attempts
+    # In Temporal RetryPolicy, maximum_attempts == 0 means unlimited retries.
+    if max_attempts is not None and max_attempts > 0:
+        return info.attempt >= max_attempts
+    return False
+
+
 def _make_progress_tracker(
     prior_progress: dict[str, Any] | None,
     info: activity.Info,
     loop: asyncio.AbstractEventLoop,
     act_ctx: contextvars.Context,
+    activity_ended: threading.Event,
 ) -> tuple[ProgressUpdateCallback, ProgressReaderCallback]:
     """Create thread-safe progress/checkpoint update and reader callbacks."""
     status_lock = threading.Lock()
@@ -228,9 +313,17 @@ def _make_progress_tracker(
         if isinstance(last_hb, Mapping):
             status_state.update(last_hb)
 
+    def _safe_heartbeat(payload: dict[str, Any]) -> None:
+        if activity_ended.is_set():
+            return
+        with contextlib.suppress(RuntimeError):
+            act_ctx.run(activity.heartbeat, payload)
+
     def _on_progress(
         message: str | None, percentage: float | None, checkpoint: Any
     ) -> None:
+        if activity_ended.is_set():
+            return
         with status_lock:
             if message is not None:
                 status_state["status_message"] = message
@@ -244,9 +337,10 @@ def _make_progress_tracker(
         except RuntimeError:
             running_loop = None
         if running_loop is loop:
-            act_ctx.run(activity.heartbeat, payload)
+            _safe_heartbeat(payload)
         else:
-            loop.call_soon_threadsafe(act_ctx.run, activity.heartbeat, payload)
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_safe_heartbeat, payload)
 
     def _read_progress() -> dict[str, Any] | None:
         with status_lock:
@@ -287,6 +381,19 @@ class GooigiActivities:
         self._metric_meter_strong: Any = None
         self._run_attempts_counter: MetricCounter | None = None
         self._run_duration_histogram: MetricHistogramTimedelta | None = None
+        self._zombies = _ZombieThreadTracker()
+
+    @property
+    def zombie_sync_threads(self) -> int:
+        """Number of cancelled/timed-out sync activity threads still occupying the executor."""
+        return self._zombies.count
+
+    def is_thread_pool_saturated(self) -> bool:
+        """Return ``True`` when leaked zombie sync threads fill the configured executor."""
+        max_workers = getattr(self._executor, "_max_workers", None)
+        if not isinstance(max_workers, int) or max_workers <= 0:
+            return False
+        return self._zombies.count >= max_workers
 
     def _record_run_metrics(
         self, spec: TaskSpec, outcome: str, elapsed_seconds: float
@@ -349,7 +456,9 @@ class GooigiActivities:
         if inspect.iscoroutinefunction(task.run):
             result: Any = await task.run()
         else:
-            result = await _run_sync(self._executor, task.run)
+            result = await _run_sync(
+                self._executor, task.run, zombie_tracker=self._zombies
+            )
             if inspect.isawaitable(result):
                 await result
                 return RunResult(done=True)
@@ -408,6 +517,8 @@ class GooigiActivities:
                     config_override, base=resolved.config
                 ),
                 insignificant_params=list(resolved.insignificant_params),
+                is_external=resolved.is_external,
+                has_on_timeout=resolved.has_on_timeout,
             )
         return resolved
 
@@ -510,7 +621,10 @@ class GooigiActivities:
             force,
         )
         task = await _run_sync(self._executor, spec.instantiate)
-        if not force and await _check_task_complete(task, executor=self._executor):
+        # ExternalTask outputs are produced externally; never force-run them if already present.
+        if (not force or isinstance(task, ExternalTask)) and await _check_task_complete(
+            task, executor=self._executor
+        ):
             elapsed = time.monotonic() - started
             self._record_run_metrics(spec, "skipped", elapsed)
             _logger.info(
@@ -521,13 +635,35 @@ class GooigiActivities:
             )
             return RunResult(done=True)
 
+        activity_ended = threading.Event()
         on_progress, read_progress = _make_progress_tracker(
             prior_progress,
             info,
             asyncio.get_running_loop(),
             contextvars.copy_context(),
+            activity_ended,
         )
         cancel_event = threading.Event()
+        max_attempts_val: int | None = (
+            info.retry_policy.maximum_attempts
+            if info.retry_policy is not None
+            else spec.config.max_attempts
+        )
+        is_final = bool(
+            max_attempts_val is not None
+            and max_attempts_val > 0
+            and info.attempt >= max_attempts_val
+        )
+        task_ctx = TaskContext(
+            task_id=task_id,
+            workflow_id=info.workflow_id,
+            run_id=info.workflow_run_id,
+            task_queue=info.task_queue,
+            attempt=info.attempt,
+            max_attempts=max_attempts_val,
+            wave=_parse_wave_from_activity_id(info.activity_id),
+            is_final_attempt=is_final,
+        )
         resolved_set = set(resolved_dep_ids or ())
         heartbeat_task: asyncio.Task[None] | None = None
         if spec.config.auto_heartbeat:
@@ -540,7 +676,10 @@ class GooigiActivities:
 
         try:
             with bind_progress_context(
-                on_progress, read_progress, cancel_event=cancel_event
+                on_progress,
+                read_progress,
+                cancel_event=cancel_event,
+                task_context=task_ctx,
             ):
                 await self._invoke_hook(task, "before_run", spec)
                 run_result = await self._invoke_task_run(
@@ -550,7 +689,10 @@ class GooigiActivities:
             if run_result.done:
                 await self._verify_output(task, spec)
                 with bind_progress_context(
-                    on_progress, read_progress, cancel_event=cancel_event
+                    on_progress,
+                    read_progress,
+                    cancel_event=cancel_event,
+                    task_context=task_ctx,
                 ):
                     await self._invoke_hook(task, "after_run", spec)
 
@@ -589,21 +731,145 @@ class GooigiActivities:
         except Exception as err:
             elapsed = time.monotonic() - started
             self._record_run_metrics(spec, "failed", elapsed)
+            is_final_err = _is_final_attempt_for_error(err, info, spec)
             _logger.warning(
-                "Task failed task_id=%s workflow_id=%s attempt=%d error_type=%s duration_s=%.3f",
+                "Task failed task_id=%s workflow_id=%s attempt=%d final=%s error_type=%s duration_s=%.3f",
                 task_id,
                 info.workflow_id,
                 info.attempt,
+                is_final_err,
                 type(err).__name__,
                 elapsed,
             )
-            await self._invoke_hook(task, "on_failure", spec, err)
+            err_ctx = TaskContext(
+                task_id=task_ctx.task_id,
+                workflow_id=task_ctx.workflow_id,
+                run_id=task_ctx.run_id,
+                task_queue=task_ctx.task_queue,
+                attempt=task_ctx.attempt,
+                max_attempts=task_ctx.max_attempts,
+                wave=task_ctx.wave,
+                is_final_attempt=is_final_err,
+            )
+            with bind_progress_context(
+                on_progress,
+                read_progress,
+                cancel_event=cancel_event,
+                task_context=err_ctx,
+            ):
+                if is_final_err:
+                    await self._invoke_hook(task, "on_failure", spec, err)
+                else:
+                    await self._invoke_hook(task, "on_retry", spec, err)
             raise
         finally:
+            activity_ended.set()
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await heartbeat_task
+
+    @activity.defn
+    async def notify_timeout(
+        self,
+        spec: TaskSpec,
+        error_message: str,
+        workflow_id: str,
+        run_id: str,
+        attempt: int = 1,
+        max_attempts: int | None = None,
+        wave: int = 0,
+    ) -> None:
+        """Dispatch ``Task.on_timeout(TimeoutError(...))`` on a healthy worker after a timeout."""
+        self._ensure_module_allowed(spec)
+        task = await _run_sync(self._executor, spec.instantiate)
+        task_ctx = TaskContext(
+            task_id=spec.task_id(),
+            workflow_id=workflow_id,
+            run_id=run_id,
+            task_queue=activity.info().task_queue,
+            attempt=attempt,
+            max_attempts=max_attempts,
+            wave=wave,
+            is_final_attempt=True,
+        )
+        with bind_progress_context(
+            lambda _m, _p, _c: None,
+            lambda: None,
+            task_context=task_ctx,
+        ):
+            await self._invoke_hook(
+                task, "on_timeout", spec, TimeoutError(error_message)
+            )
+
+    @activity.defn
+    async def await_existing_dag_workflow(
+        self,
+        workflow_id: str,
+        task_id: str,
+    ) -> ExecutionSummary:
+        """Inspect or await an already-started child ``DAGWorkflow`` for backfill deduplication.
+
+        Returns ``ALREADY_DONE`` only when the existing execution already completed
+        successfully. If the execution is still running, awaits its completion with
+        heartbeating so an overlapping backfill observes the true success/failure outcome.
+        """
+        hb_interval = _effective_heartbeat_interval(
+            self.heartbeat_interval_seconds, activity.info()
+        )
+        heartbeat_task = asyncio.create_task(_heartbeat_loop(hb_interval))
+        try:
+            handle = self.client.get_workflow_handle(workflow_id)
+            desc = await handle.describe()
+            if desc.status == WorkflowExecutionStatus.COMPLETED:
+                return ExecutionSummary(
+                    root_task_id=task_id,
+                    outcomes={
+                        task_id: TaskOutcome(
+                            task_id=task_id,
+                            status=TaskStatus.ALREADY_DONE,
+                        )
+                    },
+                )
+            if desc.status == WorkflowExecutionStatus.RUNNING:
+                try:
+                    raw_res = await handle.result()
+                    return coerce_execution_summary(raw_res)
+                except WorkflowFailureError as err:
+                    cause = err.cause
+                    if (
+                        isinstance(cause, ApplicationError)
+                        and cause.type == "DAGFailed"
+                        and cause.details
+                    ):
+                        with contextlib.suppress(TypeError):
+                            return coerce_execution_summary(cause.details[0])
+                    return ExecutionSummary(
+                        root_task_id=task_id,
+                        outcomes={
+                            task_id: TaskOutcome(
+                                task_id=task_id,
+                                status=TaskStatus.FAILED,
+                                error=str(cause or err),
+                            )
+                        },
+                    )
+            # Existing run ended in FAILED / CANCELED / TERMINATED / TIMED_OUT.
+            status_name = desc.status.name if desc.status is not None else "UNKNOWN"
+            return ExecutionSummary(
+                root_task_id=task_id,
+                outcomes={
+                    task_id: TaskOutcome(
+                        task_id=task_id,
+                        status=TaskStatus.FAILED,
+                        error=f"Existing workflow {workflow_id} ended with status {status_name}",
+                    )
+                },
+            )
+        finally:
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
 
     @activity.defn
     async def acquire_resources(
@@ -612,11 +878,14 @@ class GooigiActivities:
         lease_id: str,
         req: dict[str, int],
     ) -> float | None:
-        """Acquire logical resources from `ResourceManagerWorkflow` with heartbeating.
+        """Acquire logical resources from ``ResourceManagerWorkflow`` without blocking updates.
 
-        Returns the manager's configured `lease_ttl_seconds` (or `None` if TTL
-        is disabled) so `DAGWorkflow` can ensure its lease renewal interval is
-        strictly shorter than the active lease TTL.
+        Uses the non-blocking ``try_acquire`` Update to grant or enqueue in strict
+        FIFO order and polls the read-only ``check_lease`` Query until promoted,
+        avoiding Temporal's ``maxInFlightUpdates`` ceiling and cross-pool starvation.
+
+        Returns the manager's configured ``lease_ttl_seconds`` (or ``None`` if TTL
+        is disabled) so ``DAGWorkflow`` can clamp its lease renewal interval safely.
         """
         hb_interval = _effective_heartbeat_interval(
             self.heartbeat_interval_seconds, activity.info()
@@ -626,8 +895,8 @@ class GooigiActivities:
             while True:
                 handle = self.client.get_workflow_handle(resource_manager_id)
                 try:
-                    acquired = await handle.execute_update(
-                        "acquire", args=[lease_id, req]
+                    res: Any = await handle.execute_update(
+                        "try_acquire", args=[lease_id, req]
                     )
                 except RPCError as err:
                     if err.status == RPCStatusCode.NOT_FOUND:
@@ -639,31 +908,95 @@ class GooigiActivities:
                         ) from err
                     raise
                 except WorkflowUpdateFailedError as err:
-                    detail = str(err.cause) if err.cause else str(err)
-                    err_type = (
-                        err.cause.type
-                        if isinstance(err.cause, ApplicationError) and err.cause.type
-                        else "InvalidResourceRequest"
+                    cause = err.cause
+                    detail = str(cause) if cause else str(err)
+                    is_permanent = isinstance(cause, ApplicationError) and (
+                        cause.non_retryable
+                        or cause.type
+                        in (
+                            "ValueError",
+                            "CapacityReducedError",
+                            "LeaseCancelled",
+                            "InvalidResourceRequest",
+                        )
                     )
-                    raise ApplicationError(
-                        detail,
-                        type=err_type,
-                        non_retryable=True,
-                    ) from err
-                if acquired is False:
-                    # ResourceManagerWorkflow is rotating via Continue-As-New; retry cleanly.
-                    await asyncio.sleep(0.15)
-                    continue
-                try:
-                    state: Any = await handle.query("get_state")
-                    raw_ttl = (
-                        state.get("lease_ttl_seconds")
-                        if isinstance(state, Mapping)
-                        else getattr(state, "lease_ttl_seconds", None)
-                    )
-                    return float(raw_ttl) if isinstance(raw_ttl, (int, float)) else None
-                except Exception:
-                    return None
+                    if is_permanent:
+                        err_type = (
+                            cause.type
+                            if isinstance(cause, ApplicationError) and cause.type
+                            else "InvalidResourceRequest"
+                        )
+                        raise ApplicationError(
+                            detail,
+                            type=err_type,
+                            non_retryable=True,
+                        ) from err
+                    raise
+
+                if isinstance(res, Mapping):
+                    raw_ttl = res.get("lease_ttl_seconds")
+                    ttl = float(raw_ttl) if isinstance(raw_ttl, (int, float)) else None
+                    if res.get("acquired") or res.get("status") == "acquired":
+                        return ttl
+                else:
+                    ttl = None
+
+                # Queued in ResourceManagerWorkflow FIFO queue: poll read-only
+                # check_lease query (zero history events, zero in-flight updates).
+                poll_delay = 0.05
+                refresh_interval = (
+                    min(120.0, max(15.0, ttl / 3.0)) if ttl and ttl > 0 else 120.0
+                )
+                last_refresh = time.monotonic()
+                while True:
+                    await asyncio.sleep(poll_delay)
+                    poll_delay = min(0.25, poll_delay * 1.5)
+                    if time.monotonic() - last_refresh >= refresh_interval:
+                        break
+                    q_handle = self.client.get_workflow_handle(resource_manager_id)
+                    try:
+                        status_res: Any = await q_handle.query(
+                            "check_lease", args=[lease_id]
+                        )
+                    except RPCError as err:
+                        if err.status == RPCStatusCode.NOT_FOUND:
+                            raise ApplicationError(
+                                f"ResourceManagerWorkflow {resource_manager_id!r} was not found. "
+                                "Start it with ensure_resource_manager() or pass --resource.",
+                                type="ResourceManagerNotFound",
+                                non_retryable=True,
+                            ) from err
+                        continue
+                    except Exception:
+                        continue
+
+                    if not isinstance(status_res, Mapping):
+                        break
+                    st = status_res.get("status")
+                    if st == "acquired" or status_res.get("acquired"):
+                        q_ttl = status_res.get("lease_ttl_seconds")
+                        return float(q_ttl) if isinstance(q_ttl, (int, float)) else ttl
+                    if st == "cancelled":
+                        raise ApplicationError(
+                            f"Resource lease {lease_id!r} was released before acquisition completed.",
+                            type="LeaseCancelled",
+                            non_retryable=True,
+                        )
+                    if st == "failed":
+                        err_type = str(
+                            status_res.get("error_type") or "CapacityReducedError"
+                        )
+                        err_msg = str(
+                            status_res.get("error") or "Resource acquisition failed"
+                        )
+                        raise ApplicationError(
+                            err_msg,
+                            type=err_type,
+                            non_retryable=True,
+                        )
+                    if st == "not_found":
+                        # Re-enqueue via try_acquire (e.g., waiter expired or rotated out)
+                        break
         finally:
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

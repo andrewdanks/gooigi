@@ -191,9 +191,10 @@ def test_execution_summary_singular_and_pending_formatting() -> None:
         },
     )
     text = format_execution_summary(summary)
-    assert "Scheduled 1 task of which:" in text
-    assert "* 1 PENDING:" in text
-    assert "still in flight" in text
+    assert "◌ Gooigi Run · PENDING" in text
+    assert "1 total · 1 pending" in text
+    assert "◌ Pending (1)" in text
+    assert "mod.Single:123" in text
     assert summary.counts()[TaskStatus.PENDING] == 1
     assert summary.succeeded()
 

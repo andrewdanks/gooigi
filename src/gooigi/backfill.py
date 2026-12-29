@@ -3,17 +3,44 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
 
 from temporalio import workflow
-from temporalio.common import WorkflowIDReusePolicy
-from temporalio.exceptions import ApplicationError, ChildWorkflowError
+from temporalio.common import RetryPolicy, WorkflowIDReusePolicy
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    ChildWorkflowError,
+    WorkflowAlreadyStartedError,
+)
 from temporalio.workflow import ParentClosePolicy
 
-from gooigi._formatting import coerce_execution_summary, format_dag_static_summary
+from gooigi._formatting import (
+    coerce_execution_summary,
+    format_dag_static_summary,
+    truncate_text,
+)
 from gooigi.models import ExecutionSummary, TaskOutcome, TaskStatus
 from gooigi.spec import TaskSpec
 from gooigi.workflow import DAGRunInput, DAGWorkflow
+
+_MAX_BACKFILL_OUTCOMES = 2_000
+_MAX_BACKFILL_ERROR_CHARS_TOTAL = 400_000
+_DEFAULT_CAN_BATCH_SIZE = 500
+
+
+@dataclass
+class _BackfillContinuation:
+    """Internal progress state carried across Continue-As-New generations."""
+
+    start_index: int = 0
+    total_partitions: int = 0
+    completed: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    failed_ids: list[str] = field(default_factory=list)
+    results: dict[str, ExecutionSummary] = field(default_factory=dict)
 
 
 @dataclass
@@ -36,15 +63,24 @@ class BackfillInput:
         lease_renew_interval_seconds: Lease renewal interval (s) or `None`.
         resource_acquire_timeout_seconds: Max wait to acquire resources (s).
         deduplicate: Derive deterministic child workflow IDs from task identity
-            using `WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY`.
+            using `WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY`. Already-
+            completed partitions are recorded as `ALREADY_DONE`, while
+            currently-running duplicate partitions are awaited to observe their
+            true final outcome.
         workflow_id_prefix: Prefix for child `DAGWorkflow` IDs.
-        force: If `True`, bypass `is_complete()` pruning on child DAG runs.
+        force: If `True`, bypass `is_complete()` pruning on each partition's root task.
+        force_upstream: If `True`, bypass `is_complete()` pruning on each partition's
+            root task and all non-`ExternalTask` upstream tasks.
+        max_concurrent_tasks: Optional per-child DAG concurrency cap forwarded
+            to `DAGRunInput.max_concurrent_tasks`.
+        continue_as_new_batch_size: Maximum number of partitions processed per
+            workflow generation before rotating via Continue-As-New.
     """
 
     tasks: list[TaskSpec]
     max_concurrency: int = 4
     resource_manager_id: str | None = None
-    fail_workflow_on_task_error: bool = False
+    fail_workflow_on_task_error: bool = True
     max_attempts: int = 1
     check_max_attempts: int = 3
     activity_timeout_seconds: int = 3600
@@ -55,6 +91,10 @@ class BackfillInput:
     deduplicate: bool = False
     workflow_id_prefix: str = "gooigi-backfill"
     force: bool = False
+    force_upstream: bool = False
+    max_concurrent_tasks: int | None = 256
+    continue_as_new_batch_size: int = _DEFAULT_CAN_BATCH_SIZE
+    _continuation: _BackfillContinuation | None = None
 
 
 @dataclass
@@ -115,25 +155,88 @@ def _extract_child_summary(err: ChildWorkflowError, task_id: str) -> ExecutionSu
     )
 
 
+def _bound_backfill_results(
+    results: dict[str, ExecutionSummary],
+) -> dict[str, ExecutionSummary]:
+    """Keep aggregate ``BackfillStatus.results`` safely under Temporal's 2 MB limit."""
+    total_outcomes = sum(len(s.outcomes) for s in results.values())
+    num_errors = sum(
+        1 for s in results.values() for o in s.outcomes.values() if o.error
+    )
+    per_err_cap = (
+        max(80, _MAX_BACKFILL_ERROR_CHARS_TOTAL // num_errors)
+        if num_errors > 0
+        else 4096
+    )
+    needs_error_trim = any(
+        o.error and len(o.error) > per_err_cap
+        for s in results.values()
+        for o in s.outcomes.values()
+    )
+    if total_outcomes <= _MAX_BACKFILL_OUTCOMES and not needs_error_trim:
+        return dict(results)
+
+    compact_to_important = total_outcomes > _MAX_BACKFILL_OUTCOMES
+    bounded: dict[str, ExecutionSummary] = {}
+    for tid, summary in results.items():
+        items = summary.outcomes.items()
+        if compact_to_important:
+            kept = {
+                k: v
+                for k, v in items
+                if k == summary.root_task_id
+                or v.status in (TaskStatus.FAILED, TaskStatus.UPSTREAM_FAILED)
+            }
+            items = kept.items()
+        bounded[tid] = ExecutionSummary(
+            root_task_id=summary.root_task_id,
+            outcomes={
+                k: TaskOutcome(
+                    task_id=o.task_id,
+                    status=o.status,
+                    error=truncate_text(o.error, per_err_cap),
+                    label=o.label,
+                    started_at=o.started_at,
+                    finished_at=o.finished_at,
+                )
+                for k, o in items
+            },
+            started_at=summary.started_at,
+            finished_at=summary.finished_at,
+        )
+    return bounded
+
+
 @workflow.defn
 class BackfillWorkflow:
     """Durable workflow executing a batch of partition DAGs with bounded concurrency.
 
     Survives caller disconnects, process crashes, and worker restarts. Cancelling
     the backfill cancels active child `DAGWorkflow` runs via
-    `ParentClosePolicy.REQUEST_CANCEL`.
+    `ParentClosePolicy.REQUEST_CANCEL`. Automatically rotates via Continue-As-New
+    on very large backfills to stay well below Temporal's 51,200-event history limit.
     """
 
     @workflow.init
     def __init__(self, config: BackfillInput) -> None:
-        self._unique_tasks = _dedupe_specs(config.tasks)
-        self._total = len(self._unique_tasks)
-        self._completed = 0
-        self._succeeded = 0
-        self._failed = 0
+        cont = config._continuation
+        self._start_index = cont.start_index if cont is not None else 0
+        self._unique_tasks = (
+            list(config.tasks) if cont is not None else _dedupe_specs(config.tasks)
+        )
+        self._total = (
+            cont.total_partitions if cont is not None else len(self._unique_tasks)
+        )
+        self._completed = cont.completed if cont is not None else 0
+        self._succeeded = cont.succeeded if cont is not None else 0
+        self._failed = cont.failed if cont is not None else 0
         self._running = 0
-        self._results: dict[str, ExecutionSummary] = {}
-        self._failed_ids: set[str] = set()
+        self._results: dict[str, ExecutionSummary] = (
+            {tid: coerce_execution_summary(s) for tid, s in cont.results.items()}
+            if cont is not None
+            else {}
+        )
+        self._failed_ids: set[str] = set(cont.failed_ids) if cont is not None else set()
 
     def _update_details(self) -> None:
         pending = max(0, self._total - self._completed - self._running)
@@ -163,7 +266,7 @@ class BackfillWorkflow:
             failed=self._failed,
             running=self._running,
             pending=pending,
-            results=dict(self._results),
+            results=_bound_backfill_results(self._results),
             failed_task_ids=sorted(self._failed_ids),
         )
 
@@ -178,16 +281,21 @@ class BackfillWorkflow:
             )
 
         self._update_details()
+        batch_limit = max(1, config.continue_as_new_batch_size)
+        batch = self._unique_tasks[:batch_limit]
+        remaining = self._unique_tasks[batch_limit:]
+
         semaphore = asyncio.Semaphore(config.max_concurrency)
         parent_wf_id = workflow.info().workflow_id
 
         async def _run_partition(idx: int, spec: TaskSpec) -> None:
             tid = spec.task_id()
             digest = tid.rsplit(":", 1)[-1]
+            global_idx = self._start_index + idx
             if config.deduplicate:
                 child_id = f"{config.workflow_id_prefix}-{spec.class_name}-{digest}"
             else:
-                child_id = f"{parent_wf_id}-p{idx}-{spec.class_name}-{digest}"
+                child_id = f"{parent_wf_id}-p{global_idx}-{spec.class_name}-{digest}"
 
             dag_input = DAGRunInput(
                 root=spec,
@@ -201,6 +309,8 @@ class BackfillWorkflow:
                 lease_renew_interval_seconds=config.lease_renew_interval_seconds,
                 resource_acquire_timeout_seconds=config.resource_acquire_timeout_seconds,
                 force=config.force,
+                force_upstream=config.force_upstream,
+                max_concurrent_tasks=config.max_concurrent_tasks,
             )
 
             async with semaphore:
@@ -223,6 +333,54 @@ class BackfillWorkflow:
                         )
                     )
                     summary = coerce_execution_summary(raw_summary)
+                except WorkflowAlreadyStartedError:
+                    if config.deduplicate:
+                        try:
+                            raw_existing: ExecutionSummary = (
+                                await workflow.execute_activity(
+                                    "await_existing_dag_workflow",
+                                    args=[child_id, tid],
+                                    start_to_close_timeout=timedelta(
+                                        seconds=max(
+                                            config.activity_timeout_seconds,
+                                            config.resource_acquire_timeout_seconds,
+                                        )
+                                    ),
+                                    heartbeat_timeout=timedelta(
+                                        seconds=config.heartbeat_timeout_seconds
+                                    ),
+                                    retry_policy=RetryPolicy(
+                                        maximum_attempts=max(
+                                            3, config.check_max_attempts
+                                        )
+                                    ),
+                                    result_type=ExecutionSummary,
+                                    summary=f"await existing {spec.display_name()}",
+                                )
+                            )
+                            summary = coerce_execution_summary(raw_existing)
+                        except ActivityError as act_err:
+                            summary = ExecutionSummary(
+                                root_task_id=tid,
+                                outcomes={
+                                    tid: TaskOutcome(
+                                        task_id=tid,
+                                        status=TaskStatus.FAILED,
+                                        error=str(act_err.cause or act_err),
+                                    )
+                                },
+                            )
+                    else:
+                        summary = ExecutionSummary(
+                            root_task_id=tid,
+                            outcomes={
+                                tid: TaskOutcome(
+                                    task_id=tid,
+                                    status=TaskStatus.FAILED,
+                                    error=f"WorkflowAlreadyStartedError: {child_id}",
+                                )
+                            },
+                        )
                 except ChildWorkflowError as err:
                     summary = _extract_child_summary(err, tid)
                 except Exception as err:
@@ -250,6 +408,23 @@ class BackfillWorkflow:
                 self._update_details()
 
         await asyncio.gather(
-            *(_run_partition(idx, spec) for idx, spec in enumerate(self._unique_tasks))
+            *(_run_partition(idx, spec) for idx, spec in enumerate(batch))
         )
+
+        if remaining:
+            next_input = replace(
+                config,
+                tasks=remaining,
+                _continuation=_BackfillContinuation(
+                    start_index=self._start_index + len(batch),
+                    total_partitions=self._total,
+                    completed=self._completed,
+                    succeeded=self._succeeded,
+                    failed=self._failed,
+                    failed_ids=sorted(self._failed_ids),
+                    results=_bound_backfill_results(self._results),
+                ),
+            )
+            workflow.continue_as_new(next_input)
+
         return self.get_status()

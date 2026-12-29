@@ -3,16 +3,19 @@
 This models Luigi's `resources = {"postgres": 2, "gpu": 1}` semaphore across
 independent DAG runs using Temporal's Entity Workflow (Actor) pattern:
 
-- `acquire` is a Workflow Update that blocks atomically until all requested
-  resources are simultaneously available (avoiding multi-resource deadlocks),
-  enforces per-resource FIFO ordering so large requests are never starved, and
-  is idempotent per `lease_id`.
-- `release` is a Workflow Signal that frees a held lease.
-- `renew_lease` extends a held lease's TTL when `lease_ttl_seconds` is
-  enabled (self-healing leases leaked by hard workflow termination).
-- When `continue_as_new_threshold` is reached (or Temporal suggests CAN),
-  queued `acquire` updates yield `False` so `all_handlers_finished()` drains
-  promptly and `continue_as_new` rotates history without deadlocking.
+- `try_acquire` is a synchronous, non-blocking Workflow Update that grants a
+  lease immediately when capacity is available or enqueues the caller in strict
+  per-resource FIFO order without holding a Temporal in-flight Update slot open
+  (avoiding Temporal's `maxInFlightUpdates` limit and cross-pool starvation).
+- `check_lease` is a read-only Query (zero history events) that queued callers
+  poll until promoted into a lease.
+- `release` is a Workflow Signal that frees a held lease (or cancels a queued
+  waiter) and immediately promotes eligible FIFO waiters into leases.
+- `renew_lease` extends a held lease's TTL when `lease_ttl_seconds` is enabled
+  (self-healing leases leaked by hard workflow termination).
+- `continue_as_new_threshold` rotates workflow history cleanly via
+  Continue-As-New while preserving active leases, FIFO waiter order, and
+  failure tombstones.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Any
 
 from temporalio import workflow
 from temporalio.exceptions import ApplicationError
@@ -28,7 +32,8 @@ from gooigi._formatting import format_resource_pool_current_details
 
 DEFAULT_RESOURCE_MANAGER_ID = "resource-manager"
 _MAX_CANCELLED_LEASES = 2000
-_CAN_WAITER_GRACE_SECONDS = 2.0
+_MAX_FAILED_WAITERS = 2000
+_MIN_WAITER_TTL_SECONDS = 60.0
 _MAX_CURRENT_DETAILS_LEASES = 100
 _MAX_CURRENT_DETAILS_WAITERS = 100
 
@@ -42,12 +47,16 @@ class ResourceState:
         leases: Currently held leases mapping `lease_id` to `{resource: units}`.
         continue_as_new_threshold: Number of acquire/release/renew operations
             before rotating workflow history via Continue-As-New.
-        waiters: Pending waiters mapping `lease_id` to `{resource: units}`.
+        waiters: Queued waiters mapping `lease_id` to `{resource: units}`.
         lease_ttl_seconds: Optional lease expiration TTL in seconds, or `None`
             to disable automatic lease expiration.
         lease_expires_at: Internal workflow-time deadlines keyed by `lease_id`.
         cancelled_leases: Recently cancelled lease IDs carried across rotation.
         waiter_order: FIFO waiter order preserved across Continue-As-New.
+        waiter_expires_at: Optional workflow-time expiry deadlines for queued
+            waiters.
+        failed_waiters: Tombstones for queued waiters rejected by runtime
+            capacity reductions (`lease_id -> [error_type, message]`).
     """
 
     capacity: dict[str, int]
@@ -58,6 +67,8 @@ class ResourceState:
     lease_expires_at: dict[str, float] = field(default_factory=dict)
     cancelled_leases: list[str] = field(default_factory=list)
     waiter_order: list[str] = field(default_factory=list)
+    waiter_expires_at: dict[str, float] = field(default_factory=dict)
+    failed_waiters: dict[str, list[str]] = field(default_factory=dict)
 
 
 @workflow.defn
@@ -75,20 +86,23 @@ class ResourceManagerWorkflow:
         )
         self._waiters: dict[str, dict[str, int]] = {}
         self._waiter_queue: list[str] = []
-        self._waiter_priority: dict[str, int] = {
-            lid: idx for idx, lid in enumerate(state.waiter_order)
-        }
-        self._pending_can_waiters: dict[str, dict[str, int]] = {
-            lid: dict(state.waiters[lid])
-            for lid in state.waiter_order
-            if lid in state.waiters
-        }
-        self._can_waiters_deadline: float | None = None
-        self._can_waiter_order: list[str] = []
-        self._can_waiter_reqs: dict[str, dict[str, int]] = {}
+        self._waiter_expires_at: dict[str, float] = {}
+        for lid in state.waiter_order:
+            req = state.waiters.get(lid)
+            if req is None:
+                continue
+            self._waiters[lid] = dict(req)
+            self._waiter_queue.append(lid)
+            exp = state.waiter_expires_at.get(lid)
+            if exp is not None:
+                self._waiter_expires_at[lid] = exp
         self._cancelled_leases: dict[str, None] = dict.fromkeys(
             state.cancelled_leases[-_MAX_CANCELLED_LEASES:]
         )
+        self._failed_waiters: dict[str, tuple[str, str]] = {}
+        for lid, pair in list(state.failed_waiters.items())[-_MAX_FAILED_WAITERS:]:
+            if isinstance(pair, list) and len(pair) == 2:
+                self._failed_waiters[lid] = (str(pair[0]), str(pair[1]))
         self._ops: int = 0
 
     def _mark_lease_cancelled(self, lease_id: str) -> None:
@@ -97,52 +111,151 @@ class ResourceManagerWorkflow:
             oldest = next(iter(self._cancelled_leases))
             self._cancelled_leases.pop(oldest, None)
 
+    def _mark_waiter_failed(self, lease_id: str, err_type: str, message: str) -> None:
+        self._failed_waiters[lease_id] = (err_type, message)
+        while len(self._failed_waiters) > _MAX_FAILED_WAITERS:
+            oldest = next(iter(self._failed_waiters))
+            self._failed_waiters.pop(oldest, None)
+
     def _should_continue_as_new(self) -> bool:
         return (
             self._ops >= self._state.continue_as_new_threshold
             or workflow.info().is_continue_as_new_suggested()
         )
 
+    def _used(self, name: str) -> int:
+        return sum(lease.get(name, 0) for lease in self._state.leases.values())
+
+    def _can_allocate(self, req: dict[str, int]) -> bool:
+        return all(
+            self._used(name) + amount <= self._state.capacity.get(name, 0)
+            for name, amount in req.items()
+        )
+
+    def _exceeds_capacity(self, req: dict[str, int]) -> tuple[str, int, int] | None:
+        for name, amount in req.items():
+            cap = self._state.capacity.get(name, 0)
+            if amount > cap:
+                return (name, amount, cap)
+        return None
+
+    def _blocked_by_earlier_waiter(self, lease_id: str, req: dict[str, int]) -> bool:
+        """Enforce FIFO fairness across overlapping resource requests."""
+        needed = {name for name, amt in req.items() if amt > 0}
+        if not needed:
+            return False
+        for other_id in self._waiter_queue:
+            if other_id == lease_id:
+                return False
+            other_req = self._waiters.get(other_id)
+            if other_req is not None and any(
+                other_req.get(name, 0) > 0 for name in needed
+            ):
+                return True
+        return False
+
+    def _can_allocate_for(self, lease_id: str, req: dict[str, int]) -> bool:
+        return not self._blocked_by_earlier_waiter(
+            lease_id, req
+        ) and self._can_allocate(req)
+
+    def _grant_lease(self, lease_id: str, req: dict[str, int]) -> None:
+        self._state.leases[lease_id] = dict(req)
+        if self._state.lease_ttl_seconds is not None:
+            self._state.lease_expires_at[lease_id] = (
+                workflow.time() + self._state.lease_ttl_seconds
+            )
+        self._waiters.pop(lease_id, None)
+        self._waiter_expires_at.pop(lease_id, None)
+        if lease_id in self._waiter_queue:
+            self._waiter_queue.remove(lease_id)
+        workflow.logger.debug("Acquired lease %s: %s", lease_id, req)
+
+    def _fail_impossible_waiters(self) -> bool:
+        """Evict queued waiters whose requests exceed current capacity."""
+        changed = False
+        for lid in list(self._waiter_queue):
+            req = self._waiters.get(lid)
+            if req is None:
+                continue
+            exceeded = self._exceeds_capacity(req)
+            if exceeded is not None:
+                name, amount, cap = exceeded
+                msg = (
+                    f"Requested {amount} of resource {name!r}, "
+                    f"exceeding updated capacity {cap}"
+                )
+                self._waiters.pop(lid, None)
+                self._waiter_expires_at.pop(lid, None)
+                self._waiter_queue.remove(lid)
+                self._mark_waiter_failed(lid, "CapacityReducedError", msg)
+                changed = True
+        return changed
+
+    def _promote_waiters(self) -> bool:
+        """Promote eligible queued waiters into active leases in strict FIFO order."""
+        changed = self._fail_impossible_waiters()
+        if not self._waiter_queue:
+            return changed
+
+        while True:
+            promoted_any = False
+            for lid in list(self._waiter_queue):
+                req = self._waiters.get(lid)
+                if req is None:
+                    self._waiter_queue.remove(lid)
+                    continue
+                if lid in self._cancelled_leases:
+                    self._waiters.pop(lid, None)
+                    self._waiter_expires_at.pop(lid, None)
+                    self._waiter_queue.remove(lid)
+                    changed = True
+                    promoted_any = True
+                    continue
+                if self._can_allocate_for(lid, req):
+                    self._grant_lease(lid, req)
+                    changed = True
+                    promoted_any = True
+            if not promoted_any:
+                break
+        return changed
+
     def _reap_expired_leases(self) -> bool:
-        """Evict any leases whose TTL has elapsed."""
-        if not self._state.lease_expires_at:
-            return False
+        """Evict leases and abandoned waiters whose TTL has elapsed."""
         now = workflow.time()
-        expired = [
+        changed = False
+
+        for lid in [
             lid for lid, exp in self._state.lease_expires_at.items() if exp <= now
-        ]
-        if not expired:
-            return False
-        for lid in expired:
+        ]:
             self._state.lease_expires_at.pop(lid, None)
             removed = self._state.leases.pop(lid, None)
             if removed is not None:
+                changed = True
                 workflow.logger.warning(
                     "Expired stale resource lease %s: %s", lid, removed
                 )
-        self._update_current_details()
-        return True
 
-    def _expire_pending_can_waiters(self) -> bool:
-        if (
-            self._pending_can_waiters
-            and self._can_waiters_deadline is not None
-            and workflow.time() >= self._can_waiters_deadline
-        ):
-            self._pending_can_waiters.clear()
-            self._can_waiters_deadline = None
-            return True
-        return False
+        for lid in [lid for lid, exp in self._waiter_expires_at.items() if exp <= now]:
+            self._waiter_expires_at.pop(lid, None)
+            removed_w = self._waiters.pop(lid, None)
+            if lid in self._waiter_queue:
+                self._waiter_queue.remove(lid)
+            if removed_w is not None:
+                changed = True
+                workflow.logger.warning(
+                    "Expired stale resource waiter %s: %s", lid, removed_w
+                )
 
-    def _next_expiry_timeout(self) -> timedelta | None:
+        if changed:
+            self._promote_waiters()
+            self._update_current_details()
+        return changed
+
+    def _earliest_expiry(self) -> float | None:
         deadlines = list(self._state.lease_expires_at.values())
-        if self._pending_can_waiters and self._can_waiters_deadline is not None:
-            deadlines.append(self._can_waiters_deadline)
-        if not deadlines:
-            return None
-        earliest = min(deadlines)
-        delay = max(0.05, earliest - workflow.time())
-        return timedelta(seconds=delay)
+        deadlines.extend(self._waiter_expires_at.values())
+        return min(deadlines) if deadlines else None
 
     def _update_current_details(self) -> None:
         workflow.set_current_details(
@@ -159,139 +272,71 @@ class ResourceManagerWorkflow:
     @workflow.run
     async def run(self, state: ResourceState) -> None:
         """Run indefinitely, calling Continue-As-New once the operation threshold is reached."""
-        if self._pending_can_waiters:
-            self._can_waiters_deadline = workflow.time() + _CAN_WAITER_GRACE_SECONDS
+        self._promote_waiters()
         self._update_current_details()
         while True:
             self._reap_expired_leases()
-            self._expire_pending_can_waiters()
             if self._should_continue_as_new() and workflow.all_handlers_finished():
                 break
-            timeout = self._next_expiry_timeout()
+            armed_expiry = self._earliest_expiry()
+            timeout = (
+                timedelta(seconds=max(0.05, armed_expiry - workflow.time()))
+                if armed_expiry is not None
+                else None
+            )
+
+            def _should_wake(armed: float | None = armed_expiry) -> bool:
+                if self._should_continue_as_new() and workflow.all_handlers_finished():
+                    return True
+                cur = self._earliest_expiry()
+                return cur is not None and (armed is None or cur < armed)
+
             with contextlib.suppress(TimeoutError):
-                await workflow.wait_condition(
-                    lambda: (
-                        self._should_continue_as_new()
-                        and workflow.all_handlers_finished()
-                    ),
-                    timeout=timeout,
-                )
+                await workflow.wait_condition(_should_wake, timeout=timeout)
 
         workflow.logger.debug(
-            "Rotating ResourceManagerWorkflow via Continue-As-New (%d ops, %d active leases)",
+            "Rotating ResourceManagerWorkflow via Continue-As-New (%d ops, %d active leases, %d waiters)",
             self._ops,
             len(self._state.leases),
+            len(self._waiters),
         )
         self._state.cancelled_leases = list(self._cancelled_leases)
-        self._state.waiter_order = list(self._can_waiter_order)
+        self._state.waiter_order = list(self._waiter_queue)
         self._state.waiters = {
-            lid: dict(self._can_waiter_reqs[lid])
-            for lid in self._can_waiter_order
-            if lid in self._can_waiter_reqs
+            lid: dict(self._waiters[lid])
+            for lid in self._waiter_queue
+            if lid in self._waiters
+        }
+        self._state.waiter_expires_at = {
+            lid: exp
+            for lid, exp in self._waiter_expires_at.items()
+            if lid in self._state.waiters
+        }
+        self._state.failed_waiters = {
+            lid: [err_type, msg]
+            for lid, (err_type, msg) in self._failed_waiters.items()
         }
         workflow.continue_as_new(self._state)
 
-    def _used(self, name: str) -> int:
-        return sum(lease.get(name, 0) for lease in self._state.leases.values())
-
-    def _can_allocate(self, req: dict[str, int]) -> bool:
-        return all(
-            self._used(name) + amount <= self._state.capacity.get(name, 0)
-            for name, amount in req.items()
-        )
-
-    def _blocked_by_earlier_waiter(self, lease_id: str, req: dict[str, int]) -> bool:
-        """Enforce FIFO fairness across overlapping resource requests."""
-        self._expire_pending_can_waiters()
-        needed = {name for name, amt in req.items() if amt > 0}
-        if not needed:
-            return False
-        if self._pending_can_waiters:
-            my_prio = self._waiter_priority.get(lease_id)
-            for other_id, pending_req in self._pending_can_waiters.items():
-                if other_id == lease_id:
-                    continue
-                other_prio = self._waiter_priority.get(other_id)
-                if (
-                    other_prio is not None
-                    and (my_prio is None or other_prio < my_prio)
-                    and any(pending_req.get(name, 0) > 0 for name in needed)
-                ):
-                    return True
-        for other_id in self._waiter_queue:
-            if other_id == lease_id:
-                return False
-            other_req = self._waiters.get(other_id)
-            if other_req is None:
-                continue
-            if any(other_req.get(name, 0) > 0 for name in needed):
-                return True
-        return False
-
-    def _exceeds_capacity(self, req: dict[str, int]) -> tuple[str, int, int] | None:
-        """Return `(name, amount, cap)` if `req` can no longer fit in current capacity."""
-        for name, amount in req.items():
-            cap = self._state.capacity.get(name, 0)
-            if amount > cap:
-                return (name, amount, cap)
-        return None
-
-    def _enqueue_waiter(self, lease_id: str, req: dict[str, int]) -> None:
-        if lease_id not in self._waiters:
-            prio = self._waiter_priority.get(lease_id)
-            if prio is not None:
-                insert_at = len(self._waiter_queue)
-                for idx, existing_id in enumerate(self._waiter_queue):
-                    existing_prio = self._waiter_priority.get(existing_id)
-                    if existing_prio is None or prio < existing_prio:
-                        insert_at = idx
-                        break
-                self._waiter_queue.insert(insert_at, lease_id)
-            else:
-                self._waiter_queue.append(lease_id)
-        self._waiters[lease_id] = dict(req)
-
-    def _record_can_waiter(self, lease_id: str, req: dict[str, int]) -> None:
-        for queued_id in self._waiter_queue:
-            if queued_id not in self._can_waiter_order:
-                self._can_waiter_order.append(queued_id)
-                queued_req = self._waiters.get(queued_id)
-                if queued_req is not None:
-                    self._can_waiter_reqs[queued_id] = dict(queued_req)
-        if lease_id not in self._can_waiter_order:
-            self._can_waiter_order.append(lease_id)
-        self._can_waiter_reqs[lease_id] = dict(req)
-
-    def _can_allocate_for(self, lease_id: str, req: dict[str, int]) -> bool:
-        return not self._blocked_by_earlier_waiter(
-            lease_id, req
-        ) and self._can_allocate(req)
-
     @workflow.update
-    async def acquire(self, lease_id: str, req: dict[str, int]) -> bool:
-        """Atomically acquire all requested resources for `lease_id`.
+    def try_acquire(self, lease_id: str, req: dict[str, int]) -> dict[str, Any]:
+        """Non-blocking acquire: grant immediately or enqueue in strict FIFO order.
 
-        Returns `True` when the lease is held, or `False` if the resource
-        manager is rotating via Continue-As-New and the caller should retry.
-
-        * Idempotent on `lease_id`: retrying while holding a lease succeeds
-          immediately without double-charging.
-        * FIFO-fair: overlapping resource requests are granted in arrival order
-          so large multi-unit requests cannot be starved.
-        * Fails immediately if `set_capacity` lowers capacity below the
-          request (including capacity `0`) while waiting.
+        Returns immediately with ``status`` equal to ``"acquired"`` or
+        ``"queued"`` without holding a Temporal in-flight Update slot open.
+        Queued callers poll the read-only :meth:`check_lease` Query until
+        promoted into a lease.
         """
         self._ops += 1
         self._reap_expired_leases()
-        self._pending_can_waiters.pop(lease_id, None)
-        if not self._pending_can_waiters:
-            self._can_waiters_deadline = None
 
         if lease_id in self._cancelled_leases:
             self._cancelled_leases.pop(lease_id, None)
             self._waiters.pop(lease_id, None)
+            self._waiter_expires_at.pop(lease_id, None)
             if lease_id in self._waiter_queue:
                 self._waiter_queue.remove(lease_id)
+            self._promote_waiters()
             self._update_current_details()
             raise ApplicationError(
                 f"Resource lease {lease_id!r} was released before acquisition completed.",
@@ -299,81 +344,58 @@ class ResourceManagerWorkflow:
                 non_retryable=True,
             )
 
+        if lease_id in self._failed_waiters:
+            err_type, err_msg = self._failed_waiters.pop(lease_id)
+            raise ApplicationError(err_msg, type=err_type, non_retryable=True)
+
         if lease_id in self._state.leases:
             if self._state.lease_ttl_seconds is not None:
                 self._state.lease_expires_at[lease_id] = (
                     workflow.time() + self._state.lease_ttl_seconds
                 )
-            return True
+            return {
+                "status": "acquired",
+                "acquired": True,
+                "lease_ttl_seconds": self._state.lease_ttl_seconds,
+            }
 
-        if not self._can_allocate_for(lease_id, req):
-            if self._should_continue_as_new():
-                self._record_can_waiter(lease_id, req)
-                return False
-            self._enqueue_waiter(lease_id, req)
+        exceeded = self._exceeds_capacity(req)
+        if exceeded is not None:
+            name, amount, cap = exceeded
+            raise ApplicationError(
+                f"Requested {amount} of resource {name!r}, exceeding updated capacity {cap}",
+                type="CapacityReducedError",
+                non_retryable=True,
+            )
+
+        if self._can_allocate_for(lease_id, req):
+            self._grant_lease(lease_id, req)
             self._update_current_details()
+            return {
+                "status": "acquired",
+                "acquired": True,
+                "lease_ttl_seconds": self._state.lease_ttl_seconds,
+            }
 
-        try:
-            while lease_id not in self._state.leases:
-                if lease_id in self._cancelled_leases:
-                    self._cancelled_leases.pop(lease_id, None)
-                    raise ApplicationError(
-                        f"Resource lease {lease_id!r} was released before acquisition completed.",
-                        type="LeaseCancelled",
-                        non_retryable=True,
-                    )
-                self._reap_expired_leases()
-                exceeded = self._exceeds_capacity(req)
-                if exceeded is not None:
-                    name, amount, cap = exceeded
-                    raise ApplicationError(
-                        f"Requested {amount} of resource {name!r}, exceeding updated capacity {cap}",
-                        type="CapacityReducedError",
-                        non_retryable=True,
-                    )
-                if self._should_continue_as_new():
-                    self._record_can_waiter(lease_id, req)
-                    return False
-                if self._can_allocate_for(lease_id, req):
-                    break
-                timeout = self._next_expiry_timeout()
-                with contextlib.suppress(TimeoutError):
-                    await workflow.wait_condition(
-                        lambda: (
-                            lease_id in self._state.leases
-                            or lease_id in self._cancelled_leases
-                            or self._exceeds_capacity(req) is not None
-                            or self._can_allocate_for(lease_id, req)
-                            or self._should_continue_as_new()
-                        ),
-                        timeout=timeout,
-                    )
+        if lease_id not in self._waiters:
+            self._waiter_queue.append(lease_id)
+        self._waiters[lease_id] = dict(req)
+        if self._state.lease_ttl_seconds is not None:
+            waiter_ttl = max(_MIN_WAITER_TTL_SECONDS, self._state.lease_ttl_seconds)
+            self._waiter_expires_at[lease_id] = workflow.time() + waiter_ttl
+        self._update_current_details()
+        return {
+            "status": "queued",
+            "acquired": False,
+            "lease_ttl_seconds": self._state.lease_ttl_seconds,
+            "position": self._waiter_queue.index(lease_id),
+        }
 
-            if lease_id in self._cancelled_leases:
-                self._cancelled_leases.pop(lease_id, None)
-                raise ApplicationError(
-                    f"Resource lease {lease_id!r} was released before acquisition completed.",
-                    type="LeaseCancelled",
-                    non_retryable=True,
-                )
-
-            if lease_id not in self._state.leases:
-                self._state.leases[lease_id] = dict(req)
-                if self._state.lease_ttl_seconds is not None:
-                    self._state.lease_expires_at[lease_id] = (
-                        workflow.time() + self._state.lease_ttl_seconds
-                    )
-                workflow.logger.debug("Acquired lease %s: %s", lease_id, req)
-            return True
-        finally:
-            self._waiters.pop(lease_id, None)
-            if lease_id in self._waiter_queue:
-                self._waiter_queue.remove(lease_id)
-            self._update_current_details()
-
-    @acquire.validator
-    def validate_acquire(self, lease_id: str, req: dict[str, int]) -> None:
+    @try_acquire.validator
+    def validate_try_acquire(self, lease_id: str, req: dict[str, int]) -> None:
         """Reject negative resource requests or requests exceeding configured capacity."""
+        if lease_id in self._state.leases:
+            return
         for name, amount in req.items():
             if amount < 0:
                 raise ValueError(
@@ -385,14 +407,40 @@ class ResourceManagerWorkflow:
                     f"Requested {amount} of resource {name!r}, exceeding capacity {cap}"
                 )
 
+    @workflow.query
+    def check_lease(self, lease_id: str) -> dict[str, Any]:
+        """Read-only status check for a queued or active lease (zero history cost)."""
+        if lease_id in self._state.leases:
+            return {
+                "status": "acquired",
+                "acquired": True,
+                "lease_ttl_seconds": self._state.lease_ttl_seconds,
+            }
+        if lease_id in self._cancelled_leases:
+            return {"status": "cancelled", "acquired": False}
+        if lease_id in self._failed_waiters:
+            err_type, err_msg = self._failed_waiters[lease_id]
+            return {
+                "status": "failed",
+                "acquired": False,
+                "error_type": err_type,
+                "error": err_msg,
+            }
+        if lease_id in self._waiters:
+            return {
+                "status": "queued",
+                "acquired": False,
+                "lease_ttl_seconds": self._state.lease_ttl_seconds,
+            }
+        return {"status": "not_found", "acquired": False}
+
     @workflow.signal
     def release(self, lease_id: str) -> None:
         """Release all resources associated with `lease_id` (or cancel a waiting acquire)."""
         self._ops += 1
         self._state.lease_expires_at.pop(lease_id, None)
-        self._pending_can_waiters.pop(lease_id, None)
-        if not self._pending_can_waiters:
-            self._can_waiters_deadline = None
+        self._waiter_expires_at.pop(lease_id, None)
+        self._failed_waiters.pop(lease_id, None)
         removed = self._state.leases.pop(lease_id, None)
         waiter_removed = self._waiters.pop(lease_id, None)
         if lease_id in self._waiter_queue:
@@ -405,9 +453,9 @@ class ResourceManagerWorkflow:
             )
             self._mark_lease_cancelled(lease_id)
         else:
-            # Guard against a release signal arriving before an in-flight acquire
-            # update (for example, when a DAG is cancelled while waiting to enqueue).
+            # Guard against a release signal arriving before try_acquire.
             self._mark_lease_cancelled(lease_id)
+        self._promote_waiters()
         self._update_current_details()
 
     @workflow.update
@@ -429,6 +477,7 @@ class ResourceManagerWorkflow:
         for name, limit in capacity.items():
             if limit >= 0:
                 self._state.capacity[name] = limit
+        self._promote_waiters()
         self._update_current_details()
 
     @workflow.signal
@@ -442,6 +491,7 @@ class ResourceManagerWorkflow:
         self._ops += 1
         for name in names:
             self._state.capacity.pop(name, None)
+        self._promote_waiters()
         self._update_current_details()
 
     @workflow.query
@@ -454,4 +504,5 @@ class ResourceManagerWorkflow:
             waiters={k: dict(v) for k, v in self._waiters.items()},
             lease_ttl_seconds=self._state.lease_ttl_seconds,
             lease_expires_at=dict(self._state.lease_expires_at),
+            waiter_order=list(self._waiter_queue),
         )

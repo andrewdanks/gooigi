@@ -37,6 +37,7 @@ _PENDING_ACTIVITY_STATES: dict[int, str] = {
 _REQUIRES_ACTIVITY_TYPES = frozenset({"requires"})
 _COMPLETE_ACTIVITY_TYPES = frozenset({"is_complete"})
 _RUN_ACTIVITY_TYPES = frozenset({"run"})
+_RESOLVE_ACTIVITY_TYPES = frozenset({"resolve_spec"})
 
 MAX_HISTORY_EVENTS = 10_000
 HISTORY_PAGE_SIZE = 250
@@ -106,11 +107,13 @@ def summary_to_snapshot(summary: ExecutionSummary) -> DAGSnapshot:
         module_name = class_part.rsplit(".", 1)[0] if "." in class_part else ""
         nodes[tid] = TaskNodeSnapshot(
             task_id=tid,
-            label=tid,
+            label=outcome.label or tid,
             class_name=class_name,
             module=module_name,
             status=outcome.status,
             error=outcome.error,
+            started_at=outcome.started_at,
+            finished_at=outcome.finished_at,
         )
     return DAGSnapshot(root_task_id=summary.root_task_id, nodes=nodes, edges=[])
 
@@ -134,8 +137,8 @@ def overlay_summary_onto_snapshot(
                 error_traceback=existing.error_traceback,
                 task_queue=existing.task_queue,
                 resources=dict(existing.resources),
-                started_at=existing.started_at,
-                finished_at=existing.finished_at,
+                started_at=existing.started_at or outcome.started_at,
+                finished_at=existing.finished_at or outcome.finished_at,
                 is_dynamic=existing.is_dynamic,
             )
         else:
@@ -146,11 +149,13 @@ def overlay_summary_onto_snapshot(
             module_name = class_part.rsplit(".", 1)[0] if "." in class_part else ""
             nodes[tid] = TaskNodeSnapshot(
                 task_id=tid,
-                label=tid,
+                label=outcome.label or tid,
                 class_name=class_name,
                 module=module_name,
                 status=outcome.status,
                 error=outcome.error,
+                started_at=outcome.started_at,
+                finished_at=outcome.finished_at,
             )
     return DAGSnapshot(
         root_task_id=snap.root_task_id or summary.root_task_id,
@@ -358,6 +363,11 @@ async def reconstruct_snapshot_from_history(
     digest_length = detected_len if detected_len is not None else 16
 
     root_task_id = ""
+    placeholder_root_spec: TaskSpec | None = None
+    started_root_id: str | None = None
+    first_executed_task_id: str | None = None
+    has_logical_date_param = False
+    resolve_root_spec_flag = False
     resource_manager_id: str | None = None
     specs: dict[str, TaskSpec] = {}
     statuses: dict[str, TaskStatus] = {}
@@ -372,6 +382,8 @@ async def reconstruct_snapshot_from_history(
     scheduled_requires: dict[int, str] = {}
     scheduled_complete: dict[int, str] = {}
     scheduled_run: dict[int, str] = {}
+    scheduled_resolve: dict[int, TaskSpec] = {}
+    executed_task_ids: set[str] = set()
 
     final_summary: ExecutionSummary | None = None
     closed_reason: str | None = None
@@ -391,9 +403,14 @@ async def reconstruct_snapshot_from_history(
             args = decoded_by_event.get(ev.event_id)
             if args and isinstance(args[0], Mapping):
                 cfg = args[0]
+                has_logical_date_param = bool(cfg.get("logical_date_param"))
+                resolve_root_spec_flag = bool(cfg.get("resolve_root_spec"))
                 root_spec = TaskSpec.from_dict(cfg.get("root"))
                 if root_spec is not None:
-                    root_task_id = _register_spec(root_spec)
+                    placeholder_root_spec = root_spec
+                    if not has_logical_date_param and not resolve_root_spec_flag:
+                        root_task_id = _register_spec(root_spec)
+                        started_root_id = root_task_id
                 rm_val = cfg.get("resource_manager_id")
                 if isinstance(rm_val, str) and rm_val:
                     resource_manager_id = rm_val
@@ -408,7 +425,13 @@ async def reconstruct_snapshot_from_history(
             spec = TaskSpec.from_dict(args[0])
             if spec is None:
                 continue
+            if act_type in _RESOLVE_ACTIVITY_TYPES:
+                scheduled_resolve[ev.event_id] = spec
+                continue
             tid = _register_spec(spec)
+            executed_task_ids.add(tid)
+            if first_executed_task_id is None:
+                first_executed_task_id = tid
 
             if act_type in _REQUIRES_ACTIVITY_TYPES:
                 scheduled_requires[ev.event_id] = tid
@@ -432,7 +455,12 @@ async def reconstruct_snapshot_from_history(
         elif ev_type == "activity_task_completed_event_attributes":
             comp_attr = ev.activity_task_completed_event_attributes
             sched_id = comp_attr.scheduled_event_id
-            if sched_id in scheduled_requires:
+            if sched_id in scheduled_resolve:
+                res = decoded_by_event.get(ev.event_id)
+                resolved_spec = TaskSpec.from_dict(res[0]) if res else None
+                if resolved_spec is not None and not has_logical_date_param:
+                    root_task_id = _register_spec(resolved_spec)
+            elif sched_id in scheduled_requires:
                 parent_id = scheduled_requires[sched_id]
                 res = decoded_by_event.get(ev.event_id)
                 if res and isinstance(res[0], list):
@@ -471,11 +499,16 @@ async def reconstruct_snapshot_from_history(
         elif ev_type == "activity_task_failed_event_attributes":
             fail_attr = ev.activity_task_failed_event_attributes
             sched_id = fail_attr.scheduled_event_id
-            tid_opt = (
-                scheduled_run.get(sched_id)
-                or scheduled_requires.get(sched_id)
-                or scheduled_complete.get(sched_id)
-            )
+            if sched_id in scheduled_resolve:
+                tid_opt = _register_spec(scheduled_resolve[sched_id])
+                if not root_task_id:
+                    root_task_id = tid_opt
+            else:
+                tid_opt = (
+                    scheduled_run.get(sched_id)
+                    or scheduled_requires.get(sched_id)
+                    or scheduled_complete.get(sched_id)
+                )
             if tid_opt is not None:
                 _, err_msg = extract_failure_message(fail_attr.failure)
                 statuses[tid_opt] = TaskStatus.FAILED
@@ -489,11 +522,16 @@ async def reconstruct_snapshot_from_history(
         elif ev_type == "activity_task_timed_out_event_attributes":
             to_attr = ev.activity_task_timed_out_event_attributes
             sched_id = to_attr.scheduled_event_id
-            tid_opt = (
-                scheduled_run.get(sched_id)
-                or scheduled_requires.get(sched_id)
-                or scheduled_complete.get(sched_id)
-            )
+            if sched_id in scheduled_resolve:
+                tid_opt = _register_spec(scheduled_resolve[sched_id])
+                if not root_task_id:
+                    root_task_id = tid_opt
+            else:
+                tid_opt = (
+                    scheduled_run.get(sched_id)
+                    or scheduled_requires.get(sched_id)
+                    or scheduled_complete.get(sched_id)
+                )
             if tid_opt is not None:
                 _, err_msg = extract_failure_message(to_attr.failure)
                 statuses[tid_opt] = TaskStatus.FAILED
@@ -554,12 +592,26 @@ async def reconstruct_snapshot_from_history(
 
     # Overlay authoritative final outcomes (e.g. UPSTREAM_FAILED propagation)
     if final_summary is not None:
-        if not root_task_id and final_summary.root_task_id:
+        if final_summary.root_task_id:
+            if (
+                started_root_id is not None
+                and started_root_id != final_summary.root_task_id
+                and started_root_id not in executed_task_ids
+                and started_root_id not in final_summary.outcomes
+            ):
+                specs.pop(started_root_id, None)
+                statuses.pop(started_root_id, None)
             root_task_id = final_summary.root_task_id
         for tid, outcome in final_summary.outcomes.items():
             statuses[tid] = outcome.status
             if outcome.error is not None:
                 errors[tid] = outcome.error
+
+    if not root_task_id:
+        if first_executed_task_id is not None:
+            root_task_id = first_executed_task_id
+        elif placeholder_root_spec is not None:
+            root_task_id = _register_spec(placeholder_root_spec)
 
     # Mark remaining in-flight tasks terminal when the workflow itself closed
     # via cancellation, termination, or timeout so snapshots never stay stuck RUNNING.

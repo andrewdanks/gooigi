@@ -30,6 +30,7 @@ from temporalio.client import (
 from temporalio.service import RPCError
 
 from gooigi._formatting import coerce_execution_summary as _coerce_summary
+from gooigi.backfill import BackfillStatus, BackfillWorkflow
 from gooigi.codec import (
     apply_task_config_override,
     instantiate_task_class,
@@ -70,7 +71,7 @@ from gooigi.ui.introspect import (
 from gooigi.worker import extract_summary_from_error, start_dag_workflow
 from gooigi.workflow import DAGRunInput, DAGWorkflow
 
-_STATUS_QUERY_MAP: dict[str, str] = {
+WORKFLOW_STATUS_QUERY_MAP: dict[str, str] = {
     "RUNNING": "Running",
     "COMPLETED": "Completed",
     "FAILED": "Failed",
@@ -79,6 +80,7 @@ _STATUS_QUERY_MAP: dict[str, str] = {
     "TIMED_OUT": "TimedOut",
     "CONTINUED_AS_NEW": "ContinuedAsNew",
 }
+_STATUS_QUERY_MAP = WORKFLOW_STATUS_QUERY_MAP
 
 _DEFAULT_WF_ID_RE = re.compile(r"^gooigi-(.+)-[0-9a-f]{8}$")
 _CLOSED_CACHE_MAX = 128
@@ -158,19 +160,23 @@ class GooigiInspector:
         self.allowed_modules: tuple[str, ...] | None = (
             tuple(allowed_modules) if allowed_modules is not None else None
         )
-        self._closed_cache: OrderedDict[tuple[str, str], DAGSnapshot] = OrderedDict()
+        self._closed_cache: OrderedDict[tuple[str, str], tuple[DAGSnapshot, bool]] = (
+            OrderedDict()
+        )
         self._unavailable_cache: dict[tuple[str, str], tuple[float, str]] = {}
         _ensure_cwd_on_path()
 
-    def _cache_get(self, key: tuple[str, str]) -> DAGSnapshot | None:
-        snap = self._closed_cache.get(key)
-        if snap is not None:
+    def _cache_get(self, key: tuple[str, str]) -> tuple[DAGSnapshot, bool] | None:
+        entry = self._closed_cache.get(key)
+        if entry is not None:
             self._closed_cache.move_to_end(key)
-        return snap
+        return entry
 
-    def _cache_put(self, key: tuple[str, str], snap: DAGSnapshot) -> None:
+    def _cache_put(
+        self, key: tuple[str, str], snap: DAGSnapshot, *, truncated: bool = False
+    ) -> None:
         self._unavailable_cache.pop(key, None)
-        self._closed_cache[key] = snap
+        self._closed_cache[key] = (snap, truncated)
         self._closed_cache.move_to_end(key)
         while len(self._closed_cache) > _CLOSED_CACHE_MAX:
             self._closed_cache.popitem(last=False)
@@ -336,7 +342,8 @@ class GooigiInspector:
         if wf_status != WorkflowExecutionStatus.RUNNING:
             cached = self._cache_get(cache_key)
             if cached is not None:
-                return cached, "history", None, False
+                cached_snap, cached_truncated = cached
+                return cached_snap, "history", None, cached_truncated
             unavail_reason = self._unavailable_get(cache_key)
             if unavail_reason is not None:
                 return (
@@ -366,8 +373,7 @@ class GooigiInspector:
                                 pass
                         if final_summary is not None:
                             snap = _overlay_summary_onto_snapshot(snap, final_summary)
-                    else:
-                        self._cache_put(cache_key, snap)
+                    self._cache_put(cache_key, snap, truncated=truncated)
                     return snap, "history", None, truncated
             except Exception as err:
                 last_err = f"{type(err).__name__}: {err}"
@@ -445,7 +451,11 @@ class GooigiInspector:
         return DAGSnapshot(root_task_id=""), "unavailable", reason, False
 
     async def get_run_detail(
-        self, workflow_id: str, run_id: str | None = None
+        self,
+        workflow_id: str,
+        run_id: str | None = None,
+        *,
+        verbose: bool = False,
     ) -> dict[str, Any]:
         """Return full DAG graph, live task progress, and execution summary for a workflow."""
         handle: WorkflowHandle[Any, Any] = self.client.get_workflow_handle(
@@ -471,7 +481,10 @@ class GooigiInspector:
             desc.raw_description.pending_activities, self._decode_payloads
         )
 
-        summary = snapshot.to_summary()
+        summary = snapshot.to_summary(
+            started_at=_iso(desc.start_time),
+            finished_at=_iso(desc.close_time),
+        )
         counts = {status.value: count for status, count in summary.counts().items()}
 
         serialized_nodes: dict[str, dict[str, Any]] = {}
@@ -520,7 +533,7 @@ class GooigiInspector:
             "total_tasks": len(serialized_nodes),
             "nodes": serialized_nodes,
             "edges": serialized_edges,
-            "summary_ascii": summary.format_ascii() if serialized_nodes else "",
+            "summary_text": summary.format(verbose=verbose) if serialized_nodes else "",
             "query_source": query_source,
             "snapshot_error": snapshot_error,
             "history_truncated": history_truncated,
@@ -667,6 +680,8 @@ class GooigiInspector:
         task_queue_override: str | None = None,
         resource_manager_id_override: str | None = None,
         max_attempts_override: int | None = None,
+        force_override: bool | None = None,
+        force_upstream_override: bool | None = None,
     ) -> dict[str, Any]:
         """Re-execute a previous :class:`DAGWorkflow` using its original input."""
         handle: WorkflowHandle[Any, Any] = self.client.get_workflow_handle(
@@ -839,6 +854,17 @@ class GooigiInspector:
             else None
         )
 
+        effective_force = (
+            bool(force_override)
+            if force_override is not None
+            else bool(started_cfg.get("force", False))
+        )
+        effective_force_upstream = (
+            bool(force_upstream_override)
+            if force_upstream_override is not None
+            else bool(started_cfg.get("force_upstream", False))
+        )
+
         dag_input = DAGRunInput(
             root=resolved_root_spec,
             resource_manager_id=rm_id,
@@ -862,6 +888,8 @@ class GooigiInspector:
             logical_date_format=logical_date_format,
             resolve_root_spec=resolve_root_spec or needs_remote_resolve,
             root_config_override=root_config_override,
+            force=effective_force,
+            force_upstream=effective_force_upstream,
         )
         target_queue = (task_queue_override or desc.task_queue or "default").strip()
         new_wf_id, new_run_id = await self._start_dag_workflow(
@@ -887,6 +915,8 @@ class GooigiInspector:
         max_attempts: int = 1,
         fail_workflow_on_task_error: bool = True,
         config_override: Mapping[str, Any] | None = None,
+        force: bool = False,
+        force_upstream: bool = False,
     ) -> dict[str, Any]:
         """Start a new :class:`DAGWorkflow` from an ad-hoc ``module:Class`` spec."""
         module_name, class_name = _parse_task_spec_str(task)
@@ -958,6 +988,8 @@ class GooigiInspector:
                 if not instantiated_locally and config_override
                 else None
             ),
+            force=bool(force),
+            force_upstream=bool(force_upstream),
         )
         new_wf_id, new_run_id = await self._start_dag_workflow(
             dag_input,
@@ -1011,6 +1043,231 @@ class GooigiInspector:
         if clean_remove:
             await handle.signal(ResourceManagerWorkflow.remove_capacity, clean_remove)
 
+    async def _load_backfill_status(
+        self,
+        handle: WorkflowHandle[Any, Any],
+        status: WorkflowExecutionStatus | None,
+    ) -> BackfillStatus | None:
+        raw: Any = None
+        if status == WorkflowExecutionStatus.RUNNING:
+            with contextlib.suppress(Exception):
+                raw = await handle.query(
+                    BackfillWorkflow.get_status,
+                    rpc_timeout=timedelta(seconds=2),
+                )
+        elif status == WorkflowExecutionStatus.COMPLETED:
+            with contextlib.suppress(Exception):
+                raw = await handle.result()
+        if raw is None:
+            return None
+        if isinstance(raw, BackfillStatus):
+            return raw
+        if isinstance(raw, Mapping):
+            raw_results = raw.get("results", {})
+            coerced_results: dict[str, ExecutionSummary] = {}
+            if isinstance(raw_results, Mapping):
+                for tid, item in raw_results.items():
+                    with contextlib.suppress(TypeError):
+                        coerced_results[str(tid)] = _coerce_summary(item)
+            return BackfillStatus(
+                total=int(raw.get("total", 0)),
+                completed=int(raw.get("completed", 0)),
+                succeeded=int(raw.get("succeeded", 0)),
+                failed=int(raw.get("failed", 0)),
+                running=int(raw.get("running", 0)),
+                pending=int(raw.get("pending", 0)),
+                results=coerced_results,
+                failed_task_ids=[str(x) for x in raw.get("failed_task_ids", []) or ()],
+            )
+        return None
+
+    async def list_backfills(
+        self, *, limit: int = 50, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List recent :class:`BackfillWorkflow` executions with live/final progress."""
+        clauses = ['WorkflowType = "BackfillWorkflow"']
+        if status:
+            mapped = WORKFLOW_STATUS_QUERY_MAP.get(status.upper())
+            if mapped is None:
+                valid = ", ".join(sorted(WORKFLOW_STATUS_QUERY_MAP))
+                raise ValueError(f"Invalid status {status!r}. Expected one of: {valid}")
+            clauses.append(f'ExecutionStatus = "{mapped}"')
+        query = " AND ".join(clauses)
+        executions: list[WorkflowExecution] = []
+        iterator = self.client.list_workflows(query=query, limit=limit, page_size=limit)
+        async for wf in iterator:
+            executions.append(wf)
+            if len(executions) >= limit:
+                break
+        if not executions:
+            return []
+
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_RM_QUERIES)
+
+        async def _inspect(wf: WorkflowExecution) -> dict[str, Any]:
+            async with sem:
+                handle = self.client.get_workflow_handle(wf.id, run_id=wf.run_id)
+                bf_status = await self._load_backfill_status(handle, wf.status)
+                summary = await self._extract_workflow_summary(wf)
+                return {
+                    "workflow_id": wf.id,
+                    "run_id": wf.run_id,
+                    "status": _status_name(wf.status),
+                    "task_queue": wf.task_queue,
+                    "start_time": _iso(wf.start_time),
+                    "close_time": _iso(wf.close_time),
+                    "summary": summary or wf.id,
+                    "total": bf_status.total if bf_status else None,
+                    "completed": bf_status.completed if bf_status else None,
+                    "succeeded": bf_status.succeeded if bf_status else None,
+                    "failed": bf_status.failed if bf_status else None,
+                    "running": bf_status.running if bf_status else None,
+                    "pending": bf_status.pending if bf_status else None,
+                    "failed_task_ids": list(bf_status.failed_task_ids)
+                    if bf_status
+                    else [],
+                }
+
+        return list(await asyncio.gather(*(_inspect(wf) for wf in executions)))
+
+    async def get_backfill_detail(
+        self, workflow_id: str, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """Return detailed progress and per-partition outcomes for a BackfillWorkflow."""
+        handle = self.client.get_workflow_handle(workflow_id, run_id=run_id)
+        desc = await handle.describe()
+        if desc.workflow_type != "BackfillWorkflow":
+            raise ValueError(
+                f"Workflow {workflow_id!r} has type {desc.workflow_type!r}; "
+                "expected 'BackfillWorkflow'."
+            )
+        bf_status = await self._load_backfill_status(handle, desc.status)
+        partitions: list[dict[str, Any]] = []
+        if bf_status is not None:
+            for tid, summary in bf_status.results.items():
+                errors = [o.error for o in summary.outcomes.values() if o.error]
+                partitions.append(
+                    {
+                        "task_id": tid,
+                        "succeeded": summary.succeeded(),
+                        "counts": {
+                            st.value: cnt
+                            for st, cnt in summary.counts().items()
+                            if cnt > 0
+                        },
+                        "error": errors[0] if errors else None,
+                    }
+                )
+        return {
+            "workflow_id": desc.id,
+            "run_id": desc.run_id,
+            "status": _status_name(desc.status),
+            "task_queue": desc.task_queue,
+            "start_time": _iso(desc.start_time),
+            "close_time": _iso(desc.close_time),
+            "total": bf_status.total if bf_status else 0,
+            "completed": bf_status.completed if bf_status else 0,
+            "succeeded": bf_status.succeeded if bf_status else 0,
+            "failed": bf_status.failed if bf_status else 0,
+            "running": bf_status.running if bf_status else 0,
+            "pending": bf_status.pending if bf_status else 0,
+            "failed_task_ids": list(bf_status.failed_task_ids) if bf_status else [],
+            "partitions": partitions,
+        }
+
+    async def cancel_backfill(
+        self, workflow_id: str, run_id: str | None = None
+    ) -> None:
+        """Request cancellation of a running :class:`BackfillWorkflow`."""
+        handle = self.client.get_workflow_handle(workflow_id, run_id=run_id)
+        desc = await handle.describe()
+        if desc.workflow_type != "BackfillWorkflow":
+            raise ValueError(
+                f"Refusing to cancel workflow {workflow_id!r} of type "
+                f"{desc.workflow_type!r}; expected 'BackfillWorkflow'."
+            )
+        await handle.cancel()
+
+    async def list_schedules(self) -> list[dict[str, Any]]:
+        """List Temporal Schedules in the connected namespace."""
+        entries: list[dict[str, Any]] = []
+        iterator = await self.client.list_schedules()
+        async for entry in iterator:
+            sched = entry.schedule
+            state = sched.state if sched is not None else None
+            spec = sched.spec if sched is not None else None
+            info = entry.info
+            next_times = [
+                _iso(dt)
+                for dt in (
+                    getattr(info, "next_action_times", ()) if info is not None else ()
+                )[:3]
+            ]
+            recent_raw = getattr(info, "recent_actions", ()) if info is not None else ()
+            recent_actions: list[dict[str, Any]] = []
+            for act in list(recent_raw)[-3:]:
+                recent_actions.append(
+                    {
+                        "scheduled_at": _iso(getattr(act, "scheduled_at", None)),
+                        "started_at": _iso(getattr(act, "started_at", None)),
+                    }
+                )
+            intervals_sec: list[float] = []
+            if spec is not None and getattr(spec, "intervals", None):
+                for iv in spec.intervals:
+                    every = getattr(iv, "every", None)
+                    if isinstance(every, timedelta):
+                        intervals_sec.append(every.total_seconds())
+            cron_exprs = (
+                list(spec.cron_expressions)
+                if spec is not None and getattr(spec, "cron_expressions", None)
+                else []
+            )
+            entries.append(
+                {
+                    "id": entry.id,
+                    "paused": bool(state.paused) if state is not None else False,
+                    "note": state.note if state is not None else None,
+                    "cron_expressions": cron_exprs,
+                    "intervals_seconds": intervals_sec,
+                    "time_zone_name": getattr(spec, "time_zone_name", None)
+                    if spec is not None
+                    else None,
+                    "num_actions": int(getattr(info, "num_actions", 0))
+                    if info is not None
+                    else 0,
+                    "next_action_times": [t for t in next_times if t],
+                    "recent_actions": recent_actions,
+                }
+            )
+        return entries
+
+    async def pause_schedule(
+        self, schedule_id: str, *, note: str | None = None
+    ) -> None:
+        handle = self.client.get_schedule_handle(schedule_id)
+        if note is not None:
+            await handle.pause(note=note)
+        else:
+            await handle.pause()
+
+    async def unpause_schedule(
+        self, schedule_id: str, *, note: str | None = None
+    ) -> None:
+        handle = self.client.get_schedule_handle(schedule_id)
+        if note is not None:
+            await handle.unpause(note=note)
+        else:
+            await handle.unpause()
+
+    async def trigger_schedule(self, schedule_id: str) -> None:
+        handle = self.client.get_schedule_handle(schedule_id)
+        await handle.trigger()
+
+    async def delete_schedule(self, schedule_id: str) -> None:
+        handle = self.client.get_schedule_handle(schedule_id)
+        await handle.delete()
+
 
 def is_not_found_error(err: Exception) -> bool:
     """Return ``True`` if ``err`` is a Temporal gRPC NOT_FOUND error."""
@@ -1018,6 +1275,7 @@ def is_not_found_error(err: Exception) -> bool:
 
 
 __all__ = [
+    "WORKFLOW_STATUS_QUERY_MAP",
     "GooigiInspector",
     "_coerce_resource_state",
     "_ensure_cwd_on_path",

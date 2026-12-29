@@ -309,14 +309,17 @@ async def test_ui_health_index_and_completed_dag_snapshot(
         assert found["task_family"] == "UiRootTask"
 
         # Completed DAG reconstructs full graph from Temporal event history instantly
-        detail_resp = await http.get(f"/api/runs/{wf_id}")
+        detail_resp = await http.get("/api/runs/detail", params={"workflow_id": wf_id})
         assert detail_resp.status_code == 200
         detail = detail_resp.json()
         assert detail["workflow_id"] == wf_id
         assert detail["query_source"] == "history"
         assert detail["total_tasks"] == 4
         assert detail["counts"]["SUCCEEDED"] == 4
-        assert "===== Execution Summary =====" in detail["summary_ascii"]
+        assert "summary_ascii" not in detail
+        assert "✓ Gooigi Run · SUCCEEDED" in detail["summary_text"]
+        assert "4 succeeded" in detail["summary_text"]
+        assert "UiRootTask(" in detail["summary_text"]
 
         root_id = TaskSpec.from_task(root).task_id()
         dyn_id = TaskSpec.from_task(
@@ -370,7 +373,7 @@ async def test_ui_live_progress_heartbeats_and_cancel(
 
             live_node = None
             for _ in range(40):
-                resp = await http.get(f"/api/runs/{wf_id}")
+                resp = await http.get("/api/runs/detail", params={"workflow_id": wf_id})
                 assert resp.status_code == 200
                 node = resp.json()["nodes"].get(task_id)
                 if (
@@ -408,7 +411,9 @@ async def test_ui_live_progress_heartbeats_and_cancel(
                 task_queue=queue,
             )
             assert await asyncio.to_thread(_reached(gate_cancel).wait, 10.0)
-            cancel_resp = await http.post(f"/api/runs/{wf_cancel}/cancel")
+            cancel_resp = await http.post(
+                "/api/runs/cancel", params={"workflow_id": wf_cancel}
+            )
             assert cancel_resp.status_code == 200
             assert cancel_resp.json()["status"] == "cancel_requested"
             _gate(gate_cancel).set()
@@ -489,7 +494,7 @@ async def test_ui_resources_leases_waiters_and_live_capacity_update(
             assert rm_entry["waiters"][0]["workflow_id"] == wf_id
 
             # Also verify the DAG detail flags the waiting sibling with waiting_for_resources=True
-            dag_resp = await http.get(f"/api/runs/{wf_id}")
+            dag_resp = await http.get("/api/runs/detail", params={"workflow_id": wf_id})
             assert dag_resp.status_code == 200
             waiting_nodes = [
                 n
@@ -500,7 +505,8 @@ async def test_ui_resources_leases_waiters_and_live_capacity_update(
 
             # Dynamically increase gpu capacity from 1 -> 2 via the UI API to unblock the waiter!
             cap_resp = await http.post(
-                f"/api/resources/{rm_id}/capacity",
+                "/api/resources/capacity",
+                params={"workflow_id": rm_id},
                 json={"capacity": {"gpu": 2}},
             )
             assert cap_resp.status_code == 200
@@ -548,7 +554,7 @@ async def test_ui_error_responses_and_failed_workflow_fallback(
         headers={"X-Gooigi-Request": "1"},
     ) as http:
         # Failed workflow with no active worker reconstructs full details from history
-        failed_resp = await http.get(f"/api/runs/{wf_id}")
+        failed_resp = await http.get("/api/runs/detail", params={"workflow_id": wf_id})
         assert failed_resp.status_code == 200
         failed_detail = failed_resp.json()
         assert failed_detail["status"] == "FAILED"
@@ -564,7 +570,9 @@ async def test_ui_error_responses_and_failed_workflow_fallback(
         assert "test_ui.py" in tb
 
         # 404 on unknown workflow
-        missing = await http.get("/api/runs/does-not-exist-xyz")
+        missing = await http.get(
+            "/api/runs/detail", params={"workflow_id": "does-not-exist-xyz"}
+        )
         assert missing.status_code == 404
 
         # 400 on bad query params / payloads
@@ -574,12 +582,17 @@ async def test_ui_error_responses_and_failed_workflow_fallback(
         ).status_code == 400
         assert (
             await http.post(
-                "/api/resources/rm-none/capacity",
+                "/api/resources/capacity",
+                params={"workflow_id": "rm-none"},
                 json={"capacity": {"db": -1}},
             )
         ).status_code == 400
         assert (
-            await http.post("/api/resources/rm-none/capacity", json={"bad": 1})
+            await http.post(
+                "/api/resources/capacity",
+                params={"workflow_id": "rm-none"},
+                json={"bad": 1},
+            )
         ).status_code == 400
 
 
@@ -717,7 +730,7 @@ async def test_ui_one_click_rerun_prunes_completed_branches(
 
         # Fix the transient outage and trigger one-click re-run via UI API
         marker.write_text("ok")
-        rerun_resp = await http.post(f"/api/runs/{wf_id}/rerun")
+        rerun_resp = await http.post("/api/runs/rerun", params={"workflow_id": wf_id})
         assert rerun_resp.status_code == 201
         rerun_data = rerun_resp.json()
         new_wf_id = rerun_data["workflow_id"]
@@ -731,7 +744,9 @@ async def test_ui_one_click_rerun_prunes_completed_branches(
         assert summary.succeeded()
 
         # Stable leaf was pruned as ALREADY_DONE; flaky leaf + root succeeded!
-        detail_resp = await http.get(f"/api/runs/{new_wf_id}")
+        detail_resp = await http.get(
+            "/api/runs/detail", params={"workflow_id": new_wf_id}
+        )
         assert detail_resp.status_code == 200
         detail = detail_resp.json()
         assert detail["counts"]["ALREADY_DONE"] == 1
@@ -888,9 +903,14 @@ async def test_ui_read_only_blocks_all_mutating_routes() -> None:
 
         for path, body in [
             ("/api/runs/trigger", {"task": "mod:Cls"}),
-            ("/api/runs/wf-1/cancel", {}),
-            ("/api/runs/wf-1/rerun", {}),
-            ("/api/resources/rm-1/capacity", {"capacity": {"db": 1}}),
+            ("/api/runs/cancel?workflow_id=wf-1", {}),
+            ("/api/runs/rerun?workflow_id=wf-1", {}),
+            ("/api/backfills/cancel?workflow_id=bf-1", {}),
+            ("/api/schedules/pause?schedule_id=s-1", {}),
+            ("/api/schedules/unpause?schedule_id=s-1", {}),
+            ("/api/schedules/trigger?schedule_id=s-1", {}),
+            ("/api/schedules/delete?schedule_id=s-1", {}),
+            ("/api/resources/capacity?workflow_id=rm-1", {"capacity": {"db": 1}}),
         ]:
             resp = await client.post(path, json=body)
             assert resp.status_code == 403, (
@@ -1004,7 +1024,8 @@ async def test_ui_rerun_preserves_task_id_and_retry_settings(
 
         # Rerun with params_override changing insignificant param: task_id() must match!
         resp = await http.post(
-            f"/api/runs/{wf_id}/rerun",
+            "/api/runs/rerun",
+            params={"workflow_id": wf_id},
             json={"params": {"work_dir": str(tmp_path), "note": "second"}},
         )
         assert resp.status_code == 201
@@ -1035,7 +1056,9 @@ async def test_ui_rerun_preserves_task_id_and_retry_settings(
         assert cfg["root"]["insignificant_params"] == ["note"]
 
         # Verify task_id() was preserved across rerun
-        detail = (await http.get(f"/api/runs/{new_wf_id}")).json()
+        detail = (
+            await http.get("/api/runs/detail", params={"workflow_id": new_wf_id})
+        ).json()
         assert detail["root_task_id"] == orig_spec.task_id()
 
 
@@ -1308,7 +1331,7 @@ async def test_ui_rerun_preserves_logical_date_and_validates_params_override(
 
         # 1. Rerun without params_override preserves the original run's logical date
         #    and clears logical_date_param so _inject_logical_date() won't overwrite it.
-        rr_same = await http.post(f"/api/runs/{wf_id}/rerun")
+        rr_same = await http.post("/api/runs/rerun", params={"workflow_id": wf_id})
         assert rr_same.status_code == 201
         same_wf_id = rr_same.json()["workflow_id"]
         same_handle = temporal_env.client.get_workflow_handle_for(
@@ -1330,7 +1353,8 @@ async def test_ui_rerun_preserves_logical_date_and_validates_params_override(
 
         # 2. Rerun with explicit params_override uses the overridden date (not today!)
         rr_override = await http.post(
-            f"/api/runs/{wf_id}/rerun",
+            "/api/runs/rerun",
+            params={"workflow_id": wf_id},
             json={"params": {"work_dir": str(tmp_path), "run_date": "2024-07-04"}},
         )
         assert rr_override.status_code == 201
@@ -1342,7 +1366,8 @@ async def test_ui_rerun_preserves_logical_date_and_validates_params_override(
 
         # 3. Rerun with invalid param type is rejected with 400 before scheduling
         rr_bad = await http.post(
-            f"/api/runs/{wf_id}/rerun",
+            "/api/runs/rerun",
+            params={"workflow_id": wf_id},
             json={"params": {"work_dir": str(tmp_path), "run_date": "not-a-date"}},
         )
         assert rr_bad.status_code == 400

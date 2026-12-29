@@ -38,6 +38,12 @@
     <button class="nav-tab active" data-view="runs" data-action="switch-view">
       Runs <span class="nav-badge" id="navRunsBadge">0</span>
     </button>
+    <button class="nav-tab" data-view="backfills" data-action="switch-view">
+      Backfills <span class="nav-badge" id="navBackfillsBadge">0</span>
+    </button>
+    <button class="nav-tab" data-view="schedules" data-action="switch-view">
+      Schedules <span class="nav-badge" id="navSchedulesBadge">0</span>
+    </button>
     <button class="nav-tab" data-view="resources" data-action="switch-view">
       Resources <span class="nav-badge" id="navResBadge">0</span>
     </button>
@@ -105,6 +111,7 @@
               <span style="color:var(--text-muted); font-size:12px; font-family:var(--mono);" id="detailDuration"></span>
               <button class="btn btn-sm" id="detailRmLink" style="display:none;" data-action="switch-view" data-view="resources">Resources →</button>
               <button class="btn btn-sm" id="rerunBtn" data-action="rerun-selected" title="Re-run this DAG with its original input (pruning already-complete branches)">↻ Re-run</button>
+              <button class="btn btn-sm" id="forceRerunBtn" data-action="force-rerun-selected" title="Force re-run root task even if output already exists">⚡ Force Re-run</button>
               <button class="btn btn-sm" id="cloneRunBtn" data-action="clone-selected" title="Open Trigger modal pre-filled with this run's task &amp; params">Clone…</button>
               <button class="btn btn-danger btn-sm" id="cancelRunBtn" style="display:none;" data-action="cancel-selected">Cancel Run</button>
             </div>
@@ -113,9 +120,9 @@
           <div class="run-header-bar">
             <div class="status-pills" id="detailCounts"></div>
             <div class="sub-tabs">
-              <button class="sub-tab active" data-sub="graph" data-action="switch-subtab" data-sub="graph">DAG Graph</button>
-              <button class="sub-tab" data-sub="table" data-action="switch-subtab" data-sub="table">Task Table</button>
-              <button class="sub-tab" data-sub="ascii" data-action="switch-subtab" data-sub="ascii">ASCII Summary</button>
+              <button class="sub-tab active" data-sub="graph" data-action="switch-subtab">DAG Graph</button>
+              <button class="sub-tab" data-sub="table" data-action="switch-subtab">Task Table</button>
+              <button class="sub-tab" data-sub="summary" data-action="switch-subtab">Summary</button>
             </div>
           </div>
         </div>
@@ -175,13 +182,16 @@
             </table>
           </div>
 
-          <!-- ASCII SUBTAB -->
-          <div class="ascii-pane" id="sub-ascii" style="display:none;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-              <span style="color:var(--text-muted); font-size:12px;">ASCII execution summary box</span>
-              <button class="btn btn-sm" data-action="copy-ascii">Copy Summary</button>
+          <!-- SUMMARY SUBTAB -->
+          <div class="summary-pane" id="sub-summary" style="display:none;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px;">
+              <span style="color:var(--text-muted); font-size:12px;">Execution summary</span>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <button class="btn btn-sm" id="summaryVerboseBtn" data-action="toggle-summary-verbose" title="Expand all capped task sections">Show all tasks</button>
+                <button class="btn btn-sm" data-action="copy-summary">Copy Summary</button>
+              </div>
             </div>
-            <div class="ascii-box" id="asciiBox"></div>
+            <div class="summary-box" id="summaryBox"></div>
           </div>
 
           <!-- TASK INSPECTOR DRAWER -->
@@ -201,6 +211,20 @@
         </div>
       </div>
     </main>
+  </section>
+
+  <!-- BACKFILLS VIEW -->
+  <section class="view-panel" id="view-backfills">
+    <div class="resources-shell" id="backfillsShell">
+      <div class="empty-state"><p>Loading backfills…</p></div>
+    </div>
+  </section>
+
+  <!-- SCHEDULES VIEW -->
+  <section class="view-panel" id="view-schedules">
+    <div class="resources-shell" id="schedulesShell">
+      <div class="empty-state"><p>Loading schedules…</p></div>
+    </div>
   </section>
 
   <!-- RESOURCES VIEW -->
@@ -291,6 +315,17 @@
         <label class="form-label" for="trigWfId">Workflow ID (optional)</label>
         <input class="form-input" id="trigWfId" style="font-family:var(--mono);" placeholder="auto-generated" />
       </div>
+    </div>
+
+    <div class="form-grid-2">
+      <label class="form-label" style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" id="trigForce" />
+        <span>Force root (<code>--force</code>)</span>
+      </label>
+      <label class="form-label" style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" id="trigForceUpstream" />
+        <span>Force upstream (<code>--force-upstream</code>)</span>
+      </label>
     </div>
 
     <div id="trigError" class="code-block error" style="display:none;"></div>

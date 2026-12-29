@@ -3,7 +3,7 @@
 1. Diamond DAG execution with automatic deduplication & idempotent re-run.
 2. Dynamic ``yield`` dependencies discovered at runtime via Workflow Updates.
 3. Global logical resources (``{"db": 2}``) enforced by ``ResourceManagerWorkflow``.
-4. Fault isolation & Luigi's nostalgic ASCII execution summary box.
+4. Fault isolation & Gooigi's structured execution summary.
 5. Per-task retries + checkpoint resumption from Temporal Heartbeat details.
 6. Cascading target versioning via ``Task.fingerprint()`` (invalidating only affected branches).
 
@@ -326,7 +326,7 @@ async def _run_demos(
             DailyReport(date=datetime.date(2026, 1, 15), work_dir=work_dir),
             options=opts,
         )
-        print(summary1.format_ascii())
+        print(summary1.format())
 
         print("\n--- Demo 1b: Diamond DAG (idempotent re-run) ---")
         summary1b = await run_task(
@@ -334,7 +334,7 @@ async def _run_demos(
             DailyReport(date=datetime.date(2026, 1, 15), work_dir=work_dir),
             options=opts,
         )
-        print(summary1b.format_ascii())
+        print(summary1b.format())
 
         print("\n--- Demo 2: Dynamic yield + logical resources ---")
         summary2 = await run_task(
@@ -342,7 +342,7 @@ async def _run_demos(
             DynamicPartitionRollup(date=datetime.date(2026, 1, 15), work_dir=work_dir),
             options=opts,
         )
-        print(summary2.format_ascii())
+        print(summary2.format())
 
         print("\n--- Demo 3: Partial failure isolation (fails workflow by default) ---")
         try:
@@ -354,12 +354,12 @@ async def _run_demos(
         except WorkflowFailureError as err:
             summary3 = extract_summary_from_error(err)
             assert summary3 is not None
-            print(summary3.format_ascii())
+            print(summary3.format())
 
         print("\n--- Demo 4: Per-task retries + checkpoint resume ---")
         batch_task = ResumableBatchJob(total_items=5, work_dir=work_dir)
         summary4 = await run_task(client, batch_task, options=queue_opts)
-        print(summary4.format_ascii())
+        print(summary4.format())
         print(f"Batch output: {batch_task.output().read_json()}")
 
         print(
@@ -368,14 +368,14 @@ async def _run_demos(
         ver_v1 = VersionedSummary(work_dir=work_dir, extract_version="1")
         summary5a = await run_task(client, ver_v1, options=queue_opts)
         print("Initial v1 run:")
-        print(summary5a.format_ascii())
+        print(summary5a.format())
 
         ver_v2 = VersionedSummary(work_dir=work_dir, extract_version="2")
         summary5b = await run_task(client, ver_v2, options=queue_opts)
         print(
             "After bumping VersionedExtract to v2 (StableReference stays ALREADY_DONE):"
         )
-        print(summary5b.format_ascii())
+        print(summary5b.format())
         print(f"Versioned output: {ver_v2.output().read_json()}")
 
 

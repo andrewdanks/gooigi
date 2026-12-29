@@ -227,17 +227,26 @@ async def test_resource_manager_idempotency_validation_and_continue_as_new(
 
         # Request exceeding capacity is rejected by validator
         with pytest.raises(WorkflowUpdateFailedError):
-            await rm_handle.execute_update("acquire", args=["bad-lease", {"db": 5}])
+            await rm_handle.execute_update("try_acquire", args=["bad-lease", {"db": 5}])
 
-        # Acquire is idempotent on lease_id (calling twice does not double-charge)
-        await rm_handle.execute_update("acquire", args=["lease-1", {"db": 2}])
-        await rm_handle.execute_update("acquire", args=["lease-1", {"db": 2}])
+        # try_acquire is idempotent on lease_id (calling twice does not double-charge)
+        res1 = await rm_handle.execute_update(
+            "try_acquire", args=["lease-1", {"db": 2}]
+        )
+        res2 = await rm_handle.execute_update(
+            "try_acquire", args=["lease-1", {"db": 2}]
+        )
+        assert res1["acquired"] is True
+        assert res2["acquired"] is True
         state: ResourceState = await rm_handle.query(ResourceManagerWorkflow.get_state)
         assert state.leases == {"lease-1": {"db": 2}}
 
-        # Trigger enough ops (acquire/release) to cross continue_as_new_threshold=4
+        # Trigger enough ops (try_acquire/release) to cross continue_as_new_threshold=4
         # while keeping lease-1 held across Continue-As-New!
-        await rm_handle.execute_update("acquire", args=["lease-gpu", {"gpu": 1}])
+        res_gpu = await rm_handle.execute_update(
+            "try_acquire", args=["lease-gpu", {"gpu": 1}]
+        )
+        assert res_gpu["acquired"] is True
         await rm_handle.signal("release", "lease-gpu")
 
         # Wait briefly for Continue-As-New to rotate to a new run_id
@@ -280,38 +289,25 @@ async def test_resource_manager_fifo_fairness_and_sync_capacity(
             task_queue=queue,
         )
 
-        assert await rm.execute_update("acquire", args=["holder", {"gpu": 2}]) is True
+        res_holder = await rm.execute_update("try_acquire", args=["holder", {"gpu": 2}])
+        assert res_holder["acquired"] is True
 
-        order: list[str] = []
+        res_large = await rm.execute_update("try_acquire", args=["large-4", {"gpu": 4}])
+        assert res_large["status"] == "queued"
 
-        async def _acquire_and_record(lease_id: str, units: int) -> None:
-            ok = await rm.execute_update("acquire", args=[lease_id, {"gpu": units}])
-            assert ok is True
-            order.append(lease_id)
+        res_small = await rm.execute_update("try_acquire", args=["small-1", {"gpu": 1}])
+        assert res_small["status"] == "queued"
 
-        large_task = asyncio.create_task(_acquire_and_record("large-4", 4))
-        for _ in range(40):
-            st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
-            if "large-4" in st.waiters:
-                break
-            await asyncio.sleep(0.02)
-
-        small_task = asyncio.create_task(_acquire_and_record("small-1", 1))
-        for _ in range(40):
-            st = await rm.query(ResourceManagerWorkflow.get_state)
-            if "small-1" in st.waiters:
-                break
-            await asyncio.sleep(0.02)
-
-        assert order == []
+        # small-1 must stay queued behind large-4 even though 2 GPUs are free!
+        assert (await rm.query("check_lease", args=["small-1"]))["status"] == "queued"
 
         await rm.signal("release", "holder")
-        await asyncio.wait_for(large_task, timeout=5.0)
-        assert order == ["large-4"]
+        # large-4 is promoted immediately; small-1 remains queued behind large-4.
+        assert (await rm.query("check_lease", args=["large-4"]))["acquired"] is True
+        assert (await rm.query("check_lease", args=["small-1"]))["status"] == "queued"
 
         await rm.signal("release", "large-4")
-        await asyncio.wait_for(small_task, timeout=5.0)
-        assert order == ["large-4", "small-1"]
+        assert (await rm.query("check_lease", args=["small-1"]))["acquired"] is True
         await rm.signal("release", "small-1")
 
         await ensure_resource_manager(
@@ -341,14 +337,21 @@ async def test_resource_manager_lease_ttl_expiry_and_renew(
             lease_ttl_seconds=0.8,
         )
 
-        assert await rm.execute_update("acquire", args=["orphan", {"db": 1}]) is True
+        res = await rm.execute_update("try_acquire", args=["orphan", {"db": 1}])
+        assert res["acquired"] is True
         assert await rm.execute_update("renew_lease", args=["orphan"]) is True
 
-        ok = await asyncio.wait_for(
-            rm.execute_update("acquire", args=["successor", {"db": 1}]),
-            timeout=5.0,
-        )
-        assert ok is True
+        succ = await rm.execute_update("try_acquire", args=["successor", {"db": 1}])
+        assert succ["status"] == "queued"
+
+        acquired = False
+        for _ in range(60):
+            chk = await rm.query("check_lease", args=["successor"])
+            if chk["acquired"]:
+                acquired = True
+                break
+            await asyncio.sleep(0.05)
+        assert acquired is True
         state: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
         assert "orphan" not in state.leases
         assert state.leases == {"successor": {"db": 1}}
@@ -545,30 +548,28 @@ async def test_set_capacity_fails_impossible_waiters_including_zero(
             workflow_id=rm_id,
             task_queue=queue,
         )
-        assert await rm.execute_update("acquire", args=["holder", {"gpu": 2}]) is True
+        res_holder = await rm.execute_update("try_acquire", args=["holder", {"gpu": 2}])
+        assert res_holder["acquired"] is True
 
-        waiter_2 = asyncio.create_task(
-            rm.execute_update("acquire", args=["waiter-2", {"gpu": 2}])
-        )
-        waiter_1 = asyncio.create_task(
-            rm.execute_update("acquire", args=["waiter-1", {"gpu": 1}])
-        )
-        for _ in range(50):
-            st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
-            if "waiter-2" in st.waiters and "waiter-1" in st.waiters:
-                break
-            await asyncio.sleep(0.02)
+        assert (await rm.execute_update("try_acquire", args=["waiter-2", {"gpu": 2}]))[
+            "status"
+        ] == "queued"
+        assert (await rm.execute_update("try_acquire", args=["waiter-1", {"gpu": 1}]))[
+            "status"
+        ] == "queued"
 
-        # Reduce gpu capacity from 2 -> 1: waiter-2 can never fit and must fail immediately.
+        # Reduce gpu capacity from 2 -> 1: waiter-2 can never fit and fails immediately.
         await rm.signal("set_capacity", {"gpu": 1})
-        with pytest.raises(WorkflowUpdateFailedError):
-            await asyncio.wait_for(waiter_2, timeout=5.0)
-        assert not waiter_1.done()
+        chk_2 = await rm.query("check_lease", args=["waiter-2"])
+        assert chk_2["status"] == "failed"
+        assert chk_2["error_type"] == "CapacityReducedError"
+        assert (await rm.query("check_lease", args=["waiter-1"]))["status"] == "queued"
 
-        # Reduce gpu capacity to 0: waiter-1 can never fit either and must fail immediately.
+        # Reduce gpu capacity to 0: waiter-1 can never fit either and fails immediately.
         await rm.signal("set_capacity", {"gpu": 0})
-        with pytest.raises(WorkflowUpdateFailedError):
-            await asyncio.wait_for(waiter_1, timeout=5.0)
+        chk_1 = await rm.query("check_lease", args=["waiter-1"])
+        assert chk_1["status"] == "failed"
+        assert chk_1["error_type"] == "CapacityReducedError"
 
         await rm.signal("release", "holder")
 
@@ -774,41 +775,22 @@ async def test_resource_manager_preserves_fifo_waiter_order_across_continue_as_n
 
         # Hold 2 GPUs so a 4-GPU waiter must block, and a subsequent 1-GPU waiter
         # must queue behind it in FIFO order.
-        assert await rm.execute_update("acquire", args=["holder", {"gpu": 2}]) is True
-
-        order: list[str] = []
-
-        async def _acquire_retry(lease_id: str, units: int) -> None:
-            while True:
-                handle = temporal_env.client.get_workflow_handle(rm_id)
-                ok = await handle.execute_update(
-                    "acquire", args=[lease_id, {"gpu": units}]
-                )
-                if ok is False:
-                    await asyncio.sleep(0.05)
-                    continue
-                order.append(lease_id)
-                return
-
-        large_task = asyncio.create_task(_acquire_retry("large-4", 4))
-        for _ in range(40):
-            st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
-            if "large-4" in st.waiters:
-                break
-            await asyncio.sleep(0.02)
-
-        small_task = asyncio.create_task(_acquire_retry("small-1", 1))
-        for _ in range(40):
-            st = await rm.query(ResourceManagerWorkflow.get_state)
-            if "small-1" in st.waiters:
-                break
-            await asyncio.sleep(0.02)
+        assert (await rm.execute_update("try_acquire", args=["holder", {"gpu": 2}]))[
+            "acquired"
+        ] is True
+        assert (await rm.execute_update("try_acquire", args=["large-4", {"gpu": 4}]))[
+            "status"
+        ] == "queued"
+        assert (await rm.execute_update("try_acquire", args=["small-1", {"gpu": 1}]))[
+            "status"
+        ] == "queued"
 
         # Trigger Continue-As-New via unrelated aux ops while waiters are queued.
         for i in range(3):
-            ok = await rm.execute_update("acquire", args=[f"aux-{i}", {"aux": 1}])
-            if not ok:
-                break
+            res_aux = await rm.execute_update(
+                "try_acquire", args=[f"aux-{i}", {"aux": 1}]
+            )
+            assert res_aux["acquired"] is True
             await rm.signal("release", f"aux-{i}")
 
         rotated = False
@@ -823,12 +805,17 @@ async def test_resource_manager_preserves_fifo_waiter_order_across_continue_as_n
         # After Continue-As-New, release holder and verify large-4 STILL wins before small-1.
         fresh_rm = temporal_env.client.get_workflow_handle(rm_id)
         await fresh_rm.signal("release", "holder")
-        await asyncio.wait_for(large_task, timeout=5.0)
-        assert order == ["large-4"]
+        assert (await fresh_rm.query("check_lease", args=["large-4"]))[
+            "acquired"
+        ] is True
+        assert (await fresh_rm.query("check_lease", args=["small-1"]))[
+            "status"
+        ] == "queued"
 
         await fresh_rm.signal("release", "large-4")
-        await asyncio.wait_for(small_task, timeout=5.0)
-        assert order == ["large-4", "small-1"]
+        assert (await fresh_rm.query("check_lease", args=["small-1"]))[
+            "acquired"
+        ] is True
         await fresh_rm.signal("release", "small-1")
 
 

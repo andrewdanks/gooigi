@@ -181,8 +181,9 @@ def test_cli_local_success_with_resource(
     assert code == 0
     assert out_file.read_text() == "ok:7"
     captured = capsys.readouterr()
-    assert "===== Execution Summary =====" in captured.out
-    assert "1 SUCCEEDED" in captured.out
+    assert "✓ Gooigi Run · SUCCEEDED" in captured.out
+    assert "1 succeeded" in captured.out
+    assert "CliOkTask(" in captured.out
 
 
 def test_cli_local_failure_returns_nonzero(
@@ -192,7 +193,8 @@ def test_cli_local_failure_returns_nonzero(
     code = main([spec, "--local", "--param", "reason=cli-boom"])
     assert code == 1
     captured = capsys.readouterr()
-    assert "1 FAILED" in captured.out
+    assert "✗ Gooigi Run · FAILED" in captured.out
+    assert "1 failed" in captured.out
     assert "cli-boom" in captured.out
 
 
@@ -203,7 +205,8 @@ def test_cli_local_no_fail_on_error_still_returns_nonzero(
     code = main([spec, "--local", "--no-fail-on-error"])
     assert code == 1
     captured = capsys.readouterr()
-    assert "1 FAILED" in captured.out
+    assert "✗ Gooigi Run · FAILED" in captured.out
+    assert "1 failed" in captured.out
 
 
 def test_cli_local_coerces_date_datetime_timedelta_enum_and_path(
@@ -235,7 +238,8 @@ def test_cli_local_coerces_date_datetime_timedelta_enum_and_path(
     assert '"window_seconds": 1800.0' in text
     assert '"env": "prod"' in text
     captured = capsys.readouterr()
-    assert "1 SUCCEEDED" in captured.out
+    assert "✓ Gooigi Run · SUCCEEDED" in captured.out
+    assert "1 succeeded" in captured.out
 
 
 def test_cli_rejects_invalid_typed_parameter(tmp_path: Path) -> None:

@@ -346,16 +346,17 @@ async def test_resource_manager_remove_capacity_and_can_stress() -> None:
         # Remove a resource pool cleanly.
         await rm_handle.signal(ResourceManagerWorkflow.remove_capacity, ["temp"])
 
-        # Stress concurrent acquire/release across multiple Continue-As-New rotations.
+        # Stress concurrent try_acquire/release across multiple Continue-As-New rotations.
         async def _worker_cycle(idx: int) -> None:
             lease_id = f"wf-{idx}:00000000-0000-0000-0000-000000000001:pkg.T:abc#w0"
-            while True:
-                got = await rm_handle.execute_update(
-                    ResourceManagerWorkflow.acquire, args=[lease_id, {"db": 1}]
-                )
-                if got:
-                    break
+            res = await rm_handle.execute_update(
+                ResourceManagerWorkflow.try_acquire, args=[lease_id, {"db": 1}]
+            )
+            while not res["acquired"]:
                 await asyncio.sleep(0.05)
+                res = await rm_handle.query(
+                    ResourceManagerWorkflow.check_lease, args=[lease_id]
+                )
             await asyncio.sleep(0.02)
             await rm_handle.signal(ResourceManagerWorkflow.release, lease_id)
 
@@ -391,7 +392,7 @@ async def test_operational_cli_runs_and_schedules(
             "status": "COMPLETED",
             "task_queue": "default",
             "summary": "DailyReport",
-            "summary_ascii": "===== Execution Summary =====",
+            "summary_text": "✓ Gooigi Run · SUCCEEDED",
             "snapshot_error": None,
         }
     )
@@ -412,7 +413,7 @@ async def test_operational_cli_runs_and_schedules(
             await run_runs_cli(runs_parser.parse_args(["inspect", "wf-1"]), fake_client)
             == 0
         )
-        assert "Execution Summary" in capsys.readouterr().out
+        assert "Gooigi Run · SUCCEEDED" in capsys.readouterr().out
 
         assert (
             await run_runs_cli(runs_parser.parse_args(["cancel", "wf-1"]), fake_client)

@@ -10,9 +10,17 @@ from typing import Any
 
 from temporalio import workflow
 from temporalio.common import MetricCounter, RetryPolicy, SearchAttributeKey
-from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    CancelledError,
+)
+from temporalio.exceptions import (
+    TimeoutError as TemporalTimeoutError,
+)
 
 from gooigi._formatting import (
+    bound_execution_summary,
     format_dag_current_details,
     format_failure_traceback,
     truncate_text,
@@ -35,6 +43,10 @@ _MAX_CURRENT_DETAILS_EDGES = 100
 _MAX_ERROR_CHARS = 4096
 _MAX_TRACEBACK_CHARS = 16384
 _MAX_DAG_FAILED_MESSAGE_CHARS = 32768
+_MAX_SNAPSHOT_ERROR_CHARS_TOTAL = 400_000
+_MAX_SNAPSHOT_TB_CHARS_TOTAL = 500_000
+_DETAILS_THROTTLE_TASK_THRESHOLD = 50
+_DETAILS_THROTTLE_INTERVAL_SECONDS = 1.0
 _SCHEDULED_START_TIME_KEY = SearchAttributeKey.for_datetime(
     "TemporalScheduledStartTime"
 )
@@ -72,8 +84,11 @@ class DAGRunInput:
             `resolve_spec` before running (used for remote UI triggers).
         root_config_override: Optional partial `TaskConfig` JSON dict applied
             during `resolve_root_spec`.
-        force: If `True`, bypass `is_complete()` pruning and force tasks to
-            re-execute even when their output targets already exist.
+        force: If `True`, bypass `is_complete()` pruning on the root task so it
+            re-executes even when its output target already exists (upstream
+            tasks still prune normally unless `force_upstream=True`).
+        force_upstream: If `True`, bypass `is_complete()` pruning on the root
+            task and all non-`ExternalTask` upstream tasks in the DAG.
     """
 
     root: TaskSpec
@@ -91,6 +106,8 @@ class DAGRunInput:
     resolve_root_spec: bool = False
     root_config_override: dict[str, Any] | None = None
     force: bool = False
+    force_upstream: bool = False
+    max_concurrent_tasks: int | None = 256
 
 
 def _inject_logical_date(spec: TaskSpec, param_name: str, fmt: str) -> TaskSpec:
@@ -106,6 +123,8 @@ def _inject_logical_date(spec: TaskSpec, param_name: str, fmt: str) -> TaskSpec:
         params=params,
         config=spec.config,
         insignificant_params=list(spec.insignificant_params),
+        is_external=spec.is_external,
+        has_on_timeout=spec.has_on_timeout,
     )
 
 
@@ -162,6 +181,8 @@ class DAGWorkflow:
         self._error_tracebacks: dict[str, str] = {}
         self._started_at: dict[str, str] = {}
         self._finished_at: dict[str, str] = {}
+        self._run_started_at: str | None = None
+        self._run_finished_at: str | None = None
         self._requires_cache: dict[str, list[TaskSpec]] = {}
         self._requires_in_flight: dict[str, asyncio.Task[list[TaskSpec]]] = {}
         self._resource_manager_id: str | None = config.resource_manager_id
@@ -176,6 +197,22 @@ class DAGWorkflow:
         self._resource_acquire_timeout_seconds: int = (
             config.resource_acquire_timeout_seconds
         )
+        self._task_semaphore: asyncio.Semaphore | None = (
+            asyncio.Semaphore(config.max_concurrent_tasks)
+            if config.max_concurrent_tasks is not None
+            and config.max_concurrent_tasks > 0
+            else None
+        )
+        self._last_details_update_time: float = -1.0
+        self._details_updates_skipped: int = 0
+
+    @contextlib.asynccontextmanager
+    async def _acquire_task_slot(self) -> Any:
+        if self._task_semaphore is None:
+            yield
+            return
+        async with self._task_semaphore:
+            yield
 
     def _raise_if_dag_failed(
         self,
@@ -185,13 +222,14 @@ class DAGWorkflow:
         cause: Exception | None = None,
     ) -> None:
         if config.fail_workflow_on_task_error and summary.has_failures():
+            bounded = bound_execution_summary(summary)
             msg = (
-                truncate_text(summary.format_ascii(), _MAX_DAG_FAILED_MESSAGE_CHARS)
+                truncate_text(bounded.format(), _MAX_DAG_FAILED_MESSAGE_CHARS)
                 or "DAG failed"
             )
             err = ApplicationError(
                 msg,
-                summary,
+                bounded,
                 type="DAGFailed",
                 non_retryable=True,
             )
@@ -220,7 +258,8 @@ class DAGWorkflow:
     @workflow.run
     async def run(self, config: DAGRunInput) -> ExecutionSummary:
         """Execute the DAG rooted at `config.root` and return its `ExecutionSummary`."""
-        self._task_id_digest_len = 16 if workflow.patched("task-id-16") else 12
+        self._run_started_at = workflow.now().isoformat()
+        self._task_id_digest_len = 16
         self._root_task_id = self._task_id(self._effective_root)
         if config.resolve_root_spec:
             try:
@@ -256,12 +295,16 @@ class DAGWorkflow:
                 self._specs[root_id] = self._effective_root
                 self._labels[root_id] = self._effective_root.display_name()
                 self._fail_from_activity_error(root_id, "resolve_spec() failed", err)
-                summary = self.get_summary()
+                self._run_finished_at = workflow.now().isoformat()
+                self._update_current_details(force=True)
+                summary = bound_execution_summary(self.get_summary())
                 self._raise_if_dag_failed(config, summary, cause=err)
                 return summary
 
         await self._ensure(self._effective_root)
-        summary = self.get_summary()
+        self._run_finished_at = workflow.now().isoformat()
+        self._update_current_details(force=True)
+        summary = bound_execution_summary(self.get_summary())
         self._raise_if_dag_failed(config, summary)
         return summary
 
@@ -305,10 +348,31 @@ class DAGWorkflow:
         self._outcomes[task_id] = TaskOutcome(
             task_id=task_id, status=status, error=clean_err
         )
-        self._update_current_details()
+        self._update_current_details(
+            force=status in (TaskStatus.FAILED, TaskStatus.PENDING_DYNAMIC)
+        )
 
-    def _update_current_details(self) -> None:
-        """Publish bounded live Markdown task status + DAG edges to Temporal Web UI."""
+    def _update_current_details(self, *, force: bool = False) -> None:
+        """Publish bounded live Markdown task status + DAG edges to Temporal Web UI.
+
+        Throttles rendering on large DAGs (>50 tasks) to avoid O(N^2) formatting
+        overhead inside Workflow Tasks while always updating immediately on
+        failures, dynamic yields, and workflow completion.
+        """
+        num_tasks = len(self._outcomes)
+        now_t = workflow.time()
+        if not force and num_tasks > _DETAILS_THROTTLE_TASK_THRESHOLD:
+            stride = max(10, num_tasks // 20)
+            elapsed_since = now_t - self._last_details_update_time
+            if (
+                self._last_details_update_time >= 0.0
+                and elapsed_since < _DETAILS_THROTTLE_INTERVAL_SECONDS
+                and self._details_updates_skipped < stride
+            ):
+                self._details_updates_skipped += 1
+                return
+        self._last_details_update_time = now_t
+        self._details_updates_skipped = 0
         workflow.set_current_details(
             format_dag_current_details(
                 self.get_summary(),
@@ -349,17 +413,23 @@ class DAGWorkflow:
 
         in_flight = self._requires_in_flight.get(task_id)
         if in_flight is None:
-            in_flight = asyncio.create_task(
-                workflow.execute_activity(
-                    "requires",
-                    spec,
-                    task_queue=self._task_queue_for(spec),
-                    start_to_close_timeout=timedelta(seconds=60),
-                    retry_policy=RetryPolicy(maximum_attempts=self._check_max_attempts),
-                    result_type=list[TaskSpec],
-                    summary=f"requires {spec.display_name()}",
-                )
-            )
+
+            async def _run_requires() -> list[TaskSpec]:
+                async with self._acquire_task_slot():
+                    result: list[TaskSpec] = await workflow.execute_activity(
+                        "requires",
+                        spec,
+                        task_queue=self._task_queue_for(spec),
+                        start_to_close_timeout=timedelta(seconds=60),
+                        retry_policy=RetryPolicy(
+                            maximum_attempts=self._check_max_attempts
+                        ),
+                        result_type=list[TaskSpec],
+                        summary=f"requires {spec.display_name()}",
+                    )
+                    return result
+
+            in_flight = asyncio.create_task(_run_requires())
             self._requires_in_flight[task_id] = in_flight
         try:
             deps: list[TaskSpec] = await in_flight
@@ -396,25 +466,68 @@ class DAGWorkflow:
         interval_seconds: float,
         task_id: str,
         label: str,
+        *,
+        granted_ttl: float | None = None,
+        lease_confirmed_at: float | None = None,
     ) -> None:
-        """Periodically renew `lease_id` and raise if the lease is lost."""
+        """Periodically renew `lease_id` and raise only when the lease is truly lost.
+
+        Transient renewal RPC/activity errors are retried while the lease still
+        has remaining TTL headroom instead of immediately cancelling a healthy
+        running task. A definitive ``False`` from ``renew_lease`` (or elapsing
+        past ``lease_confirmed_at + granted_ttl`` without a renewal) immediately
+        fences the task with ``ResourceLeaseLost``.
+        """
         if not self._resource_manager_id or interval_seconds <= 0:
             return
+        confirmed_at = (
+            lease_confirmed_at if lease_confirmed_at is not None else workflow.time()
+        )
+        next_sleep = interval_seconds
         while True:
-            await asyncio.sleep(interval_seconds)
-            renewed: bool = await workflow.execute_activity(
-                "renew_resource_lease",
-                args=[self._resource_manager_id, lease_id],
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(
-                    maximum_attempts=10,
-                    initial_interval=timedelta(seconds=1),
-                    backoff_coefficient=1.5,
-                    maximum_interval=timedelta(seconds=15),
-                ),
-                result_type=bool,
-                summary=f"renew lease {label}",
-            )
+            await asyncio.sleep(next_sleep)
+            try:
+                renewed: bool = await workflow.execute_activity(
+                    "renew_resource_lease",
+                    args=[self._resource_manager_id, lease_id],
+                    start_to_close_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(
+                        maximum_attempts=10,
+                        initial_interval=timedelta(seconds=1),
+                        backoff_coefficient=1.5,
+                        maximum_interval=timedelta(seconds=15),
+                    ),
+                    result_type=bool,
+                    summary=f"renew lease {label}",
+                )
+            except ActivityError as err:
+                if isinstance(err.cause, CancelledError):
+                    raise
+                now = workflow.time()
+                if (
+                    granted_ttl is not None
+                    and granted_ttl > 0
+                    and now >= confirmed_at + granted_ttl
+                ):
+                    raise ApplicationError(
+                        f"Resource lease {lease_id!r} could not be renewed before its "
+                        f"{granted_ttl:.1f}s TTL elapsed: {_format_activity_error(err)}",
+                        type="ResourceLeaseLost",
+                        non_retryable=True,
+                    ) from err
+                workflow.logger.warning(
+                    "Transient error renewing lease %s for %s (retrying within TTL): %s",
+                    lease_id,
+                    task_id,
+                    _format_activity_error(err),
+                )
+                if granted_ttl is not None and granted_ttl > 0:
+                    remaining = max(0.05, (confirmed_at + granted_ttl) - now)
+                    next_sleep = min(interval_seconds, 5.0, remaining)
+                else:
+                    next_sleep = min(interval_seconds, 5.0)
+                continue
+
             if not renewed:
                 raise ApplicationError(
                     f"Resource lease {lease_id!r} expired or was revoked while "
@@ -422,6 +535,8 @@ class DAGWorkflow:
                     type="ResourceLeaseLost",
                     non_retryable=True,
                 )
+            confirmed_at = workflow.time()
+            next_sleep = interval_seconds
 
     def _build_run_execution_policy(
         self, spec: TaskSpec
@@ -455,15 +570,16 @@ class DAGWorkflow:
         """Run `is_complete` activity, returning `(ok, is_already_complete)`."""
         task_id = self._task_id(spec)
         try:
-            is_complete: bool = await workflow.execute_activity(
-                "is_complete",
-                spec,
-                task_queue=run_queue,
-                start_to_close_timeout=timedelta(seconds=60),
-                retry_policy=RetryPolicy(maximum_attempts=self._check_max_attempts),
-                result_type=bool,
-                summary=f"complete? {spec.display_name()}",
-            )
+            async with self._acquire_task_slot():
+                is_complete: bool = await workflow.execute_activity(
+                    "is_complete",
+                    spec,
+                    task_queue=run_queue,
+                    start_to_close_timeout=timedelta(seconds=60),
+                    retry_policy=RetryPolicy(maximum_attempts=self._check_max_attempts),
+                    result_type=bool,
+                    summary=f"complete? {spec.display_name()}",
+                )
             return True, is_complete
         except ActivityError as err:
             return (
@@ -479,6 +595,8 @@ class DAGWorkflow:
         except ActivityError as err:
             return self._fail_from_activity_error(task_id, "requires() failed", err)
 
+        # Two-pass cycle validation so a failing sibling never leaves dangling edges.
+        dep_ids: list[str] = []
         for dep in deps:
             dep_id = self._task_id(dep)
             if self._would_create_cycle(task_id, dep_id):
@@ -486,6 +604,9 @@ class DAGWorkflow:
                 workflow.logger.warning(msg)
                 self._set_outcome(task_id, TaskStatus.FAILED, msg)
                 return False
+            dep_ids.append(dep_id)
+
+        for dep_id in dep_ids:
             self._edges.setdefault(task_id, set()).add(dep_id)
 
         if deps:
@@ -506,6 +627,7 @@ class DAGWorkflow:
         resolved_dep_ids: list[str],
         prior_progress: dict[str, Any] | None,
         wave: int,
+        force_task: bool = False,
     ) -> RunResult | None:
         """Acquire resources (if declared), run one `run()` activity wave, and release lease."""
         task_id = self._task_id(spec)
@@ -517,76 +639,111 @@ class DAGWorkflow:
         lease_id = f"{wf_info.workflow_id}:{wf_info.run_id}:{task_id}#w{wave}"
         acquire_attempted = False
         renew_task: asyncio.Task[None] | None = None
+        evicted = False
 
         try:
-            if cfg.resources and self._resource_manager_id:
-                acquire_attempted = True
-                granted_ttl: float | None = await workflow.execute_activity(
-                    "acquire_resources",
-                    args=[self._resource_manager_id, lease_id, cfg.resources],
-                    activity_id=f"acquire:{task_id}{wave_suffix}",
-                    schedule_to_close_timeout=timedelta(
-                        seconds=self._resource_acquire_timeout_seconds
-                    ),
-                    start_to_close_timeout=timedelta(
-                        seconds=self._resource_acquire_timeout_seconds
-                    ),
-                    heartbeat_timeout=timedelta(
-                        seconds=self._heartbeat_timeout_seconds
-                    ),
-                    retry_policy=RetryPolicy(
-                        initial_interval=timedelta(seconds=1),
-                        maximum_interval=timedelta(seconds=30),
-                    ),
-                    summary=f"acquire {cfg.resources} for {label}",
-                )
-                effective_renew = self._lease_renew_interval_seconds
-                if (
-                    effective_renew is not None
-                    and effective_renew > 0
-                    and isinstance(granted_ttl, (int, float))
-                    and granted_ttl > 0
-                    and effective_renew >= granted_ttl * 0.8
-                ):
-                    effective_renew = max(0.1, float(granted_ttl) / 3.0)
-                if effective_renew is not None and effective_renew > 0:
-                    renew_task = asyncio.create_task(
-                        self._renew_lease_loop(
-                            lease_id, effective_renew, task_id, label
-                        )
+            async with self._acquire_task_slot():
+                if cfg.resources and self._resource_manager_id:
+                    acquire_attempted = True
+                    granted_ttl: float | None = await workflow.execute_activity(
+                        "acquire_resources",
+                        args=[self._resource_manager_id, lease_id, cfg.resources],
+                        activity_id=f"acquire:{task_id}{wave_suffix}",
+                        schedule_to_close_timeout=timedelta(
+                            seconds=self._resource_acquire_timeout_seconds
+                        ),
+                        start_to_close_timeout=timedelta(
+                            seconds=self._resource_acquire_timeout_seconds
+                        ),
+                        heartbeat_timeout=timedelta(
+                            seconds=self._heartbeat_timeout_seconds
+                        ),
+                        retry_policy=RetryPolicy(
+                            initial_interval=timedelta(seconds=1),
+                            maximum_interval=timedelta(seconds=30),
+                        ),
+                        summary=f"acquire {cfg.resources} for {label}",
                     )
+                    lease_confirmed_at = workflow.time()
+                    effective_renew = self._lease_renew_interval_seconds
+                    if (
+                        effective_renew is not None
+                        and effective_renew > 0
+                        and isinstance(granted_ttl, (int, float))
+                        and granted_ttl > 0
+                        and effective_renew >= granted_ttl * 0.8
+                    ):
+                        effective_renew = max(0.1, float(granted_ttl) / 3.0)
+                    if effective_renew is not None and effective_renew > 0:
+                        renew_task = asyncio.create_task(
+                            self._renew_lease_loop(
+                                lease_id,
+                                effective_renew,
+                                task_id,
+                                label,
+                                granted_ttl=(
+                                    float(granted_ttl)
+                                    if isinstance(granted_ttl, (int, float))
+                                    else None
+                                ),
+                                lease_confirmed_at=lease_confirmed_at,
+                            )
+                        )
 
-            run_args: list[Any] = [spec, resolved_dep_ids, prior_progress]
-            if self._config.force:
-                run_args.append(True)
-            run_handle = workflow.start_activity(
-                "run",
-                args=run_args,
-                activity_id=f"run:{task_id}{wave_suffix}",
-                task_queue=run_queue,
-                start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
-                heartbeat_timeout=timedelta(seconds=task_heartbeat_timeout_seconds),
-                retry_policy=run_retry_policy,
-                result_type=RunResult,
-                summary=(
-                    f"run {label}" if wave == 0 else f"run {label} (wave {wave + 1})"
-                ),
-            )
-
-            if renew_task is not None:
-                done, _ = await workflow.wait(
-                    {run_handle, renew_task},
-                    return_when=asyncio.FIRST_COMPLETED,
+                run_args: list[Any] = [spec, resolved_dep_ids, prior_progress]
+                if force_task:
+                    run_args.append(True)
+                run_handle = workflow.start_activity(
+                    "run",
+                    args=run_args,
+                    activity_id=f"run:{task_id}{wave_suffix}",
+                    task_queue=run_queue,
+                    start_to_close_timeout=timedelta(seconds=task_timeout_seconds),
+                    heartbeat_timeout=timedelta(seconds=task_heartbeat_timeout_seconds),
+                    retry_policy=run_retry_policy,
+                    result_type=RunResult,
+                    summary=(
+                        f"run {label}"
+                        if wave == 0
+                        else f"run {label} (wave {wave + 1})"
+                    ),
                 )
-                if renew_task in done and not run_handle.done():
-                    run_handle.cancel()
-                    with contextlib.suppress(ActivityError, asyncio.CancelledError):
-                        await run_handle
-                    await renew_task
-            run_result: RunResult = await run_handle
-            return run_result
+
+                if renew_task is not None:
+                    done, _ = await workflow.wait(
+                        {run_handle, renew_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if renew_task in done and not run_handle.done():
+                        run_handle.cancel()
+                        with contextlib.suppress(ActivityError, asyncio.CancelledError):
+                            await run_handle
+                        await renew_task
+                run_result: RunResult = await run_handle
+                return run_result
+        except GeneratorExit:
+            evicted = True
+            raise
         except ActivityError as err:
             self._fail_from_activity_error(task_id, "Task failed", err)
+            if spec.has_on_timeout and isinstance(err.cause, TemporalTimeoutError):
+                with contextlib.suppress(Exception):
+                    await workflow.execute_activity(
+                        "notify_timeout",
+                        args=[
+                            spec,
+                            _format_activity_error(err),
+                            wf_info.workflow_id,
+                            wf_info.run_id,
+                            run_retry_policy.maximum_attempts or 1,
+                            run_retry_policy.maximum_attempts,
+                            wave,
+                        ],
+                        task_queue=run_queue,
+                        start_to_close_timeout=timedelta(seconds=30),
+                        retry_policy=RetryPolicy(maximum_attempts=1),
+                        summary=f"on_timeout {label}",
+                    )
             return None
         except ApplicationError as err:
             error_msg = f"{err.type}: {err.message}" if err.type else err.message
@@ -594,14 +751,15 @@ class DAGWorkflow:
             self._set_outcome(task_id, TaskStatus.FAILED, error_msg)
             return None
         finally:
-            if renew_task is not None:
-                renew_task.cancel()
-                with contextlib.suppress(
-                    asyncio.CancelledError, ActivityError, ApplicationError
-                ):
-                    await renew_task
-            if acquire_attempted and self._resource_manager_id:
-                await self._release_lease_shielded(lease_id)
+            if not evicted:
+                if renew_task is not None:
+                    renew_task.cancel()
+                    with contextlib.suppress(
+                        asyncio.CancelledError, ActivityError, ApplicationError
+                    ):
+                        await renew_task
+                if acquire_attempted and self._resource_manager_id:
+                    await self._release_lease_shielded(lease_id)
 
     async def _register_and_run_dynamic_deps(
         self, task_id: str, yielded_deps: list[TaskSpec], next_wave: int
@@ -647,6 +805,16 @@ class DAGWorkflow:
             return False
         return True
 
+    def _should_force_task(self, spec: TaskSpec, task_id: str) -> bool:
+        """Return `True` if `spec` should bypass `is_complete()` pruning."""
+        if spec.is_external:
+            return False
+        if self._config.force_upstream:
+            return True
+        if self._config.force:
+            return task_id == self._root_task_id
+        return False
+
     async def _execute_task(self, spec: TaskSpec) -> bool:
         task_id = self._task_id(spec)
         (
@@ -656,9 +824,10 @@ class DAGWorkflow:
         ) = self._build_run_execution_policy(spec)
 
         run_queue = self._task_queue_for(spec)
+        should_force = self._should_force_task(spec, task_id)
 
-        # 1. Backward pruning: skip upstream traversal if already complete (unless force=True).
-        if not self._config.force:
+        # 1. Backward pruning: skip upstream traversal if already complete (unless forced).
+        if not should_force:
             ok, is_complete = await self._check_complete_or_fail(spec, run_queue)
             if not ok:
                 return False
@@ -698,6 +867,7 @@ class DAGWorkflow:
                 resolved_dep_ids=resolved_dep_ids,
                 prior_progress=prior_progress,
                 wave=wave,
+                force_task=should_force,
             )
             if run_result is None:
                 return False
@@ -728,17 +898,43 @@ class DAGWorkflow:
         return ExecutionSummary(
             root_task_id=self._root_task_id,
             outcomes={
-                tid: TaskOutcome(o.task_id, o.status, o.error)
+                tid: TaskOutcome(
+                    task_id=o.task_id,
+                    status=o.status,
+                    error=o.error,
+                    label=self._labels.get(tid),
+                    started_at=self._started_at.get(tid),
+                    finished_at=self._finished_at.get(tid),
+                )
                 for tid, o in self._outcomes.items()
             },
+            started_at=self._run_started_at,
+            finished_at=self._run_finished_at,
         )
 
     @workflow.query
     def get_dag_snapshot(self) -> DAGSnapshot:
         """Return the complete live DAG graph, task metadata, and outcomes."""
         wf_queue = workflow.info().task_queue
+        num_errors = sum(1 for o in self._outcomes.values() if o.error)
+        per_err_cap = (
+            min(
+                _MAX_ERROR_CHARS, max(80, _MAX_SNAPSHOT_ERROR_CHARS_TOTAL // num_errors)
+            )
+            if num_errors > 0
+            else _MAX_ERROR_CHARS
+        )
+        num_tbs = len(self._error_tracebacks)
+        per_tb_cap = (
+            min(_MAX_TRACEBACK_CHARS, max(256, _MAX_SNAPSHOT_TB_CHARS_TOTAL // num_tbs))
+            if num_tbs > 0
+            else _MAX_TRACEBACK_CHARS
+        )
+
         nodes: dict[str, TaskNodeSnapshot] = {}
         for tid, outcome in self._outcomes.items():
+            err_text = truncate_text(outcome.error, per_err_cap)
+            tb_text = truncate_text(self._error_tracebacks.get(tid), per_tb_cap)
             spec = self._specs.get(tid)
             if spec is not None:
                 effective_queue = (
@@ -753,8 +949,8 @@ class DAGWorkflow:
                     module=spec.module,
                     params=dict(spec.params),
                     status=outcome.status,
-                    error=outcome.error,
-                    error_traceback=self._error_tracebacks.get(tid),
+                    error=err_text,
+                    error_traceback=tb_text,
                     task_queue=effective_queue,
                     resources=dict(spec.config.resources),
                     started_at=self._started_at.get(tid),
@@ -768,8 +964,8 @@ class DAGWorkflow:
                     class_name=tid,
                     module="",
                     status=outcome.status,
-                    error=outcome.error,
-                    error_traceback=self._error_tracebacks.get(tid),
+                    error=err_text,
+                    error_traceback=tb_text,
                     task_queue=wf_queue,
                     started_at=self._started_at.get(tid),
                     finished_at=self._finished_at.get(tid),

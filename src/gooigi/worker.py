@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from concurrent.futures import Executor
+from concurrent.futures import Executor, ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
 from datetime import timedelta
@@ -80,7 +80,10 @@ class RunOptions:
         max_dynamic_waves: Maximum dynamic `yield` waves per task.
         lease_renew_interval_seconds: Interval (s) between resource lease renewals, or `None`.
         resource_acquire_timeout_seconds: Maximum wait (s) to acquire logical resources.
-        force: If `True`, bypass `is_complete()` pruning and force tasks to re-run.
+        force: If `True`, bypass `is_complete()` pruning on the root task so it
+            re-runs even if its output already exists.
+        force_upstream: If `True`, bypass `is_complete()` pruning on the root
+            task and all non-`ExternalTask` upstream tasks.
     """
 
     task_queue: str = "default"
@@ -94,6 +97,8 @@ class RunOptions:
     lease_renew_interval_seconds: float | None = 1200.0
     resource_acquire_timeout_seconds: int = 86400
     force: bool = False
+    force_upstream: bool = False
+    max_concurrent_tasks: int | None = 256
 
 
 _HEALTH_MAX_HEADER_BYTES = 8192
@@ -540,10 +545,20 @@ def create_worker(
         A configured `temporalio.worker.Worker` ready to run via `async with`
         or `await worker.run()`.
     """
+    resolved_executor = activity_executor
+    default_pool_cap = min(32, (os.cpu_count() or 1) + 4)
+    if resolved_executor is None and max_concurrent_activities is not None:
+        headroom = max(4, min(32, max_concurrent_activities // 2))
+        desired_workers = max_concurrent_activities + headroom
+        if desired_workers > default_pool_cap:
+            resolved_executor = ThreadPoolExecutor(
+                max_workers=desired_workers,
+                thread_name_prefix=f"gooigi-{task_queue}-",
+            )
     activities = GooigiActivities(
         client,
         heartbeat_interval_seconds=heartbeat_interval_seconds,
-        activity_executor=activity_executor,
+        activity_executor=resolved_executor,
         allowed_modules=allowed_modules,
     )
     workflows = (
@@ -561,15 +576,19 @@ def create_worker(
             activities.run,
             activities.acquire_resources,
             activities.renew_resource_lease,
+            activities.notify_timeout,
+            activities.await_existing_dag_workflow,
         ],
         "max_concurrent_activities": max_concurrent_activities,
         "max_concurrent_workflow_tasks": max_concurrent_workflow_tasks,
-        "activity_executor": activity_executor,
+        "activity_executor": resolved_executor,
         "interceptors": list(interceptors),
     }
     if graceful_shutdown_timeout is not None:
         kwargs["graceful_shutdown_timeout"] = graceful_shutdown_timeout
-    return Worker(client, **kwargs)
+    worker = Worker(client, **kwargs)
+    worker._gooigi_activities = activities  # type: ignore[attr-defined]
+    return worker
 
 
 async def ensure_resource_manager(
@@ -717,6 +736,8 @@ async def run_task(
         lease_renew_interval_seconds=opts.lease_renew_interval_seconds,
         resource_acquire_timeout_seconds=opts.resource_acquire_timeout_seconds,
         force=opts.force,
+        force_upstream=opts.force_upstream,
+        max_concurrent_tasks=opts.max_concurrent_tasks,
     )
 
     async def _execute(sa: TypedSearchAttributes | None) -> ExecutionSummary:
@@ -795,6 +816,8 @@ async def schedule_task(
         logical_date_param=logical_date_param,
         logical_date_format=logical_date_format,
         force=opts.force,
+        force_upstream=opts.force_upstream,
+        max_concurrent_tasks=opts.max_concurrent_tasks,
     )
     intervals = [ScheduleIntervalSpec(every=interval)] if interval is not None else []
 
@@ -835,17 +858,24 @@ async def start_backfill_workflow(
     workflow_id: str | None = None,
     max_concurrency: int = 4,
     deduplicate: bool = False,
+    workflow_id_prefix: str | None = None,
 ) -> WorkflowHandle[BackfillWorkflow, BackfillStatus]:
     """Start a durable :class:`BackfillWorkflow` without waiting for completion.
 
-    If `options` is omitted, defaults to `RunOptions(fail_workflow_on_task_error=False)`
-    so individual partition failures are captured in `BackfillStatus.results`.
+    If `options` is omitted, defaults to `RunOptions()` (`fail_workflow_on_task_error=True`
+    so failed child partition DAGs appear as `FAILED` in Temporal while
+    `BackfillWorkflow` isolates failures and completes sibling partitions).
     """
     if max_concurrency < 1:
         raise ValueError("max_concurrency must be >= 1")
-    opts = options or RunOptions(fail_workflow_on_task_error=False)
+    opts = options or RunOptions()
     specs = [TaskSpec.from_task(t) for t in tasks]
     wf_id = workflow_id or f"gooigi-backfill-{uuid.uuid4().hex[:8]}"
+    resolved_prefix = (
+        workflow_id_prefix
+        if workflow_id_prefix is not None
+        else ("gooigi-backfill" if deduplicate else wf_id)
+    )
     bf_input = BackfillInput(
         tasks=specs,
         max_concurrency=max_concurrency,
@@ -859,8 +889,10 @@ async def start_backfill_workflow(
         lease_renew_interval_seconds=opts.lease_renew_interval_seconds,
         resource_acquire_timeout_seconds=opts.resource_acquire_timeout_seconds,
         deduplicate=deduplicate,
-        workflow_id_prefix=wf_id,
+        workflow_id_prefix=resolved_prefix,
         force=opts.force,
+        force_upstream=opts.force_upstream,
+        max_concurrent_tasks=opts.max_concurrent_tasks,
     )
     return await client.start_workflow(
         BackfillWorkflow.run,
@@ -879,6 +911,7 @@ async def run_backfill(
     workflow_id: str | None = None,
     max_concurrency: int = 4,
     deduplicate: bool = False,
+    workflow_id_prefix: str | None = None,
 ) -> dict[str, ExecutionSummary]:
     """Execute a durable :class:`BackfillWorkflow` and wait for its results.
 
@@ -893,6 +926,7 @@ async def run_backfill(
         workflow_id=workflow_id,
         max_concurrency=max_concurrency,
         deduplicate=deduplicate,
+        workflow_id_prefix=workflow_id_prefix,
     )
     status: BackfillStatus = await handle.result()
     return status.results

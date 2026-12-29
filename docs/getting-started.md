@@ -113,7 +113,19 @@ gooigi worker --task-queue default --resource db=2
 gooigi ui --open
 ```
 
-Or run programmatically in Python (useful for integration tests):
+Or run programmatically in Python — either in-process with zero Temporal startup overhead via `gooigi.run_local()` (ideal for unit tests and notebooks), or against Temporal's local dev server for integration tests:
+
+```python
+import datetime
+import gooigi
+from pipeline import CountEvents
+
+# Fast in-process execution (no Temporal server required — great for pytest!)
+summary = gooigi.run_local(
+    CountEvents(date=datetime.date(2026, 1, 15), work_dir="/tmp/gooigi_quickstart")
+)
+print(summary.format())
+```
 
 ```python
 import asyncio
@@ -134,7 +146,7 @@ async def main() -> None:
                 date=datetime.date(2026, 1, 15), work_dir="/tmp/gooigi_quickstart"
             ),
         )
-        print(summary.format_ascii())
+        print(summary.format())
 
 
 asyncio.run(main())
@@ -351,26 +363,41 @@ class WarehouseQuery(gooigi.Task):
 
 Start or sync the `ResourceManagerWorkflow` once with `ensure_resource_manager(client, capacity={"warehouse": 4}, sync_capacity=True)` (or pass `--resource warehouse=4` to `gooigi worker`), then pass `options=gooigi.RunOptions(resource_manager_id=gooigi.DEFAULT_RESOURCE_MANAGER_ID)` to `run_task()`.
 
-## 8. Lifecycle Hooks
+## 8. Lifecycle Hooks, Execution Context & Force Re-runs
 
-Override optional `before_run()`, `after_run()`, or `on_failure(error)` methods (sync or `async def`) on any `Task` to log audit events or send Slack/webhook alerts. Hooks execute inside the Temporal Activity worker, and errors raised by hooks are logged and suppressed so alerting glitches never mask task outcomes or retry semantics:
+Override optional `before_run()`, `after_run()`, `on_retry(error)`, or `on_failure(error)` methods (sync or `async def`) on any `Task` to log audit events or send Slack/webhook alerts. Hooks execute inside the Temporal Activity worker (and `gooigi.run_local()`), and errors raised by hooks are logged and suppressed so alerting glitches never mask task outcomes or retry semantics:
+
+- `on_retry(error)` fires on **non-final retryable attempts** so transient glitches can be logged without paging on-call.
+- `on_failure(error)` fires **only on the final failed attempt** (retries exhausted or non-retryable error).
+- Call `self.execution_context()` inside `run()` or any hook to read `attempt`, `max_attempts`, `is_final_attempt`, `wave`, `workflow_id`, and `task_queue` without importing `temporalio`.
 
 ```python
 @dataclass(frozen=True)
 class ExtractOrders(gooigi.Task):
     date: datetime.date
+    config = gooigi.TaskConfig(max_attempts=3)
 
     def before_run(self) -> None:
-        print(f"Starting extract for {self.date}")
+        ctx = self.execution_context()
+        print(f"Starting extract for {self.date} (attempt {ctx.attempt if ctx else 1})")
 
     def after_run(self) -> None:
         print(f"Completed extract for {self.date}")
 
+    def on_retry(self, error: BaseException) -> None:
+        ctx = self.execution_context()
+        print(
+            f"Retrying ExtractOrders({self.date}) after attempt {ctx.attempt if ctx else '?'}: {error}"
+        )
+
     def on_failure(self, error: BaseException) -> None:
-        # Send Slack/PagerDuty alert or emit audit record
-        print(f"ALERT: ExtractOrders({self.date}) failed: {error}")
+        # Fired only when retries are exhausted or the error is non-retryable
+        print(f"ALERT: ExtractOrders({self.date}) failed permanently: {error}")
 
     def run(self) -> None: ...
 ```
 
-To bypass `complete()` pruning and force a re-run even when output targets already exist, pass `--force` on the CLI or `options=gooigi.RunOptions(force=True)` in Python.
+To bypass `complete()` pruning and force a re-run even when output targets already exist:
+
+- Pass `--force` (or `RunOptions(force=True)`) to re-run **only the root task** while still pruning completed upstream tasks.
+- Pass `--force-upstream` (or `RunOptions(force_upstream=True)`) to re-run the root task **and all non-`ExternalTask` upstream tasks** (`ExternalTask` outputs are never force-executed).

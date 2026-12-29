@@ -12,6 +12,8 @@ const state = {
   selectedTaskId: null,
   taskStatusFilter: '',
   resources: [],
+  backfills: [],
+  schedules: [],
   layoutDir: 'LR', // 'LR' (upstream -> root) or 'TB' (root -> upstream)
   transform: { x: 40, y: 40, k: 1 },
   lastLayoutKey: null,
@@ -24,6 +26,7 @@ const state = {
   closedCache: new Map(),
   readOnly: false,
   sidebarWidth: 340,
+  summaryVerbose: false,
 };
 
 const NODE_W = 246;
@@ -112,7 +115,7 @@ function loadPrefs() {
     state.pollMs = Number(prefs.pollMs);
     document.getElementById('pollInterval').value = String(state.pollMs);
   }
-  if (['graph', 'table', 'ascii'].includes(prefs.subTab)) {
+  if (['graph', 'table', 'summary'].includes(prefs.subTab)) {
     state.subTab = prefs.subTab;
   }
   if (['', 'RUNNING', 'COMPLETED', 'FAILED'].includes(prefs.runStatusFilter)) {
@@ -178,15 +181,20 @@ function switchView(view, { pushUrl = true } = {}) {
   document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === `view-${view}`));
   syncUrl(pushUrl);
   if (view === 'resources') fetchResources();
+  if (view === 'backfills') fetchBackfills();
+  if (view === 'schedules') fetchSchedules();
   if (view === 'runs' && state.runDetail && state.subTab === 'graph') renderGraph(false);
 }
 
 function switchSubTab(sub, { pushUrl = true, persist = true } = {}) {
   state.subTab = sub;
   document.querySelectorAll('.sub-tab').forEach(b => b.classList.toggle('active', b.dataset.sub === sub));
-  document.getElementById('sub-graph').style.display = sub === 'graph' ? 'block' : 'none';
-  document.getElementById('sub-table').style.display = sub === 'table' ? 'block' : 'none';
-  document.getElementById('sub-ascii').style.display = sub === 'ascii' ? 'block' : 'none';
+  const graphEl = document.getElementById('sub-graph');
+  const tableEl = document.getElementById('sub-table');
+  const summaryEl = document.getElementById('sub-summary');
+  if (graphEl) graphEl.style.display = sub === 'graph' ? 'block' : 'none';
+  if (tableEl) tableEl.style.display = sub === 'table' ? 'block' : 'none';
+  if (summaryEl) summaryEl.style.display = sub === 'summary' ? 'block' : 'none';
   if (persist) savePrefs();
   syncUrl(pushUrl);
   if (sub === 'graph' && state.runDetail) renderGraph(false);
@@ -210,10 +218,18 @@ function updateRunFilterCounts() {
 }
 
 function setRunStatusFilter(st, { persist = true, refresh = true } = {}) {
+  const changed = state.runStatusFilter !== st;
   state.runStatusFilter = st;
   document.querySelectorAll('#statusFilters .chip').forEach(c => c.classList.toggle('active', c.dataset.status === st));
   if (persist) savePrefs();
-  if (refresh) renderRunsList();
+  if (refresh) {
+    if (changed) {
+      state.runsNextPageToken = null;
+      fetchRuns({ append: false });
+    } else {
+      renderRunsList();
+    }
+  }
 }
 
 async function fetchJson(url, opts) {
@@ -229,7 +245,7 @@ function applyReadOnlyUi() {
   const ro = Boolean(state.readOnly);
   const badge = document.getElementById('readOnlyBadge');
   if (badge) badge.style.display = ro ? 'inline-flex' : 'none';
-  for (const id of ['triggerTaskBtn', 'rerunBtn', 'cloneRunBtn', 'trigInspectBtn']) {
+  for (const id of ['triggerTaskBtn', 'rerunBtn', 'forceRerunBtn', 'cloneRunBtn', 'trigInspectBtn']) {
     const el = document.getElementById(id);
     if (el) el.style.display = ro ? 'none' : '';
   }
@@ -246,7 +262,7 @@ async function fetchHealth() {
     state.readOnly = Boolean(h.read_only);
     applyReadOnlyUi();
     document.getElementById('connDot').classList.remove('err');
-    document.getElementById('connText').textContent = h.target_host ? `${h.namespace} @ ${h.target_host}` : `${h.namespace}`;
+    document.getElementById('connText').textContent = `${h.namespace}`;
   } catch (err) {
     document.getElementById('connDot').classList.add('err');
     document.getElementById('connText').textContent = 'disconnected';
@@ -256,6 +272,9 @@ async function fetchHealth() {
 async function fetchRuns({ append = false } = {}) {
   try {
     const q = new URLSearchParams({ limit: '100' });
+    if (state.runStatusFilter) {
+      q.set('status', state.runStatusFilter);
+    }
     if (append && state.runsNextPageToken) {
       q.set('next_page_token', state.runsNextPageToken);
     }
@@ -546,7 +565,7 @@ async function fetchSelectedRun(autoFit = false, force = false) {
   if (!state.selectedWorkflowId) return;
   const wfId = state.selectedWorkflowId;
   const runId = state.selectedRunId;
-  const cacheKey = `${wfId}:${runId || ''}`;
+  const cacheKey = `${wfId}:${runId || ''}:${state.summaryVerbose ? 'v' : 'c'}`;
   if (!force && state.closedCache.has(cacheKey)) {
     state.runDetail = state.closedCache.get(cacheKey);
     renderRunDetail(autoFit);
@@ -557,6 +576,7 @@ async function fetchSelectedRun(autoFit = false, force = false) {
   try {
     const qp = new URLSearchParams({ workflow_id: wfId });
     if (runId) qp.set('run_id', runId);
+    if (state.summaryVerbose) qp.set('verbose', '1');
     const detail = await fetchJson(`/api/runs/detail?${qp}`);
     if (seq !== state.detailReqSeq) return;
     if (detail.status && detail.status !== 'RUNNING') {
@@ -606,13 +626,119 @@ function renderRunDetail(autoFit = false) {
     .join('');
   document.getElementById('detailCounts').innerHTML = pillsHtml || `<span class="badge badge-PENDING">0 tasks</span>`;
 
-  const fallbackMsg = d.snapshot_error ? `(Snapshot unavailable: ${d.snapshot_error})` : '(No task summary available)';
-  const truncBanner = d.history_truncated ? '\n\n[Note: event history was truncated at display cap]' : '';
-  document.getElementById('asciiBox').textContent = (d.summary_ascii || fallbackMsg) + truncBanner;
+  renderSummaryBox(d);
 
   if (state.subTab === 'graph') renderGraph(autoFit);
   if (state.subTab === 'table') renderTaskTable();
   renderInspector();
+}
+
+const _SUMMARY_GLYPH_CLASS = {
+  '✗': 'sum-failed',
+  '!': 'sum-upstream',
+  '●': 'sum-running',
+  '↻': 'sum-dynamic',
+  '◌': 'sum-pending',
+  '✓': 'sum-succeeded',
+  '⊘': 'sum-already',
+};
+
+const _SUMMARY_COUNT_CLASS = [
+  ['upstream failed', 'sum-upstream'],
+  ['pending dynamic', 'sum-dynamic'],
+  ['already done', 'sum-already'],
+  ['succeeded', 'sum-succeeded'],
+  ['running', 'sum-running'],
+  ['pending', 'sum-pending'],
+  ['failed', 'sum-failed'],
+];
+
+function _highlightSummaryHtml(text) {
+  let activeErrClass = 'sum-failed';
+  return text.split('\n').map(line => {
+    if (!line) return '';
+    // Header line: "<glyph> Gooigi Run · <STATUS>   <dur>"
+    const hdr = line.match(/^([✓✗●◌] Gooigi Run · [A-Z]+)(  +)(.+)$/);
+    if (hdr) {
+      const cls = _SUMMARY_GLYPH_CLASS[hdr[1][0]] || '';
+      return `<span class="sum-bold ${cls}">${esc(hdr[1])}</span>${esc(hdr[2])}<span class="sum-dim">${esc(hdr[3])}</span>`;
+    }
+    if (/^[✓✗●◌] Gooigi Run · [A-Z]+$/.test(line)) {
+      const cls = _SUMMARY_GLYPH_CLASS[line[0]] || '';
+      return `<span class="sum-bold ${cls}">${esc(line)}</span>`;
+    }
+    // Divider line
+    if (/^─+$/.test(line)) {
+      return `<span class="sum-dim">${esc(line)}</span>`;
+    }
+    // Metadata lines
+    if (line.startsWith('Root    ')) {
+      return `<span class="sum-dim">Root    </span>${esc(line.slice(8))}`;
+    }
+    if (line.startsWith('Tasks   ')) {
+      const parts = line.slice(8).split(' · ').map(part => {
+        for (const [suffix, cls] of _SUMMARY_COUNT_CLASS) {
+          if (part.endsWith(suffix)) return `<span class="${cls}">${esc(part)}</span>`;
+        }
+        return esc(part);
+      });
+      return `<span class="sum-dim">Tasks   </span>${parts.join('<span class="sum-dim"> · </span>')}`;
+    }
+    // Section header: "<glyph> <Title> (<count>...)"
+    const sec = line.match(/^([✗!●↻◌✓⊘] [A-Za-z ]+) (\(.+\))$/);
+    if (sec) {
+      const cls = _SUMMARY_GLYPH_CLASS[sec[1][0]] || '';
+      activeErrClass = cls || 'sum-failed';
+      return `<span class="sum-bold ${cls}">${esc(sec[1])}</span> <span class="sum-dim">${esc(sec[2])}</span>`;
+    }
+    // Overflow line: "  … +N more ..."
+    if (line.startsWith('  … ')) {
+      return `<span class="sum-dim">${esc(line)}</span>`;
+    }
+    // Error detail lines
+    if (line.startsWith('    └ ')) {
+      return `    <span class="sum-dim">└</span> <span class="${activeErrClass}">${esc(line.slice(6))}</span>`;
+    }
+    if (line.startsWith('      ')) {
+      return `      <span class="${activeErrClass}">${esc(line.slice(6))}</span>`;
+    }
+    // Task row: "  <glyph> <label>   <optional dur>"
+    const row = line.match(/^  ([✗!●↻◌✓⊘]) (.+?)(?:(  +)(<1ms|\d+(?:\.\d+)?(?:ms|s)|\d+m \d+s|\d+h \d+m))?$/);
+    if (row) {
+      const glyph = row[1];
+      const cls = _SUMMARY_GLYPH_CLASS[glyph] || '';
+      const dimName = glyph === '⊘' || glyph === '◌';
+      const nameHtml = dimName ? `<span class="sum-dim">${esc(row[2])}</span>` : esc(row[2]);
+      const durHtml = row[4] ? `${esc(row[3])}<span class="sum-dim">${esc(row[4])}</span>` : '';
+      return `  <span class="${cls}">${esc(glyph)}</span> ${nameHtml}${durHtml}`;
+    }
+    return esc(line);
+  }).join('\n');
+}
+
+function renderSummaryBox(d) {
+  const box = document.getElementById('summaryBox');
+  if (!box) return;
+  const verboseBtn = document.getElementById('summaryVerboseBtn');
+  const fallbackMsg = d.snapshot_error ? `(Snapshot unavailable: ${d.snapshot_error})` : '(No task summary available)';
+  const truncBanner = d.history_truncated ? '\n\n[Note: event history was truncated at display cap]' : '';
+  const rawText = d.summary_text || '';
+  if (rawText) {
+    box.innerHTML = _highlightSummaryHtml(rawText) + (truncBanner ? `<span class="sum-dim">${esc(truncBanner)}</span>` : '');
+  } else {
+    box.innerHTML = `<span class="sum-dim">${esc(fallbackMsg + truncBanner)}</span>`;
+  }
+  if (verboseBtn) {
+    const isCapped = rawText.includes('\n  … +');
+    verboseBtn.style.display = (isCapped || state.summaryVerbose) ? 'inline-flex' : 'none';
+    verboseBtn.textContent = state.summaryVerbose ? 'Compact view' : 'Show all tasks';
+    verboseBtn.classList.toggle('active', state.summaryVerbose);
+  }
+}
+
+async function toggleSummaryVerbose() {
+  state.summaryVerbose = !state.summaryVerbose;
+  await fetchSelectedRun(false);
 }
 
 async function cancelSelectedRun() {
@@ -629,25 +755,26 @@ async function cancelSelectedRun() {
   }
 }
 
-async function rerunSelectedRun() {
+async function rerunSelectedRun({ force = false } = {}) {
   if (!state.selectedWorkflowId) return;
-  const btn = document.getElementById('rerunBtn');
-  btn.disabled = true;
+  const btn = document.getElementById(force ? 'forceRerunBtn' : 'rerunBtn');
+  if (btn) btn.disabled = true;
   try {
     const qp = new URLSearchParams({ workflow_id: state.selectedWorkflowId });
     if (state.selectedRunId) qp.set('run_id', state.selectedRunId);
+    const payload = force ? { force: true } : {};
     const res = await fetchJson(
       `/api/runs/rerun?${qp}`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
     );
-    showToast(`Re-run started: ${res.workflow_id}`);
+    showToast(`${force ? 'Force re-run' : 'Re-run'} started: ${res.workflow_id}`);
     switchView('runs', { pushUrl: false });
     await selectRun(res.workflow_id, res.run_id || null, null, { pushUrl: true });
     setTimeout(() => fetchRuns(), 300);
   } catch (err) {
     showToast(`Re-run failed: ${err.message}`);
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -678,6 +805,10 @@ function openTriggerModal(prefill = null) {
   document.getElementById('trigInspectBanner').style.display = 'none';
   document.getElementById('trigWfId').value = '';
   document.getElementById('trigAttempts').value = '1';
+  const trigForce = document.getElementById('trigForce');
+  const trigForceUp = document.getElementById('trigForceUpstream');
+  if (trigForce) trigForce.checked = false;
+  if (trigForceUp) trigForceUp.checked = false;
 
   // Populate resource manager datalist from discovered running managers
   const dl = document.getElementById('trigRmList');
@@ -961,6 +1092,8 @@ async function submitTriggerTask() {
   const rmId = (document.getElementById('trigRm').value || '').trim() || null;
   const maxAttempts = parseInt(document.getElementById('trigAttempts').value || '1', 10) || 1;
   const workflowId = (document.getElementById('trigWfId').value || '').trim() || null;
+  const force = Boolean(document.getElementById('trigForce')?.checked);
+  const forceUpstream = Boolean(document.getElementById('trigForceUpstream')?.checked);
 
   const btn = document.getElementById('trigSubmitBtn');
   btn.disabled = true;
@@ -975,6 +1108,8 @@ async function submitTriggerTask() {
         resource_manager_id: rmId,
         max_attempts: maxAttempts,
         workflow_id: workflowId,
+        force,
+        force_upstream: forceUpstream,
       }),
     });
     closeTriggerModal();
@@ -1623,6 +1758,199 @@ function renderInspector() {
   document.getElementById('inspBody').innerHTML = html;
 }
 
+/* ---------------- BACKFILLS VIEW ---------------- */
+async function fetchBackfills() {
+  try {
+    const data = await fetchJson('/api/backfills?limit=50');
+    state.backfills = data.backfills || [];
+    const running = state.backfills.filter(b => b.status === 'RUNNING').length;
+    const badge = document.getElementById('navBackfillsBadge');
+    if (badge) {
+      badge.textContent = running > 0 ? `${running} live` : String(state.backfills.length);
+      badge.classList.toggle('running', running > 0);
+    }
+    if (state.view === 'backfills') renderBackfills();
+  } catch (err) {
+    if (state.view === 'backfills') {
+      document.getElementById('backfillsShell').innerHTML =
+        `<div class="empty-state"><p style="color:var(--status-failed);">${esc(err.message)}</p></div>`;
+    }
+  }
+}
+
+async function cancelBackfill(workflowId, runId) {
+  if (!confirm(`Cancel running backfill ${workflowId}?`)) return;
+  try {
+    const qp = new URLSearchParams({ workflow_id: workflowId });
+    if (runId) qp.set('run_id', runId);
+    await fetchJson(`/api/backfills/cancel?${qp}`, { method: 'POST' });
+    showToast('Backfill cancellation requested');
+    setTimeout(fetchBackfills, 300);
+  } catch (err) {
+    showToast(`Cancel failed: ${err.message}`);
+  }
+}
+
+function renderBackfills() {
+  const shell = document.getElementById('backfillsShell');
+  if (!state.backfills.length) {
+    shell.innerHTML = `
+      <div class="empty-state">
+        <h3>No Backfill runs</h3>
+        <p>Launch a durable date or sub-daily backfill with <code>gooigi backfill</code> or <code>run_backfill()</code>.</p>
+        <code>gooigi backfill my_pkg:DailyReport --date-param date --start 2026-01-01 --end 2026-01-07 --detach</code>
+      </div>
+    `;
+    return;
+  }
+
+  shell.innerHTML = state.backfills.map(bf => {
+    const total = bf.total ?? 0;
+    const completed = bf.completed ?? 0;
+    const succeeded = bf.succeeded ?? 0;
+    const failed = bf.failed ?? 0;
+    const running = bf.running ?? 0;
+    const pending = bf.pending ?? 0;
+    const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+    const barColor = failed > 0 ? 'var(--status-failed)' : 'var(--status-succeeded)';
+    const cancelBtn = (!state.readOnly && bf.status === 'RUNNING')
+      ? `<button class="btn btn-danger btn-sm" data-cancel-bf="${esc(bf.workflow_id)}" data-cancel-bf-run="${esc(bf.run_id || '')}">Cancel</button>`
+      : '';
+    const failedHtml = (bf.failed_task_ids || []).length
+      ? `<div class="code-block error" style="margin-top:8px;">Failed partitions:\n${bf.failed_task_ids.map(esc).join('\n')}</div>`
+      : '';
+
+    return `
+      <div class="rm-card">
+        <div class="rm-header">
+          <div style="display:flex; align-items:center; gap:10px; min-width:0; flex-wrap:wrap;">
+            <span class="badge badge-${esc(bf.status)}">${esc(bf.status)}</span>
+            <h3 style="margin:0; font-size:14.5px; font-family:var(--mono);">${esc(bf.workflow_id)}</h3>
+            <span class="badge badge-queue">queue:${esc(bf.task_queue)}</span>
+            <span style="font-size:12px; color:var(--text-muted);">${esc(formatDuration(bf.start_time, bf.close_time))}</span>
+          </div>
+          ${cancelBtn}
+        </div>
+        ${total > 0 ? `
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <div style="display:flex; justify-content:space-between; font-size:12px; font-family:var(--mono);">
+              <span>${completed} / ${total} partitions (${pct}%)</span>
+              <span>✓ ${succeeded} · ✕ ${failed} · ▶ ${running} · ⏳ ${pending}</span>
+            </div>
+            <div class="pool-bar-track">
+              <div class="pool-bar-fill" style="width:${pct}%; background:${barColor};"></div>
+            </div>
+          </div>
+        ` : `<div style="font-size:12px; color:var(--text-muted);">${esc(bf.summary || '')}</div>`}
+        ${failedHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+/* ---------------- SCHEDULES VIEW ---------------- */
+async function fetchSchedules() {
+  try {
+    const data = await fetchJson('/api/schedules');
+    state.schedules = data.schedules || [];
+    const activeCount = state.schedules.filter(s => !s.paused).length;
+    const badge = document.getElementById('navSchedulesBadge');
+    if (badge) {
+      badge.textContent = String(state.schedules.length);
+      badge.classList.toggle('running', activeCount > 0);
+    }
+    if (state.view === 'schedules') renderSchedules();
+  } catch (err) {
+    if (state.view === 'schedules') {
+      document.getElementById('schedulesShell').innerHTML =
+        `<div class="empty-state"><p style="color:var(--status-failed);">${esc(err.message)}</p></div>`;
+    }
+  }
+}
+
+async function scheduleAction(action, scheduleId) {
+  if (action === 'delete' && !confirm(`Delete schedule ${scheduleId}?`)) return;
+  try {
+    const qp = new URLSearchParams({ schedule_id: scheduleId });
+    await fetchJson(`/api/schedules/${action}?${qp}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    showToast(`Schedule ${scheduleId}: ${action} ok`);
+    setTimeout(fetchSchedules, 250);
+  } catch (err) {
+    showToast(`Schedule ${action} failed: ${err.message}`);
+  }
+}
+
+function renderSchedules() {
+  const shell = document.getElementById('schedulesShell');
+  if (!state.schedules.length) {
+    shell.innerHTML = `
+      <div class="empty-state">
+        <h3>No Temporal Schedules</h3>
+        <p>Create recurring pipelines with <code>gooigi schedule</code> or <code>schedule_task()</code>.</p>
+        <code>gooigi schedule my_pkg:DailyReport --schedule-id daily --cron "0 6 * * *" --logical-date-param date</code>
+      </div>
+    `;
+    return;
+  }
+
+  const rows = state.schedules.map(s => {
+    const specParts = [
+      ...(s.cron_expressions || []).map(c => `cron: ${c}`),
+      ...(s.intervals_seconds || []).map(sec => `every ${sec}s`),
+    ];
+    if (s.time_zone_name) specParts.push(`(${s.time_zone_name})`);
+    const nextRun = s.next_action_times?.[0] ? formatRelTime(s.next_action_times[0]) || s.next_action_times[0] : '—';
+    const nextFull = s.next_action_times?.[0] || '—';
+    const actions = state.readOnly ? '' : `
+      <div style="display:flex; gap:6px; justify-content:flex-end;">
+        <button class="btn btn-sm" data-sched-action="trigger" data-sched-id="${esc(s.id)}">Trigger</button>
+        ${s.paused
+          ? `<button class="btn btn-sm" data-sched-action="unpause" data-sched-id="${esc(s.id)}">Unpause</button>`
+          : `<button class="btn btn-sm" data-sched-action="pause" data-sched-id="${esc(s.id)}">Pause</button>`
+        }
+        <button class="btn btn-danger btn-sm" data-sched-action="delete" data-sched-id="${esc(s.id)}">Delete</button>
+      </div>
+    `;
+    return `
+      <tr>
+        <td style="font-family:var(--mono); font-weight:600;">${esc(s.id)}</td>
+        <td><span class="badge ${s.paused ? 'badge-PENDING' : 'badge-RUNNING'}">${s.paused ? 'PAUSED' : 'ACTIVE'}</span></td>
+        <td style="font-family:var(--mono); font-size:12px;">${esc(specParts.join(' · ') || '—')}</td>
+        <td style="font-family:var(--mono); font-size:12px;" title="${esc(nextFull)}">${esc(nextFull)}</td>
+        <td style="font-family:var(--mono);">${s.num_actions ?? 0}</td>
+        <td style="color:var(--text-muted); font-size:12px;">${esc(s.note || '')}</td>
+        <td>${actions}</td>
+      </tr>
+    `;
+  }).join('');
+
+  shell.innerHTML = `
+    <div class="rm-card">
+      <div class="rm-header">
+        <h3 style="margin:0; font-size:15px;">Temporal Schedules (${state.schedules.length})</h3>
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Schedule ID</th>
+            <th>State</th>
+            <th>Cadence</th>
+            <th>Next Fire</th>
+            <th>Runs</th>
+            <th>Note</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
 /* ---------------- RESOURCES VIEW ---------------- */
 async function fetchResources() {
   try {
@@ -1830,12 +2158,18 @@ async function refreshAll(manual = false) {
   const isRunningSelected = !state.runDetail || state.runDetail.status === 'RUNNING';
   const hasRunningAny = state.runs.some(r => r.status === 'RUNNING');
   const shouldFetchResources = manual || state.view === 'resources' || hasRunningAny || !state._resLoaded;
+  const shouldFetchBackfills = manual || state.view === 'backfills' || !state._bfLoaded;
+  const shouldFetchSchedules = manual || state.view === 'schedules' || !state._schedLoaded;
   if (shouldFetchResources) state._resLoaded = true;
+  if (shouldFetchBackfills) state._bfLoaded = true;
+  if (shouldFetchSchedules) state._schedLoaded = true;
 
   await Promise.all([
     fetchHealth(),
     fetchRuns(),
     shouldFetchResources ? fetchResources() : Promise.resolve(),
+    shouldFetchBackfills ? fetchBackfills() : Promise.resolve(),
+    shouldFetchSchedules ? fetchSchedules() : Promise.resolve(),
     state.selectedWorkflowId && (manual || isRunningSelected)
       ? fetchSelectedRun(false, manual)
       : Promise.resolve(),
@@ -1864,10 +2198,11 @@ async function applyUrlState() {
 
   state._suppressUrlSync = true;
   try {
-    const targetView = urlView === 'resources' ? 'resources' : 'runs';
+    const validViews = new Set(['runs', 'backfills', 'schedules', 'resources']);
+    const targetView = validViews.has(urlView) ? urlView : 'runs';
     switchView(targetView, { pushUrl: false });
 
-    const targetTab = ['graph', 'table', 'ascii'].includes(urlTab) ? urlTab : state.subTab;
+    const targetTab = ['graph', 'table', 'summary'].includes(urlTab) ? urlTab : state.subTab;
     switchSubTab(targetTab, { pushUrl: false, persist: false });
 
     setRunStatusFilter(state.runStatusFilter, { persist: false, refresh: false });
@@ -1949,6 +2284,20 @@ function bindDelegatedHandlers() {
     }
   });
 
+  document.getElementById('backfillsShell')?.addEventListener('click', (e) => {
+    const cancelBtn = e.target.closest('[data-cancel-bf]');
+    if (cancelBtn) {
+      cancelBackfill(cancelBtn.dataset.cancelBf, cancelBtn.dataset.cancelBfRun || null);
+    }
+  });
+
+  document.getElementById('schedulesShell')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sched-action]');
+    if (btn) {
+      scheduleAction(btn.dataset.schedAction, btn.dataset.schedId);
+    }
+  });
+
   const resizer = document.getElementById('sidebarResizer');
   const sidebar = document.getElementById('sidebar');
   if (resizer && sidebar) {
@@ -2023,7 +2372,8 @@ function bindGlobalUiHandlers() {
     else if (act === 'set-run-status') setRunStatusFilter(el.dataset.status || '');
     else if (act === 'set-runs-group') setRunsGroupBy(el.dataset.group);
     else if (act === 'copy-wf-id') copyText(el.textContent, 'Workflow ID copied');
-    else if (act === 'rerun-selected') rerunSelectedRun();
+    else if (act === 'rerun-selected') rerunSelectedRun({ force: false });
+    else if (act === 'force-rerun-selected') rerunSelectedRun({ force: true });
     else if (act === 'clone-selected') cloneSelectedRun();
     else if (act === 'cancel-selected') cancelSelectedRun();
     else if (act === 'switch-subtab') switchSubTab(el.dataset.sub);
@@ -2031,7 +2381,8 @@ function bindGlobalUiHandlers() {
     else if (act === 'zoom-out') zoomBy(1 / 1.18);
     else if (act === 'fit-graph') fitGraph();
     else if (act === 'toggle-layout') toggleLayoutDir();
-    else if (act === 'copy-ascii') copyText(state.runDetail?.summary_ascii || '', 'ASCII summary copied');
+    else if (act === 'copy-summary') copyText(state.runDetail?.summary_text || '', 'Summary copied');
+    else if (act === 'toggle-summary-verbose') toggleSummaryVerbose();
     else if (act === 'close-inspector') selectTask(null);
     else if (act === 'close-cap-modal') closeCapModal();
     else if (act === 'add-cap-row') addCapRow('', 1);

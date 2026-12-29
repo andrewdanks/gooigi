@@ -1,4 +1,4 @@
-"""Tests for failure propagation, live Query inspection, and ASCII summaries."""
+"""Tests for failure propagation, live Query inspection, and execution summaries."""
 
 from __future__ import annotations
 
@@ -151,15 +151,31 @@ async def test_partial_failure_isolation_and_exact_summary_counts(
         assert good.output().read_text() == "good-result"
         assert not root.output().exists()
 
-        ascii_box = summary.format_ascii()
-        assert "===== Execution Summary =====" in ascii_box
-        assert "Scheduled 4 tasks of which:" in ascii_box
-        assert "1 ALREADY_DONE" in ascii_box
-        assert "1 SUCCEEDED" in ascii_box
-        assert "1 FAILED" in ascii_box
-        assert "1 UPSTREAM_FAILED" in ascii_box
-        assert "simulated pipeline error" in ascii_box
-        assert ":(" in ascii_box
+        rendered = summary.format()
+        assert rendered == str(summary)
+        assert not hasattr(summary, "format_ascii")
+        assert "✗ Gooigi Run · FAILED" in rendered
+        assert "4 total" in rendered
+        assert "1 failed" in rendered
+        assert "1 upstream failed" in rendered
+        assert "1 succeeded" in rendered
+        assert "1 already done" in rendered
+        assert "✗ Failed (1)" in rendered
+        assert "! Upstream Failed (1)" in rendered
+        assert "✓ Succeeded (1)" in rendered
+        assert "⊘ Already Done (1)" in rendered
+        assert "BadSiblingTask(" in rendered
+        assert "└ ValueError: simulated pipeline error" in rendered
+        # Failures must appear before succeeded/already-done sections
+        assert rendered.index("✗ Failed (1)") < rendered.index("✓ Succeeded (1)")
+        assert rendered.index("✓ Succeeded (1)") < rendered.index("⊘ Already Done (1)")
+        # Workflow timestamps populate duration metadata
+        assert summary.duration_seconds is not None
+        assert summary.outcomes[TaskSpec.from_task(good).task_id()].label is not None
+        assert (
+            summary.outcomes[TaskSpec.from_task(good).task_id()].duration_seconds
+            is not None
+        )
 
 
 async def test_live_workflow_query_reports_running_state(
@@ -188,14 +204,18 @@ async def test_live_workflow_query_reports_running_state(
         live_summary: ExecutionSummary = await handle.query(DAGWorkflow.get_summary)
         assert live_summary.root_task_id == spec.task_id()
         assert live_summary.outcomes[spec.task_id()].status == TaskStatus.RUNNING
-        assert "in flight" in live_summary.format_ascii()
+        live_text = live_summary.format()
+        assert "● Gooigi Run · RUNNING" in live_text
+        assert "● Running (1)" in live_text
+        assert live_summary.duration_seconds is None
 
         # Release the task and confirm completion
         release.set()
         final_summary: ExecutionSummary = await handle.result()
         assert final_summary.succeeded()
         assert final_summary.outcomes[spec.task_id()].status == TaskStatus.SUCCEEDED
-        assert ":)" in final_summary.format_ascii()
+        assert "✓ Gooigi Run · SUCCEEDED" in final_summary.format()
+        assert final_summary.duration_seconds is not None
 
 
 async def test_fail_workflow_on_task_error_by_default_attaches_summary(
@@ -214,8 +234,9 @@ async def test_fail_workflow_on_task_error_by_default_attaches_summary(
         assert isinstance(cause, ApplicationError)
         assert cause.non_retryable is True
         assert cause.type == "DAGFailed"
-        assert "===== Execution Summary =====" in cause.message
-        assert "FAILED" in cause.message
+        assert "✗ Gooigi Run · FAILED" in cause.message
+        assert "✗ Failed (1)" in cause.message
+        assert "\x1b[" not in cause.message
         assert len(cause.details) == 1
 
         summary = extract_summary_from_error(exc_info.value)
@@ -319,3 +340,197 @@ async def test_resumable_task_reads_last_checkpoint_across_retry(
         data = task.output().read_json()
         assert data["processed"] == [0, 1, 2, 3, 4]
         assert data["resumed_from"] >= 1
+
+
+def test_format_execution_summary_capping_slowest_and_verbose() -> None:
+    from gooigi import TaskOutcome, format_execution_summary
+
+    outcomes: dict[str, TaskOutcome] = {
+        "m.Fail:1": TaskOutcome(
+            task_id="m.Fail:1",
+            status=TaskStatus.FAILED,
+            label="FailTask(id=1)",
+            error="RuntimeError: boom\nsecond detail line",
+            started_at="2026-01-15T10:00:00+00:00",
+            finished_at="2026-01-15T10:00:01.200000+00:00",
+        ),
+    }
+    for i in range(15):
+        outcomes[f"m.Ok:{i}"] = TaskOutcome(
+            task_id=f"m.Ok:{i}",
+            status=TaskStatus.SUCCEEDED,
+            label=f"ShardTask(i={i})",
+            started_at="2026-01-15T10:00:00+00:00",
+            finished_at=f"2026-01-15T10:00:{i + 1:02d}+00:00",
+        )
+    for i in range(8):
+        outcomes[f"m.Done:{i}"] = TaskOutcome(
+            task_id=f"m.Done:{i}",
+            status=TaskStatus.ALREADY_DONE,
+            label=f"CachedTask(i={i})",
+        )
+
+    summary = ExecutionSummary(
+        root_task_id="m.Fail:1",
+        outcomes=outcomes,
+        started_at="2026-01-15T10:00:00+00:00",
+        finished_at="2026-01-15T10:01:24+00:00",
+    )
+
+    compact = format_execution_summary(summary)
+    assert "✗ Gooigi Run · FAILED" in compact
+    assert "1m 24s" in compact
+    assert "Root    FailTask(id=1)" in compact
+    assert "24 total · 1 failed · 15 succeeded · 8 already done" in compact
+    assert "✗ Failed (1)" in compact
+    assert "    └ RuntimeError: boom\n      second detail line" in compact
+    assert "✓ Succeeded (15, slowest 10)" in compact
+    # Slowest task (15.0s) appears first; fastest tasks are capped out
+    assert "ShardTask(i=14)" in compact
+    assert "15.0s" in compact
+    assert "ShardTask(i=0)" not in compact
+    assert "… +5 more succeeded" in compact
+    assert "⊘ Already Done (8)" in compact
+    assert "… +3 more already done" in compact
+    assert "\x1b[" not in compact
+
+    expanded = format_execution_summary(summary, verbose=True)
+    assert "✓ Succeeded (15)" in expanded
+    assert "ShardTask(i=0)" in expanded
+    assert "ShardTask(i=14)" in expanded
+    assert "CachedTask(i=7)" in expanded
+    assert "… +" not in expanded
+
+
+def test_format_execution_summary_color_preserves_alignment() -> None:
+    import re
+
+    from gooigi import TaskOutcome, format_execution_summary
+
+    summary = ExecutionSummary(
+        root_task_id="m.Root:1",
+        outcomes={
+            "m.Root:1": TaskOutcome(
+                task_id="m.Root:1",
+                status=TaskStatus.SUCCEEDED,
+                label="DailyReport(date='2026-01-15')",
+                started_at="2026-01-15T10:00:00+00:00",
+                finished_at="2026-01-15T10:00:01.400000+00:00",
+            ),
+            "m.Pre:2": TaskOutcome(
+                task_id="m.Pre:2",
+                status=TaskStatus.ALREADY_DONE,
+                label="FetchEvents(date='2026-01-15')",
+            ),
+        },
+        started_at="2026-01-15T10:00:00+00:00",
+        finished_at="2026-01-15T10:00:01.400000+00:00",
+    )
+
+    plain = format_execution_summary(summary, color=False)
+    colored = format_execution_summary(summary, color=True)
+    assert "\x1b[" not in plain
+    assert "\x1b[" in colored
+    stripped = re.sub(r"\x1b\[[0-9;]*m", "", colored)
+    assert stripped == plain
+
+
+def test_format_duration_and_coerce_backwards_compatibility() -> None:
+    from gooigi._formatting import coerce_execution_summary
+    from gooigi.models import _format_duration
+
+    assert _format_duration(0.0) == "0ms"
+    assert _format_duration(0.0004) == "<1ms"
+    assert _format_duration(0.042) == "42ms"
+    assert _format_duration(0.9999) == "1.0s"
+    assert _format_duration(1.44) == "1.4s"
+    assert _format_duration(59.99) == "1m 0s"
+    assert _format_duration(125.0) == "2m 5s"
+    assert _format_duration(3840.0) == "1h 4m"
+
+    # Legacy serialized payload (pre-label/timestamp fields) still coerces cleanly
+    legacy = coerce_execution_summary(
+        {
+            "root_task_id": "m.Old:abc",
+            "outcomes": {
+                "m.Old:abc": {
+                    "task_id": "m.Old:abc",
+                    "status": "SUCCEEDED",
+                    "error": None,
+                }
+            },
+        }
+    )
+    assert legacy.root_task_id == "m.Old:abc"
+    assert legacy.outcomes["m.Old:abc"].label is None
+    assert legacy.duration_seconds is None
+
+    # New payload preserves labels and timestamps
+    modern = coerce_execution_summary(
+        {
+            "root_task_id": "m.New:def",
+            "started_at": "2026-01-15T10:00:00+00:00",
+            "finished_at": "2026-01-15T10:00:02.500000+00:00",
+            "outcomes": {
+                "m.New:def": {
+                    "task_id": "m.New:def",
+                    "status": "SUCCEEDED",
+                    "error": None,
+                    "label": "NewTask(x=1)",
+                    "started_at": "2026-01-15T10:00:00+00:00",
+                    "finished_at": "2026-01-15T10:00:02.500000+00:00",
+                }
+            },
+        }
+    )
+    assert modern.outcomes["m.New:def"].label == "NewTask(x=1)"
+    assert modern.duration_seconds == pytest.approx(2.5)
+
+
+def test_run_local_populates_summary_labels_and_timings(tmp_path: Path) -> None:
+    from gooigi import run_local
+
+    task = GoodSiblingTask(work_dir=str(tmp_path))
+    summary = run_local(task)
+    assert summary.succeeded()
+    assert summary.duration_seconds is not None
+    good_id = TaskSpec.from_task(task).task_id()
+    assert summary.outcomes[good_id].label == TaskSpec.from_task(task).display_name()
+    assert summary.outcomes[good_id].duration_seconds is not None
+    rendered = summary.format()
+    assert "✓ Gooigi Run · SUCCEEDED" in rendered
+    assert "GoodSiblingTask(" in rendered
+
+
+def test_cli_color_detection_and_verbose_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gooigi.cli import _should_use_color, build_parser
+
+    class _FakeStream:
+        def __init__(self, tty: bool) -> None:
+            self._tty = tty
+
+        def isatty(self) -> bool:
+            return self._tty
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    assert _should_use_color(_FakeStream(True)) is True
+    assert _should_use_color(_FakeStream(False)) is False
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert _should_use_color(_FakeStream(True)) is False
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    assert _should_use_color(_FakeStream(False)) is True
+
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "dumb")
+    assert _should_use_color(_FakeStream(True)) is False
+
+    args = build_parser().parse_args(["mod:Task", "--local", "--verbose"])
+    assert args.verbose is True

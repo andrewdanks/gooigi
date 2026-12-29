@@ -6,22 +6,54 @@ import argparse
 from collections.abc import Callable
 from datetime import UTC
 import json
+import os
+import sys
 from typing import Any
 
 from temporalio.client import Client
 
 from gooigi.backfill import BackfillStatus, BackfillWorkflow
-from gooigi.ui.service import GooigiInspector
+from gooigi.models import ExecutionSummary, TaskOutcome, TaskStatus
+from gooigi.ui.service import WORKFLOW_STATUS_QUERY_MAP, GooigiInspector
 
-_STATUS_QUERY_MAP: dict[str, str] = {
-    "RUNNING": "Running",
-    "COMPLETED": "Completed",
-    "FAILED": "Failed",
-    "CANCELED": "Canceled",
-    "TERMINATED": "Terminated",
-    "TIMED_OUT": "TimedOut",
-    "CONTINUED_AS_NEW": "ContinuedAsNew",
-}
+
+def _should_use_color(stream: object = None) -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    if os.environ.get("TERM") == "dumb":
+        return False
+    target = sys.stdout if stream is None else stream
+    is_tty = getattr(target, "isatty", None)
+    return bool(callable(is_tty) and is_tty())
+
+
+def _format_inspect_summary(
+    detail: dict[str, Any], *, color: bool, verbose: bool
+) -> str:
+    nodes = detail.get("nodes")
+    if isinstance(nodes, dict) and nodes and (color or verbose):
+        outcomes = {
+            tid: TaskOutcome(
+                task_id=str(node.get("task_id") or tid),
+                status=TaskStatus(node["status"]),
+                error=node.get("error"),
+                label=node.get("label"),
+                started_at=node.get("started_at"),
+                finished_at=node.get("finished_at"),
+            )
+            for tid, node in nodes.items()
+            if isinstance(node, dict) and "status" in node
+        }
+        summary = ExecutionSummary(
+            root_task_id=str(detail.get("root_task_id") or ""),
+            outcomes=outcomes,
+            started_at=detail.get("start_time"),
+            finished_at=detail.get("close_time"),
+        )
+        return summary.format(color=color, verbose=verbose)
+    return str(detail.get("summary_text") or "")
 
 
 def build_runs_parser(
@@ -59,10 +91,16 @@ def build_runs_parser(
     p_inspect.add_argument("workflow_id", help="Workflow ID to inspect.")
     p_inspect.add_argument("--run-id", default=None, help="Optional Temporal run ID.")
     p_inspect.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show all tasks in the execution summary without capping large sections.",
+    )
+    p_inspect.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
-        help="Output full JSON snapshot instead of ASCII summary.",
+        help="Output full JSON snapshot instead of the execution summary.",
     )
 
     p_cancel = sub.add_parser(
@@ -97,6 +135,18 @@ def build_runs_parser(
         default=None,
         metavar="JSON",
         help="Optional JSON object overriding root task parameters.",
+    )
+    p_rerun.add_argument(
+        "--force",
+        action="store_true",
+        default=None,
+        help="Bypass is_complete() pruning on the root task.",
+    )
+    p_rerun.add_argument(
+        "--force-upstream",
+        action="store_true",
+        default=None,
+        help="Bypass is_complete() pruning on the root task and all non-ExternalTask upstream tasks.",
     )
     p_rerun.add_argument(
         "--json",
@@ -232,9 +282,14 @@ async def run_runs_cli(args: argparse.Namespace, client: Client) -> int:
         print(f"Run ID:   {detail['run_id']}")
         print(f"Queue:    {detail['task_queue']}")
         print(f"Summary:  {detail['summary']}")
-        if detail["summary_ascii"]:
+        rendered = _format_inspect_summary(
+            detail,
+            color=_should_use_color(),
+            verbose=bool(getattr(args, "verbose", False)),
+        )
+        if rendered:
             print()
-            print(detail["summary_ascii"])
+            print(rendered)
         elif detail["snapshot_error"]:
             print(f"Snapshot unavailable: {detail['snapshot_error']}")
         return 0
@@ -258,6 +313,8 @@ async def run_runs_cli(args: argparse.Namespace, client: Client) -> int:
             task_queue_override=args.task_queue,
             resource_manager_id_override=args.resource_manager_id,
             max_attempts_override=args.max_attempts,
+            force_override=args.force,
+            force_upstream_override=args.force_upstream,
         )
         if args.as_json:
             print(json.dumps(result, indent=2))
@@ -279,9 +336,9 @@ async def run_backfills_cli(args: argparse.Namespace, client: Client) -> int:
         limit = max(1, min(args.limit, 200))
         clauses = ['WorkflowType = "BackfillWorkflow"']
         if args.status:
-            mapped = _STATUS_QUERY_MAP.get(args.status.upper())
+            mapped = WORKFLOW_STATUS_QUERY_MAP.get(args.status.upper())
             if mapped is None:
-                valid = ", ".join(sorted(_STATUS_QUERY_MAP))
+                valid = ", ".join(sorted(WORKFLOW_STATUS_QUERY_MAP))
                 raise ValueError(
                     f"Invalid status {args.status!r}. Expected one of: {valid}"
                 )

@@ -63,6 +63,54 @@ _CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 )
 
 
+@dataclass(frozen=True)
+class TaskContext:
+    """Execution metadata available inside `Task.run()` and lifecycle hooks.
+
+    Populated by Gooigi workers and `gooigi.testing.run_local()` so tasks and
+    alerting hooks can inspect retry attempts, workflow IDs, or dynamic yield
+    waves without importing `temporalio`.
+
+    Attributes:
+        task_id: Canonical `TaskSpec.task_id()` for the running task.
+        workflow_id: Temporal workflow ID (or `"local"` in in-process runs).
+        run_id: Temporal workflow run ID, if available.
+        task_queue: Temporal task queue executing this activity.
+        attempt: 1-based execution attempt number.
+        max_attempts: Configured maximum attempts (`0` or `None` means unlimited/unknown).
+        wave: 0-based dynamic `yield` wave index (`0` on initial entry).
+        is_final_attempt: `True` if a retryable failure on this attempt would
+            exhaust retries (or retries are disabled).
+    """
+
+    task_id: str
+    workflow_id: str | None = None
+    run_id: str | None = None
+    task_queue: str = "default"
+    attempt: int = 1
+    max_attempts: int | None = None
+    wave: int = 0
+    is_final_attempt: bool = True
+
+
+_TASK_CONTEXT: ContextVar[TaskContext | None] = ContextVar(
+    "_gooigi_task_context", default=None
+)
+
+
+def _capture_process_umask() -> int:
+    try:
+        current = os.umask(0o022)
+        os.umask(current)
+        return current
+    except (AttributeError, OSError):  # pragma: no cover
+        return 0o022
+
+
+_PROCESS_UMASK: int = _capture_process_umask()
+_DEFAULT_FILE_MODE: int = 0o666 & ~_PROCESS_UMASK
+
+
 def param(
     *,
     default: Any = MISSING,
@@ -129,17 +177,20 @@ def bind_progress_context(
     on_update: ProgressUpdateCallback,
     on_read: ProgressReaderCallback,
     cancel_event: threading.Event | None = None,
+    task_context: TaskContext | None = None,
 ) -> Iterator[None]:
-    """Bind callbacks for progress reporting, checkpoints, and cancellation."""
+    """Bind callbacks for progress reporting, checkpoints, cancellation, and task context."""
     tok_update = _PROGRESS_UPDATE.set(on_update)
     tok_read = _PROGRESS_READER.set(on_read)
     tok_cancel = _CANCEL_EVENT.set(cancel_event)
+    tok_ctx = _TASK_CONTEXT.set(task_context)
     try:
         yield
     finally:
         _PROGRESS_UPDATE.reset(tok_update)
         _PROGRESS_READER.reset(tok_read)
         _CANCEL_EVENT.reset(tok_cancel)
+        _TASK_CONTEXT.reset(tok_ctx)
 
 
 class Target(ABC):
@@ -228,6 +279,21 @@ class _AtomicLocalFile(_AtomicFileProxy):
 _ATOMIC_PUT_PROTOCOLS = frozenset({"s3", "s3a", "gs", "gcs", "az", "abfs", "abfss"})
 
 
+def _find_discardable_stream(fh: Any) -> Any | None:
+    """Locate an underlying stream exposing `.discard()` (unwrapping `TextIOWrapper`)."""
+    cur = fh
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if hasattr(cur, "discard") and callable(cur.discard):
+            return cur
+        next_layer = getattr(cur, "buffer", None)
+        if next_layer is None:
+            next_layer = getattr(cur, "raw", None)
+        cur = next_layer
+    return None
+
+
 class _AtomicFsspecFile(_AtomicFileProxy):
     """File-like proxy providing atomic write/abort semantics for `FsspecTarget`."""
 
@@ -250,8 +316,18 @@ class _AtomicFsspecFile(_AtomicFileProxy):
         self._closed = True
         try:
             if self._aborted:
-                if self._tmp_path is None and hasattr(self._fh, "discard"):
-                    self._fh.discard()
+                discardable = (
+                    _find_discardable_stream(self._fh)
+                    if self._tmp_path is None
+                    else None
+                )
+                if discardable is not None:
+                    # Detach outer TextIOWrapper (if any) without flushing so
+                    # buffered text is never committed to the object store.
+                    if discardable is not self._fh and hasattr(self._fh, "detach"):
+                        with suppress(Exception):
+                            self._fh.detach()
+                    discardable.discard()
                 else:
                     self._fh.close()
                 if self._tmp_path is not None:
@@ -311,6 +387,8 @@ class LocalTarget(Target):
         )
         os.close(fd)
         tmp_path = Path(tmp_name)
+        with suppress(OSError):
+            os.chmod(tmp_path, _DEFAULT_FILE_MODE)
         try:
             yield tmp_path
             os.replace(tmp_path, dest)
@@ -346,6 +424,8 @@ class LocalTarget(Target):
                 dir=str(target_path.parent),
             )
             tmp_path = Path(tmp_name)
+            with suppress(OSError):
+                os.chmod(tmp_path, _DEFAULT_FILE_MODE)
             tmp_mode = mode.replace("x", "w")
             try:
                 fh = os.fdopen(fd, tmp_mode, **kwargs)
@@ -446,6 +526,12 @@ class FsspecTarget(Target):
     def exists(self) -> bool:
         """Return `True` if the remote object or file exists."""
         fs, fs_path = self._fs_and_path()
+        # Invalidate fsspec's cached directory listings so long-lived Temporal
+        # workers observe objects written by other workers immediately.
+        invalidate = getattr(fs, "invalidate_cache", None)
+        if callable(invalidate):
+            with suppress(Exception):
+                invalidate(fs_path)
         return bool(fs.exists(fs_path))
 
     def open(self, mode: str = "r", **kwargs: Any) -> Any:
@@ -864,7 +950,10 @@ class Task:
 
         May be overridden as either a synchronous `def` or an `async def` method.
         """
-        return _targets_complete(self.output())
+        output = self.output()
+        if _targets_have_async_check(output):
+            return _targets_complete_async(output)
+        return _targets_complete(output)
 
     def set_status_message(self, message: str) -> None:
         """Report a live status message surfaced via Temporal Activity Heartbeats.
@@ -927,6 +1016,13 @@ class Task:
         ev = _CANCEL_EVENT.get()
         return ev.is_set() if ev is not None else False
 
+    def execution_context(self) -> TaskContext | None:
+        """Return execution metadata for the current run (`attempt`, `workflow_id`, etc.).
+
+        Returns `None` when called outside a Gooigi worker or `gooigi.testing.run_local()`.
+        """
+        return _TASK_CONTEXT.get()
+
     def run(
         self,
     ) -> TaskRun | AsyncTaskRun | Coroutine[Any, Any, None] | None:
@@ -948,8 +1044,10 @@ class Task:
         """Optional hook called right before `run()` executes (sync or `async def`).
 
         Runs inside the Temporal Activity worker after acquiring any declared
-        logical resources and passing the `complete()` check. Errors raised by
-        this hook are logged and do not prevent `run()` from executing.
+        logical resources and passing the `complete()` check (note: invoked on
+        each dynamic `yield` wave as well; inspect `self.execution_context().wave`
+        if you only want wave `0`). Errors raised by this hook are logged and
+        do not prevent `run()` from executing.
         """
         return None
 
@@ -962,12 +1060,33 @@ class Task:
         """
         return None
 
-    def on_failure(self, error: BaseException) -> Awaitable[None] | None:
-        """Optional hook called when `run()` raises an exception (sync or `async def`).
+    def on_retry(self, error: BaseException) -> Awaitable[None] | None:
+        """Optional hook called when `run()` fails and Temporal will retry the attempt.
 
-        Useful for Slack/PagerDuty/webhook alerting or audit logging. Hook
-        errors are logged and suppressed so the original exception and retry
-        semantics are always preserved.
+        Unlike `on_failure()`, this hook fires only on non-final retryable
+        attempts so transient glitches can be logged without paging on-call.
+        Inspect `self.execution_context()` for `attempt` / `max_attempts`.
+        Hook errors are logged and suppressed so retry semantics are preserved.
+        """
+        return None
+
+    def on_failure(self, error: BaseException) -> Awaitable[None] | None:
+        """Optional hook called when `run()` fails on its final attempt (sync or `async def`).
+
+        Fires only when retries are exhausted or the error is non-retryable
+        (for transient retry attempts, override `on_retry()` instead). Useful
+        for Slack/PagerDuty/webhook alerting or audit logging. Hook errors are
+        logged and suppressed so the original exception is always preserved.
+        """
+        return None
+
+    def on_timeout(self, error: BaseException) -> Awaitable[None] | None:
+        """Optional hook called when `run()` fails due to a Temporal timeout (sync or `async def`).
+
+        Fires once after retries are exhausted on `StartToClose` or `Heartbeat`
+        timeouts — even if the timed-out worker died or was blocked in
+        non-cooperative code — because `DAGWorkflow` dispatches the notification
+        to any healthy worker. Hook errors are logged and suppressed.
         """
         return None
 
@@ -1006,25 +1125,29 @@ class WrapperTask(Task):
 
             async def _check_async() -> bool:
                 resolved = await deps
-                tasks = list(_iter_tasks(resolved))
-                for dep in tasks:
-                    res = dep.complete()
-                    if not bool(await _maybe_await(res)):
+                for dep in _iter_tasks(resolved):
+                    if not bool(await _maybe_await(dep.complete())):
                         return False
                 return True
 
             return _check_async()
 
         tasks = list(_iter_tasks(deps))
-        for dep in tasks:
+        for idx, dep in enumerate(tasks):
             res = dep.complete()
             if inspect.isawaitable(res):
-                if inspect.iscoroutine(res):
-                    res.close()
-                raise TypeError(
-                    f"{type(dep).__name__}.complete() is async; "
-                    "await it via Gooigi's async execution path"
-                )
+
+                async def _finish_async(
+                    first: Awaitable[bool], remaining: Sequence[Task]
+                ) -> bool:
+                    if not bool(await first):
+                        return False
+                    for rem in remaining:
+                        if not bool(await _maybe_await(rem.complete())):
+                            return False
+                    return True
+
+                return _finish_async(res, tasks[idx + 1 :])
             if not res:
                 return False
         return True

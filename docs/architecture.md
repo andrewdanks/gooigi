@@ -13,7 +13,7 @@ Gooigi maps classic Luigi's target-driven programming model onto Temporal's dura
 | User I/O & code execution | `GooigiActivities` (`is_complete`, `requires`, `run`, `acquire_resources`) | `gooigi.activities` |
 | DAG interpreter & diamond dedup | `DAGWorkflow` (`_in_flight` map + backward pruning) | `gooigi.workflow` |
 | Dynamic `yield` dependencies | Slot-releasing yield waves (`RunResult` + `PENDING_DYNAMIC` + cycle check) | `gooigi.workflow` |
-| Live progress & ASCII summary | `@workflow.query` (`get_summary`, `get_dag_snapshot`) + `format_execution_summary()` | `gooigi.models` |
+| Live progress & execution summary | `@workflow.query` (`get_summary`, `get_dag_snapshot`) + `format_execution_summary()` | `gooigi.models` |
 | Global `resources = {"db": 2}` | `ResourceManagerWorkflow` Entity Workflow (FIFO + Lease TTL + Continue-As-New) | `gooigi.resources` |
 | Worker routing (`task_queue="gpu"`) | Activity `task_queue` routing across dedicated worker pools | `gooigi.worker`, `gooigi.cli` |
 | Recurring runs & backfills | `schedule_task()` (Temporal Schedules) & `BackfillWorkflow` (`run_backfill()` / `start_backfill_workflow()`) | `gooigi.worker`, `gooigi.backfill` |
@@ -60,7 +60,7 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 
 ### 1. Single-Workflow DAG Interpreter (`DAGWorkflow`)
 
-- **Guarantees**: Every `task_id()` runs at most once **within a single DAG workflow**. Independent sibling branches continue to completion even when another branch fails. When `fail_workflow_on_task_error=True` (the default), any failed task fails the workflow with a non-retryable `ApplicationError(type="DAGFailed")` carrying both the formatted ASCII summary and the structured `ExecutionSummary` in `details[0]` (extractable with `extract_summary_from_error`).
+- **Guarantees**: Every `task_id()` runs at most once **within a single DAG workflow**. Independent sibling branches continue to completion even when another branch fails. When `fail_workflow_on_task_error=True` (the default), any failed task fails the workflow with a non-retryable `ApplicationError(type="DAGFailed")` carrying both the formatted execution summary and the structured `ExecutionSummary` in `details[0]` (extractable with `extract_summary_from_error`).
 - **Temporal UI summary capping**: Workflow Current Details Markdown tables are capped at 100 tasks / 100 edges so large DAGs never bloat Temporal's mutable state; the full graph remains available via `get_dag_snapshot` and the Gooigi Web UI.
 - **Scale & deduplication limits**:
   - `_in_flight` deduplicates within one `DAGWorkflow` execution, **not** across two separate concurrent DAG runs targeting overlapping tasks. Pass `deduplicate=True` to `run_task()` for same-root workflow-ID deduplication, make task `run()` idempotent with atomic target writes, or guard shared tables via `resources`.
@@ -98,8 +98,9 @@ Understanding what Gooigi guarantees — and where its deliberate boundaries lie
 ### 6. Durable Backfills
 
 - `run_backfill()` and `start_backfill_workflow()` (plus `gooigi backfill`) orchestrate partition DAGs inside a server-side `BackfillWorkflow` executing child `DAGWorkflow` runs with bounded concurrency (`asyncio.Semaphore`).
-- Because orchestration runs inside Temporal, disconnecting a CLI client or pressing `Ctrl+C` does **not** cancel or corrupt the backfill. Use `gooigi backfill --detach` to return immediately, `gooigi backfills list/inspect` to monitor progress, and `gooigi backfills cancel` to cancel active child DAGs cleanly (`ParentClosePolicy.REQUEST_CANCEL`).
-- Duplicate `task_id()` entries are deduplicated before scheduling, and child failures are isolated in `BackfillStatus.results` so sibling partitions finish normally.
+- Because orchestration runs inside Temporal, disconnecting a CLI client or pressing `Ctrl+C` does **not** cancel or corrupt the backfill. Use `gooigi backfill --detach` to return immediately, `gooigi backfills list/inspect` or the **Backfills** tab in `gooigi ui` to monitor progress, and `gooigi backfills cancel` to cancel active child DAGs cleanly (`ParentClosePolicy.REQUEST_CANCEL`).
+- Duplicate `task_id()` entries are deduplicated before scheduling, and child failures are isolated in `BackfillStatus.results` so sibling partitions finish normally (re-running with `deduplicate=True` skips already-completed partitions as `ALREADY_DONE` and retries only failed ones).
+- **Scale note**: Because `BackfillWorkflow` tracks all partition specs and summaries in a single workflow execution, keep individual backfills under ~1,000–2,000 partitions (split multi-year hourly backfills into monthly or quarterly `BackfillWorkflow` runs).
 
 ### 7. Target Versioning
 

@@ -89,6 +89,10 @@ asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "fault: Fault-injection, chaos, crash-recovery, and reliability tests",
+    "scale: High-concurrency, large-DAG, and Temporal limit scalability tests",
+]
 
 [tool.coverage.run]
 source = ["gooigi"]

@@ -670,7 +670,7 @@ async def _run(
             resource_manager_id=resource_manager_id,
         )
         summary = await run_task(client, root, options=opts)
-        print(summary.format_ascii())
+        print(summary.format())
         report = root.output().read_json()
         top_skater = report["top_skater_xg"][0]
         top_goalie = report["top_goalie_gsax"][0]
@@ -685,7 +685,7 @@ async def _run(
 
         print("\n=== 2. Idempotent re-run (all targets ALREADY_DONE) ===")
         summary_cached = await run_task(client, root, options=opts)
-        print(summary_cached.format_ascii())
+        print(summary_cached.format())
 
         if include_failure:
             print("\n=== 3. Simulated upstream Edge tracking outage ===")
@@ -700,7 +700,7 @@ async def _run(
             except WorkflowFailureError as err:
                 failed_summary = extract_summary_from_error(err)
                 if failed_summary is not None:
-                    print(failed_summary.format_ascii())
+                    print(failed_summary.format())
 
 
 def _parse_args() -> argparse.Namespace:

@@ -13,6 +13,7 @@ Everything needed to define typed `@dataclass(frozen=True)` tasks, dependencies,
         - ExternalTask
         - WrapperTask
         - TaskConfig
+        - TaskContext
         - param
         - Target
         - LocalTarget
@@ -22,6 +23,16 @@ Everything needed to define typed `@dataclass(frozen=True)` tasks, dependencies,
         - AsyncTaskRun
         - Yields
         - AsyncYields
+
+### In-Process Testing Runner
+
+Fast zero-Temporal execution helpers for unit tests and notebooks.
+
+::: gooigi.testing
+    options:
+      members:
+        - run_local
+        - arun_local
 
 ## 2. Running, Workers, Schedules & Backfills
 

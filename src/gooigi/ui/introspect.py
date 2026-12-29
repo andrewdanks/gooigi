@@ -11,18 +11,21 @@ from enum import Enum
 import importlib
 import inspect
 import logging
-import os
 from pathlib import PurePath
 import re
-import sys
 from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 import uuid
 
 from gooigi.codec import (
+    cwd_import_disabled,
     encode_default_value,
     encode_param,
     is_module_allowed,
+    unwrap_annotation,
+)
+from gooigi.codec import (
+    ensure_cwd_on_path as _codec_ensure_cwd_on_path,
 )
 from gooigi.codec import (
     parse_task_spec_str as _parse_task_spec_str,
@@ -34,23 +37,12 @@ _CWD_ADDED = False
 _OPTIONAL_RE = re.compile(r"^(?:typing\.)?Optional\[(.+)\]$")
 
 
-def cwd_import_disabled() -> bool:
-    """Return ``True`` if appending the working directory to ``sys.path`` is disabled."""
-    return os.environ.get("GOOIGI_NO_CWD_IMPORT", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-
-
 def ensure_cwd_on_path(*, allow_cwd_import: bool = True) -> None:
     """Ensure the current working directory is appended to ``sys.path`` (at most once)."""
     global _CWD_ADDED
     if _CWD_ADDED or not allow_cwd_import or cwd_import_disabled():
         return
-    cwd = os.getcwd()
-    if cwd not in sys.path:
-        sys.path.append(cwd)
+    _codec_ensure_cwd_on_path(allow_cwd_import=allow_cwd_import)
     _CWD_ADDED = True
 
 
@@ -75,6 +67,7 @@ def _split_top_level_union(norm: str) -> list[str]:
 
 def _classify_type(annotation: Any) -> tuple[str, str, bool, list[Any] | None]:
     """Return ``(input_kind, type_label, nullable, choices)`` for a type annotation."""
+    annotation = unwrap_annotation(annotation)
     if annotation is inspect.Parameter.empty or annotation is None:
         return "str", "Any", False, None
 

@@ -95,6 +95,7 @@ def _resolve_trusted_hosts(
     *,
     allowed_hosts: Sequence[str] | None = None,
     read_only: bool = False,
+    allowed_modules: Sequence[str] | None = None,
     unsafe_allow_all_modules: bool = False,
 ) -> tuple[str, ...] | None:
     if allowed_hosts is not None:
@@ -105,7 +106,7 @@ def _resolve_trusted_hosts(
         return ("127.0.0.1", "localhost", "::1")
     if host not in _WILDCARD_BIND_HOSTS:
         return (host, "127.0.0.1", "localhost", "::1")
-    if read_only or unsafe_allow_all_modules:
+    if read_only or allowed_modules is not None or unsafe_allow_all_modules:
         print(
             "WARNING: Gooigi UI is bound to a wildcard host without --allowed-hosts. "
             "Pass --allowed-hosts to protect against DNS rebinding.",
@@ -307,8 +308,12 @@ async def _get_run(request: Request) -> JSONResponse:
     if not workflow_id:
         return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
     run_id = request.query_params.get("run_id") or None
+    raw_verbose = (request.query_params.get("verbose") or "").strip().lower()
+    verbose = raw_verbose in {"1", "true", "yes"}
     try:
-        detail = await inspector.get_run_detail(workflow_id, run_id=run_id)
+        detail = await inspector.get_run_detail(
+            workflow_id, run_id=run_id, verbose=verbose
+        )
     except Exception as err:
         return await _handle_workflow_error(
             err, entity="Workflow", workflow_id=workflow_id
@@ -452,6 +457,16 @@ async def _rerun_run(request: Request) -> JSONResponse:
             {"error": "'max_attempts' must be an integer."}, status_code=400
         )
 
+    force = body.get("force")
+    if force is not None and not isinstance(force, bool):
+        return JSONResponse({"error": "'force' must be a boolean."}, status_code=400)
+
+    force_upstream = body.get("force_upstream")
+    if force_upstream is not None and not isinstance(force_upstream, bool):
+        return JSONResponse(
+            {"error": "'force_upstream' must be a boolean."}, status_code=400
+        )
+
     try:
         task_queue_override = _optional_str_field(body, "task_queue")
         rm_override = _optional_str_field(body, "resource_manager_id")
@@ -462,6 +477,8 @@ async def _rerun_run(request: Request) -> JSONResponse:
             task_queue_override=task_queue_override,
             resource_manager_id_override=rm_override,
             max_attempts_override=max_attempts,
+            force_override=force,
+            force_upstream_override=force_upstream,
         )
     except Exception as err:
         return await _handle_workflow_error(
@@ -511,6 +528,16 @@ async def _trigger_run(request: Request) -> JSONResponse:
             status_code=400,
         )
 
+    force = body.get("force", False)
+    if not isinstance(force, bool):
+        return JSONResponse({"error": "'force' must be a boolean."}, status_code=400)
+
+    force_upstream = body.get("force_upstream", False)
+    if not isinstance(force_upstream, bool):
+        return JSONResponse(
+            {"error": "'force_upstream' must be a boolean."}, status_code=400
+        )
+
     try:
         task_queue = _optional_str_field(body, "task_queue") or "default"
         rm_id = _optional_str_field(body, "resource_manager_id")
@@ -524,6 +551,8 @@ async def _trigger_run(request: Request) -> JSONResponse:
             max_attempts=max_attempts,
             fail_workflow_on_task_error=fail_on_err,
             config_override=config_override,
+            force=force,
+            force_upstream=force_upstream,
         )
     except PermissionError as err:
         return JSONResponse({"error": str(err)}, status_code=403)
@@ -562,6 +591,151 @@ async def _inspect_task(request: Request) -> JSONResponse:
     return JSONResponse(info)
 
 
+async def _list_backfills(request: Request) -> JSONResponse:
+    inspector = _get_inspector(request)
+    raw_limit = request.query_params.get("limit", "50")
+    try:
+        limit = max(1, min(int(raw_limit), 200))
+    except ValueError:
+        return JSONResponse(
+            {"error": f"Invalid limit {raw_limit!r}; expected an integer."},
+            status_code=400,
+        )
+    status = request.query_params.get("status") or None
+    try:
+        backfills = await inspector.list_backfills(limit=limit, status=status)
+    except ValueError as err:
+        return JSONResponse({"error": str(err)}, status_code=400)
+    except RPCError as err:
+        return _rpc_error_response(err)
+    return JSONResponse({"backfills": backfills})
+
+
+async def _get_backfill(request: Request) -> JSONResponse:
+    inspector = _get_inspector(request)
+    workflow_id = _workflow_id_from_request(request)
+    if not workflow_id:
+        return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
+    run_id = request.query_params.get("run_id") or None
+    try:
+        detail = await inspector.get_backfill_detail(workflow_id, run_id=run_id)
+    except Exception as err:
+        return await _handle_workflow_error(
+            err, entity="Backfill", workflow_id=workflow_id
+        )
+    return JSONResponse(detail)
+
+
+async def _cancel_backfill(request: Request) -> JSONResponse:
+    blocked = _check_access_allowed(request, action_label="POST request")
+    if blocked is not None:
+        return blocked
+    inspector = _get_inspector(request)
+    workflow_id = _workflow_id_from_request(request)
+    if not workflow_id:
+        return JSONResponse({"error": "Missing 'workflow_id'."}, status_code=400)
+    run_id = request.query_params.get("run_id") or None
+    try:
+        await inspector.cancel_backfill(workflow_id, run_id=run_id)
+    except Exception as err:
+        return await _handle_workflow_error(
+            err, entity="Backfill", workflow_id=workflow_id
+        )
+    return JSONResponse({"status": "cancel_requested", "workflow_id": workflow_id})
+
+
+async def _list_schedules(request: Request) -> JSONResponse:
+    inspector = _get_inspector(request)
+    try:
+        schedules = await inspector.list_schedules()
+    except RPCError as err:
+        return _rpc_error_response(err)
+    return JSONResponse({"schedules": schedules})
+
+
+def _schedule_id_from_request(request: Request) -> str | None:
+    sid = request.query_params.get("schedule_id")
+    if sid is None:
+        return None
+    return sid.strip() or None
+
+
+async def _pause_schedule(request: Request) -> JSONResponse:
+    blocked = _check_access_allowed(request, action_label="POST request")
+    if blocked is not None:
+        return blocked
+    inspector = _get_inspector(request)
+    schedule_id = _schedule_id_from_request(request)
+    if not schedule_id:
+        return JSONResponse({"error": "Missing 'schedule_id'."}, status_code=400)
+    parsed, body_err = await _read_json_body(request, allow_empty=True)
+    if body_err is not None:
+        return body_err
+    note = _optional_str_field(parsed, "note") if isinstance(parsed, Mapping) else None
+    try:
+        await inspector.pause_schedule(schedule_id, note=note)
+    except Exception as err:
+        return await _handle_workflow_error(
+            err, entity="Schedule", workflow_id=schedule_id
+        )
+    return JSONResponse({"status": "paused", "schedule_id": schedule_id})
+
+
+async def _unpause_schedule(request: Request) -> JSONResponse:
+    blocked = _check_access_allowed(request, action_label="POST request")
+    if blocked is not None:
+        return blocked
+    inspector = _get_inspector(request)
+    schedule_id = _schedule_id_from_request(request)
+    if not schedule_id:
+        return JSONResponse({"error": "Missing 'schedule_id'."}, status_code=400)
+    parsed, body_err = await _read_json_body(request, allow_empty=True)
+    if body_err is not None:
+        return body_err
+    note = _optional_str_field(parsed, "note") if isinstance(parsed, Mapping) else None
+    try:
+        await inspector.unpause_schedule(schedule_id, note=note)
+    except Exception as err:
+        return await _handle_workflow_error(
+            err, entity="Schedule", workflow_id=schedule_id
+        )
+    return JSONResponse({"status": "unpaused", "schedule_id": schedule_id})
+
+
+async def _trigger_schedule(request: Request) -> JSONResponse:
+    blocked = _check_access_allowed(request, action_label="POST request")
+    if blocked is not None:
+        return blocked
+    inspector = _get_inspector(request)
+    schedule_id = _schedule_id_from_request(request)
+    if not schedule_id:
+        return JSONResponse({"error": "Missing 'schedule_id'."}, status_code=400)
+    try:
+        await inspector.trigger_schedule(schedule_id)
+    except Exception as err:
+        return await _handle_workflow_error(
+            err, entity="Schedule", workflow_id=schedule_id
+        )
+    return JSONResponse({"status": "triggered", "schedule_id": schedule_id})
+
+
+async def _delete_schedule(request: Request) -> JSONResponse:
+    blocked = _check_access_allowed(request, action_label="POST request")
+    if blocked is not None:
+        return blocked
+    inspector = _get_inspector(request)
+    schedule_id = _schedule_id_from_request(request)
+    if not schedule_id:
+        return JSONResponse({"error": "Missing 'schedule_id'."}, status_code=400)
+    try:
+        await inspector.delete_schedule(schedule_id)
+    except Exception as err:
+        return await _handle_workflow_error(
+            err, entity="Schedule", workflow_id=schedule_id
+        )
+    return JSONResponse({"status": "deleted", "schedule_id": schedule_id})
+
+
 def _routes() -> list[Route | Mount]:
     static_files = StaticFiles(directory=str(_static_dir()))
     return [
@@ -575,16 +749,16 @@ def _routes() -> list[Route | Mount]:
         Route("/api/runs/detail", _get_run, methods=["GET"]),
         Route("/api/runs/cancel", _cancel_run, methods=["POST"]),
         Route("/api/runs/rerun", _rerun_run, methods=["POST"]),
-        Route("/api/runs/{workflow_id:path}/cancel", _cancel_run, methods=["POST"]),
-        Route("/api/runs/{workflow_id:path}/rerun", _rerun_run, methods=["POST"]),
-        Route("/api/runs/{workflow_id:path}", _get_run, methods=["GET"]),
+        Route("/api/backfills", _list_backfills, methods=["GET"]),
+        Route("/api/backfills/detail", _get_backfill, methods=["GET"]),
+        Route("/api/backfills/cancel", _cancel_backfill, methods=["POST"]),
+        Route("/api/schedules", _list_schedules, methods=["GET"]),
+        Route("/api/schedules/pause", _pause_schedule, methods=["POST"]),
+        Route("/api/schedules/unpause", _unpause_schedule, methods=["POST"]),
+        Route("/api/schedules/trigger", _trigger_schedule, methods=["POST"]),
+        Route("/api/schedules/delete", _delete_schedule, methods=["POST"]),
         Route("/api/resources", _list_resources, methods=["GET"]),
         Route("/api/resources/capacity", _update_capacity, methods=["POST"]),
-        Route(
-            "/api/resources/{workflow_id:path}/capacity",
-            _update_capacity,
-            methods=["POST"],
-        ),
     ]
 
 
@@ -703,6 +877,7 @@ async def running_ui_server(
         host,
         allowed_hosts=allowed_hosts,
         read_only=read_only,
+        allowed_modules=allowed_modules,
         unsafe_allow_all_modules=unsafe_allow_all_modules,
     )
     app = create_ui_app(
@@ -761,6 +936,7 @@ def run_ui_server(
         host,
         allowed_hosts=allowed_hosts,
         read_only=read_only,
+        allowed_modules=allowed_modules,
         unsafe_allow_all_modules=unsafe_allow_all_modules,
     )
     app = create_ui_app_from_config(

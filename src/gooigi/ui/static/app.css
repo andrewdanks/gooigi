@@ -848,8 +848,8 @@
   .legend-line { width: 18px; height: 0; border-top: 2px solid var(--border-strong); }
   .legend-line.dyn { border-top: 2px dashed var(--dynamic); }
 
-  /* Table View & ASCII View */
-  .table-pane, .ascii-pane {
+  /* Table View & Summary View */
+  .table-pane, .summary-pane {
     flex: 1;
     overflow: auto;
     padding: 16px;
@@ -889,7 +889,7 @@
   table.data-table tbody tr:hover { background: var(--bg-hover); }
   table.data-table tbody tr.selected { background: var(--accent-soft); }
 
-  .ascii-box {
+  .summary-box {
     background: var(--bg-elevated);
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -900,6 +900,15 @@
     overflow-x: auto;
     line-height: 1.55;
   }
+  .summary-box .sum-bold { font-weight: 700; }
+  .summary-box .sum-dim { color: var(--text-muted); }
+  .summary-box .sum-succeeded { color: var(--status-succeeded); }
+  .summary-box .sum-failed { color: var(--status-failed); }
+  .summary-box .sum-upstream { color: var(--status-upstream); }
+  .summary-box .sum-running { color: var(--status-running); }
+  .summary-box .sum-dynamic { color: var(--dynamic); }
+  .summary-box .sum-already { color: var(--status-already); }
+  .summary-box .sum-pending { color: var(--status-pending); }
 
   /* Inspector Drawer */
   .inspector {

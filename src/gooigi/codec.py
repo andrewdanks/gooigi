@@ -17,15 +17,44 @@ import inspect
 import json
 import logging
 import math
+import os
 from pathlib import PurePath
+import sys
 from types import UnionType
-from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    TypeAliasType,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from uuid import UUID
 
 from gooigi.task import Task, TaskConfig
 
 _METADATA_FIELDS = frozenset({"config", "_fingerprint_cache"})
 _logger = logging.getLogger(__name__)
+
+
+def cwd_import_disabled() -> bool:
+    """Return ``True`` if appending the working directory to ``sys.path`` is disabled."""
+    return os.environ.get("GOOIGI_NO_CWD_IMPORT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def ensure_cwd_on_path(*, allow_cwd_import: bool = True) -> None:
+    """Ensure the current working directory is appended to ``sys.path``."""
+    if not allow_cwd_import or cwd_import_disabled():
+        return
+    cwd = os.getcwd()
+    if cwd not in sys.path:
+        sys.path.append(cwd)
 
 
 def parse_task_spec_str(spec_str: str) -> tuple[str, str]:
@@ -74,17 +103,37 @@ def is_module_allowed(module_name: str, allowed_modules: Sequence[str] | None) -
     return False
 
 
+def unwrap_annotation(annotation: Any) -> Any:
+    """Unwrap Python 3.12 `TypeAliasType` (`type X = ...`) and `Annotated[T, ...]`."""
+    seen: set[int] = set()
+    cur = annotation
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, TypeAliasType):
+            cur = cur.__value__
+            continue
+        if get_origin(cur) is Annotated:
+            args = get_args(cur)
+            if args:
+                cur = args[0]
+                continue
+        break
+    return cur
+
+
 def _annotation_expects_float(annotation: Any) -> bool:
+    annotation = unwrap_annotation(annotation)
     if annotation is float:
         return True
     origin = get_origin(annotation)
     if origin in (Union, UnionType):
-        return any(a is float for a in get_args(annotation))
+        return any(unwrap_annotation(a) is float for a in get_args(annotation))
     return False
 
 
 def encode_param(value: Any, annotation: Any = Any) -> Any:
     """Encode a task parameter value into a canonical JSON-safe primitive."""
+    annotation = unwrap_annotation(annotation)
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, Enum):
@@ -153,8 +202,9 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
     try:
         return get_type_hints(obj)
     except Exception as err:
-        _logger.debug(
-            "Failed to resolve type hints for %r: %s: %s",
+        _logger.warning(
+            "Failed to resolve type hints for %r (%s: %s); falling back to untyped parameter decoding. "
+            "Ensure types used in Task fields are imported at runtime (not only under TYPE_CHECKING).",
             obj,
             type(err).__name__,
             err,
@@ -169,6 +219,7 @@ def decode_param(value: Any, annotation: Any, *, coerce_strings: bool = False) -
     string values are not coerced into ``bool``, ``int``, or ``float`` so
     union annotations like ``int | str`` preserve string values faithfully.
     """
+    annotation = unwrap_annotation(annotation)
     if annotation in (Any, inspect.Parameter.empty, object):
         return value
 
@@ -177,6 +228,11 @@ def decode_param(value: Any, annotation: Any, *, coerce_strings: bool = False) -
         allowed = get_args(annotation)
         for choice in allowed:
             if type(value) is type(choice) and value == choice:
+                return choice
+            if isinstance(choice, Enum) and (
+                (type(value) is type(choice.value) and value == choice.value)
+                or (isinstance(value, str) and value == choice.name)
+            ):
                 return choice
         if coerce_strings and isinstance(value, str):
             for choice in allowed:
@@ -189,10 +245,15 @@ def decode_param(value: Any, annotation: Any, *, coerce_strings: bool = False) -
                             return choice
                     except ValueError:
                         pass
-                elif isinstance(choice, Enum) and (
-                    value == choice.value or value == choice.name
-                ):
-                    return choice
+                elif isinstance(choice, Enum):
+                    try:
+                        if (
+                            decode_param(value, type(choice), coerce_strings=True)
+                            == choice
+                        ):
+                            return choice
+                    except ValueError:
+                        pass
         allowed_str = ", ".join(repr(c) for c in allowed)
         raise ValueError(f"Expected one of ({allowed_str}), got {value!r}")
 
@@ -309,8 +370,19 @@ def decode_param(value: Any, annotation: Any, *, coerce_strings: bool = False) -
         try:
             return annotation(value)
         except ValueError:
-            if isinstance(value, str) and value in annotation.__members__:
-                return annotation[value]
+            if isinstance(value, str):
+                if value in annotation.__members__:
+                    return annotation[value]
+                if coerce_strings:
+                    try:
+                        parsed_enum_val = json.loads(value)
+                    except json.JSONDecodeError:
+                        parsed_enum_val = None
+                    if parsed_enum_val is not None:
+                        try:
+                            return annotation(parsed_enum_val)
+                        except ValueError:
+                            pass
         raise ValueError(f"Invalid value {value!r} for {annotation.__name__}")
 
     if isinstance(annotation, type) and is_dataclass(annotation):
@@ -403,6 +475,7 @@ def parse_cli_param(raw_val: str, annotation: Any) -> Any:
     fields (``list``, ``tuple``, ``set``, ``frozenset``, ``dict``, nested
     dataclasses) and ``bool`` accept JSON syntax.
     """
+    annotation = unwrap_annotation(annotation)
     if annotation in (Any, inspect.Parameter.empty, object):
         try:
             return json.loads(raw_val)

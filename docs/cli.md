@@ -1,6 +1,6 @@
 # CLI Reference
 
-Gooigi provides five entry points via the `gooigi` console script (or `python -m gooigi`):
+Gooigi provides eight subcommands via the `gooigi` console script (or `python -m gooigi`):
 
 - `gooigi MODULE:CLASS` (or `gooigi run MODULE:CLASS`) — execute a task DAG locally or against a Temporal server.
 - `gooigi worker` — run a long-lived Temporal worker process for a task queue.
@@ -44,6 +44,7 @@ gooigi MODULE:CLASS [OPTIONS]
 | `--ui-allowed-modules PREFIX` | `None` | Restrict local Python imports in the embedded `--ui` server. Repeatable. |
 | `--ui-allowed-hosts HOST` | `None` | Allowed HTTP `Host` header values for the embedded `--ui` server. Repeatable. |
 | `--ui-unsafe-allow-all-modules` | `False` | Explicitly allow binding embedded `--ui` to a non-loopback host without guards. |
+| `--workflow-id ID` | `None` | Explicit Temporal workflow ID for this DAG run (auto-generated when omitted). |
 | `--task-queue QUEUE` | `default` | Temporal task queue. |
 | `--resource NAME=CAPACITY` | `[]` | Configure global logical resource capacity (non-negative integer). Repeatable. |
 | `--resource-manager-id ID` | `None` | Workflow ID for `ResourceManagerWorkflow` (defaults to `resource-manager` when `--resource` is passed; pass explicitly to attach to an existing resource manager without modifying its capacities). |
@@ -51,12 +52,14 @@ gooigi MODULE:CLASS [OPTIONS]
 | `--max-attempts N` | `1` | Default maximum attempts for task `run()` activities. |
 | `--timeout-seconds SEC` | `3600` | Default start-to-close timeout in seconds for task `run()` activities. |
 | `--no-fail-on-error` | `False` | Complete the Temporal workflow even if tasks fail (returns summary instead of failing the workflow). |
-| `--force` | `False` | Bypass `is_complete()` pruning and force tasks to re-run even when output targets already exist. |
+| `--force` | `False` | Bypass `is_complete()` pruning on the root task so it re-runs even when its output target already exists. |
+| `--force-upstream` | `False` | Bypass `is_complete()` pruning on the root task and all non-`ExternalTask` upstream tasks. |
+| `-v`, `--verbose` | `False` | Show all tasks in the execution summary without capping large sections. |
 
 ### Exit Codes
 
 - `0`: All scheduled tasks succeeded or were already complete.
-- `1`: One or more tasks failed or were blocked by an upstream failure (the ASCII summary is printed to stdout).
+- `1`: One or more tasks failed or were blocked by an upstream failure (the execution summary is printed to stdout).
 - `2`: Invalid CLI arguments or malformed `MODULE:CLASS`, `--param`, or `--resource` values.
 
 ### Examples
@@ -144,8 +147,10 @@ gooigi ui --target-host localhost:7233 --port 8082 --open
 # Shared read-only dashboard behind an authenticating proxy
 gooigi ui --host 0.0.0.0 --port 8082 --read-only
 
-# Trigger-enabled UI locked to your pipeline package
-gooigi ui --host 0.0.0.0 --port 8082 --allowed-modules my_company.pipelines
+# Trigger-enabled UI locked to your pipeline package and hostname
+gooigi ui --host 0.0.0.0 --port 8082 \
+  --allowed-modules my_company.pipelines \
+  --allowed-hosts gooigi.internal
 ```
 
 ## Scheduling a Task (`gooigi schedule`)
@@ -176,7 +181,7 @@ gooigi schedule my_company.pipelines:DailyRollup \
   --resource-manager-id resource-manager
 ```
 
-To list, pause, trigger, or delete existing schedules, use the Temporal CLI (`temporal schedule list`, `temporal schedule toggle --schedule-id ...`, `temporal schedule delete --schedule-id ...`).
+To list, pause, unpause, trigger, or delete existing schedules, use [`gooigi schedules`](#managing-schedules-gooigi-schedules) or the **Schedules** tab in `gooigi ui`.
 
 ## Running a Date or Sub-Daily Backfill (`gooigi backfill`)
 
@@ -197,7 +202,8 @@ gooigi backfill MODULE:CLASS --date-param NAME --start ISO_DATE_OR_DT --end ISO_
 | `--max-concurrency N` | `4` | Maximum concurrent child `DAGWorkflow` executions. |
 | `--workflow-id ID` | `None` | Explicit workflow ID for the `BackfillWorkflow` execution. |
 | `--detach` | `False` | Start the `BackfillWorkflow` and exit immediately without waiting. |
-| `--force` | `False` | Bypass `is_complete()` pruning on child DAG runs. |
+| `--force` | `False` | Bypass `is_complete()` pruning on each partition's root task. |
+| `--force-upstream` | `False` | Bypass `is_complete()` pruning on each partition's root task and non-`ExternalTask` upstream tasks. |
 | `--local` | `False` | Run against an ephemeral local Temporal server and embedded worker. |
 | `--deduplicate` | `False` | Derive deterministic child workflow IDs (`ALLOW_DUPLICATE_FAILED_ONLY`). |
 | `--param KEY=VALUE` | `[]` | Additional constant task parameters. Repeatable. |
@@ -232,7 +238,7 @@ Inspect, cancel, and re-run `DAGWorkflow` executions without requiring `gooigi[u
 gooigi runs list [--status RUNNING|COMPLETED|FAILED] [--limit 25] [--json]
 gooigi runs inspect WORKFLOW_ID [--run-id ID] [--json]
 gooigi runs cancel WORKFLOW_ID [--run-id ID]
-gooigi runs rerun WORKFLOW_ID [--run-id ID] [--task-queue Q] [--max-attempts N] [--resource-manager-id ID] [--params JSON] [--json]
+gooigi runs rerun WORKFLOW_ID [--run-id ID] [--task-queue Q] [--max-attempts N] [--resource-manager-id ID] [--params JSON] [--force] [--force-upstream] [--json]
 ```
 
 ## Managing Schedules (`gooigi schedules`)

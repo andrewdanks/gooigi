@@ -353,9 +353,10 @@ async def test_dynamic_yield_reports_pending_dynamic_status_and_runs_finally(
             live_summary: ExecutionSummary = await handle.query(DAGWorkflow.get_summary)
             assert live_summary.outcomes[parent_id].status == TaskStatus.PENDING_DYNAMIC
             assert live_summary.outcomes[child_id].status == TaskStatus.RUNNING
-            ascii_summary = live_summary.format_ascii()
-            assert "1 PENDING_DYNAMIC:" in ascii_summary
-            assert "in flight" in ascii_summary
+            summary_text = live_summary.format()
+            assert "● Gooigi Run · RUNNING" in summary_text
+            assert "↻ Pending Dynamic (1)" in summary_text
+            assert "● Running (1)" in summary_text
 
             release.set()
             final_summary: ExecutionSummary = await handle.result()

@@ -18,7 +18,65 @@ def truncate_text(text: str | None, max_chars: int) -> str | None:
     if text is None or len(text) <= max_chars:
         return text
     suffix = "… [truncated]"
+    if max_chars <= len(suffix):
+        return text[: max(0, max_chars)]
     return f"{text[: max_chars - len(suffix)]}{suffix}"
+
+
+def bound_execution_summary(
+    summary: ExecutionSummary,
+    *,
+    max_outcomes: int = 2_000,
+    max_error_chars_total: int = 400_000,
+) -> ExecutionSummary:
+    """Keep an ``ExecutionSummary`` safely below Temporal's 2 MB payload limit.
+
+    Caps total error text across outcomes to ``max_error_chars_total`` and
+    caps total outcome entries to ``max_outcomes`` (preserving the root and
+    failed tasks first). Normal summaries are returned untouched.
+    """
+    outcomes = summary.outcomes
+    num_errors = sum(1 for o in outcomes.values() if o.error)
+    per_err_cap = (
+        max(80, max_error_chars_total // num_errors) if num_errors > 0 else 4096
+    )
+    needs_error_trim = any(
+        o.error and len(o.error) > per_err_cap for o in outcomes.values()
+    )
+    if len(outcomes) <= max_outcomes and not needs_error_trim:
+        return summary
+
+    items = list(outcomes.items())
+    if len(items) > max_outcomes:
+        items.sort(
+            key=lambda kv: (
+                0
+                if kv[0] == summary.root_task_id
+                else (
+                    1
+                    if kv[1].status == TaskStatus.FAILED
+                    else (2 if kv[1].status == TaskStatus.UPSTREAM_FAILED else 3)
+                )
+            )
+        )
+        items = items[:max_outcomes]
+
+    return ExecutionSummary(
+        root_task_id=summary.root_task_id,
+        outcomes={
+            tid: TaskOutcome(
+                task_id=o.task_id,
+                status=o.status,
+                error=truncate_text(o.error, per_err_cap),
+                label=o.label,
+                started_at=o.started_at,
+                finished_at=o.finished_at,
+            )
+            for tid, o in items
+        },
+        started_at=summary.started_at,
+        finished_at=summary.finished_at,
+    )
 
 
 def format_failure_traceback(failure: Any) -> str | None:
@@ -64,12 +122,17 @@ def coerce_execution_summary(raw: Any) -> ExecutionSummary:
                 task_id=item["task_id"],
                 status=TaskStatus(item["status"]),
                 error=item.get("error"),
+                label=item.get("label"),
+                started_at=item.get("started_at"),
+                finished_at=item.get("finished_at"),
             )
             for tid, item in raw.get("outcomes", {}).items()
         }
         return ExecutionSummary(
             root_task_id=raw.get("root_task_id", ""),
             outcomes=outcomes,
+            started_at=raw.get("started_at"),
+            finished_at=raw.get("finished_at"),
         )
     raise TypeError(f"Unexpected ExecutionSummary payload type: {type(raw).__name__}")
 
