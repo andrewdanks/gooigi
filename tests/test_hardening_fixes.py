@@ -237,7 +237,7 @@ async def test_resource_waiters_do_not_starve_non_resource_tasks_under_max_concu
                 )
             )
             fast_path = tmp_path / "fast.txt"
-            for _ in range(80):
+            for _ in range(200):
                 if fast_path.exists():
                     break
                 await asyncio.sleep(0.05)

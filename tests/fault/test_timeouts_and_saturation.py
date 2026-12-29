@@ -67,7 +67,7 @@ class _TimeoutAlertTask(Task):
         default_factory=lambda: TaskConfig(
             timeout_seconds=1,
             max_attempts=1,
-            heartbeat_timeout_seconds=1,
+            heartbeat_timeout_seconds=5,
         )
     )
 
@@ -94,6 +94,7 @@ class _TimeoutAlertTask(Task):
 class _NonCooperativeHungSyncTask(Task):
     slot: int
     block_seconds: float = 4.0
+    gate_key: str | None = None
     config: TaskConfig = field(
         default_factory=lambda: TaskConfig(
             timeout_seconds=1,
@@ -104,7 +105,10 @@ class _NonCooperativeHungSyncTask(Task):
 
     def run(self) -> None:
         # Intentionally ignores self.is_cancelled() like a blocking C-extension or HTTP call
-        time.sleep(self.block_seconds)
+        if self.gate_key is not None:
+            _SYNC_EVENTS[self.gate_key].wait(timeout=15.0)
+        else:
+            time.sleep(self.block_seconds)
 
 
 @dataclass(frozen=True)
@@ -220,94 +224,112 @@ async def test_non_cooperative_sync_timeouts_do_not_starve_worker_thread_pool(
     probe_out = tmp_path / "probe.txt"
 
     # Part A: Default create_worker() thread-pool headroom keeps fast tasks unblocked
-    async with create_worker(
-        temporal_env.client,
-        task_queue=queue,
-        max_concurrent_activities=2,
-        heartbeat_interval_seconds=0.15,
-    ):
-        hung_runs = [
-            run_task(
-                temporal_env.client,
-                _NonCooperativeHungSyncTask(slot=i, block_seconds=4.0),
-                options=RunOptions(task_queue=queue, fail_workflow_on_task_error=False),
+    # even while 2 zombie sync threads remain deterministically blocked on gate_a.
+    gate_a_key = f"{run_key}:hung_a"
+    gate_a = threading.Event()
+    _SYNC_EVENTS[gate_a_key] = gate_a
+    try:
+        async with create_worker(
+            temporal_env.client,
+            task_queue=queue,
+            max_concurrent_activities=2,
+            heartbeat_interval_seconds=0.15,
+        ):
+            hung_runs = [
+                run_task(
+                    temporal_env.client,
+                    _NonCooperativeHungSyncTask(slot=i, gate_key=gate_a_key),
+                    options=RunOptions(
+                        task_queue=queue, fail_workflow_on_task_error=False
+                    ),
+                )
+                for i in range(2)
+            ]
+            hung_results = await asyncio.wait_for(
+                asyncio.gather(*hung_runs), timeout=15.0
             )
-            for i in range(2)
-        ]
-        hung_results = await asyncio.wait_for(asyncio.gather(*hung_runs), timeout=15.0)
-        assert all(r.has_failures() for r in hung_results)
+            assert all(r.has_failures() for r in hung_results)
 
-        t0 = time.monotonic()
-        probe_res = await asyncio.wait_for(
-            run_task(
-                temporal_env.client,
-                _FastProbeTask(out_file=str(probe_out)),
-                options=RunOptions(task_queue=queue),
-            ),
-            timeout=15.0,
-        )
-        probe_elapsed = time.monotonic() - t0
-
-    assert probe_res.succeeded()
-    assert probe_elapsed < 1.5, (
-        f"Zombie sync threads starved the default ThreadPoolExecutor: fast probe took {probe_elapsed:.2f}s"
-    )
+            # Fast probe must complete while gate_a is still unreleased (if the pool
+            # were starved, it would stall for the full 15s gate timeout).
+            probe_res = await asyncio.wait_for(
+                run_task(
+                    temporal_env.client,
+                    _FastProbeTask(out_file=str(probe_out)),
+                    options=RunOptions(task_queue=queue),
+                ),
+                timeout=8.0,
+            )
+            assert probe_res.succeeded()
+    finally:
+        gate_a.set()
 
     # Part B: Explicit 2-thread pool saturation flips /readyz to 503 until zombies exit
     queue_b = f"fault-zombies-sat-{run_key}"
-    with ThreadPoolExecutor(max_workers=2) as tiny_pool:
-        worker = create_worker(
-            temporal_env.client,
-            task_queue=queue_b,
-            max_concurrent_activities=2,
-            activity_executor=tiny_pool,
-            heartbeat_interval_seconds=0.15,
-        )
-        worker_activities = getattr(worker, "_gooigi_activities", None)
-        assert worker_activities is not None
-
-        async with (
-            worker,
-            running_worker_health_server(
+    gate_b_key = f"{run_key}:hung_b"
+    gate_b = threading.Event()
+    _SYNC_EVENTS[gate_b_key] = gate_b
+    try:
+        with ThreadPoolExecutor(max_workers=2) as tiny_pool:
+            worker = create_worker(
                 temporal_env.client,
-                host="127.0.0.1",
-                port=0,
-                is_ready=lambda: not worker_activities.is_thread_pool_saturated(),
-            ) as (h_host, h_port),
-            httpx.AsyncClient(base_url=f"http://{h_host}:{h_port}") as http,
-        ):
-            assert (await http.get("/readyz")).status_code == 200
-            hung_b = await asyncio.wait_for(
-                asyncio.gather(
-                    *(
-                        run_task(
-                            temporal_env.client,
-                            _NonCooperativeHungSyncTask(slot=10 + i, block_seconds=3.0),
-                            options=RunOptions(
-                                task_queue=queue_b, fail_workflow_on_task_error=False
-                            ),
-                        )
-                        for i in range(2)
-                    )
-                ),
-                timeout=15.0,
+                task_queue=queue_b,
+                max_concurrent_activities=2,
+                activity_executor=tiny_pool,
+                heartbeat_interval_seconds=0.15,
             )
-            assert all(r.has_failures() for r in hung_b)
-            # Wait briefly for worker heartbeat to observe timeout cancellation
-            for _ in range(30):
-                if worker_activities.is_thread_pool_saturated():
-                    break
-                await asyncio.sleep(0.1)
-            assert worker_activities.zombie_sync_threads >= 2
-            assert (await http.get("/readyz")).status_code == 503
+            worker_activities = getattr(worker, "_gooigi_activities", None)
+            assert worker_activities is not None
 
-            # Once the blocking threads exit, /readyz recovers to 200
-            for _ in range(50):
-                if not worker_activities.is_thread_pool_saturated():
-                    break
-                await asyncio.sleep(0.1)
-            assert worker_activities.zombie_sync_threads == 0
-            assert (await http.get("/readyz")).status_code == 200
+            async with (
+                worker,
+                running_worker_health_server(
+                    temporal_env.client,
+                    host="127.0.0.1",
+                    port=0,
+                    is_ready=lambda: not worker_activities.is_thread_pool_saturated(),
+                ) as (h_host, h_port),
+                httpx.AsyncClient(base_url=f"http://{h_host}:{h_port}") as http,
+            ):
+                assert (await http.get("/readyz")).status_code == 200
+                hung_b = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            run_task(
+                                temporal_env.client,
+                                _NonCooperativeHungSyncTask(
+                                    slot=10 + i, gate_key=gate_b_key
+                                ),
+                                options=RunOptions(
+                                    task_queue=queue_b,
+                                    fail_workflow_on_task_error=False,
+                                ),
+                            )
+                            for i in range(2)
+                        )
+                    ),
+                    timeout=15.0,
+                )
+                assert all(r.has_failures() for r in hung_b)
+                # Wait for worker heartbeat to observe timeout cancellation while
+                # the zombie threads remain deterministically blocked on gate_b.
+                for _ in range(100):
+                    if worker_activities.is_thread_pool_saturated():
+                        break
+                    await asyncio.sleep(0.1)
+                assert worker_activities.zombie_sync_threads >= 2
+                assert (await http.get("/readyz")).status_code == 503
+
+                # Release the blocking threads and verify /readyz recovers to 200
+                gate_b.set()
+                for _ in range(100):
+                    if not worker_activities.is_thread_pool_saturated():
+                        break
+                    await asyncio.sleep(0.1)
+                assert worker_activities.zombie_sync_threads == 0
+                assert (await http.get("/readyz")).status_code == 200
+    finally:
+        gate_b.set()
 
 
 @pytest.mark.fault

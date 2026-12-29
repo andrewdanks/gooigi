@@ -249,9 +249,9 @@ async def test_resource_manager_idempotency_validation_and_continue_as_new(
         assert res_gpu["acquired"] is True
         await rm_handle.signal("release", "lease-gpu")
 
-        # Wait briefly for Continue-As-New to rotate to a new run_id
+        # Wait for Continue-As-New to rotate to a new run_id
         new_run_id = initial_run_id
-        for _ in range(40):
+        for _ in range(200):
             desc = await rm_handle.describe()
             if desc.run_id != initial_run_id:
                 new_run_id = desc.run_id
@@ -345,7 +345,7 @@ async def test_resource_manager_lease_ttl_expiry_and_renew(
         assert succ["status"] == "queued"
 
         acquired = False
-        for _ in range(60):
+        for _ in range(200):
             chk = await rm.query("check_lease", args=["successor"])
             if chk["acquired"]:
                 acquired = True
@@ -455,7 +455,7 @@ async def test_lease_fencing_cancels_running_task_when_lease_lost(
 
         # Wait for the task to acquire its lease, then forcibly revoke it on the RM.
         active_lease_id: str | None = None
-        for _ in range(60):
+        for _ in range(200):
             st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
             if st.leases:
                 active_lease_id = next(iter(st.leases))
@@ -467,7 +467,7 @@ async def test_lease_fencing_cancels_running_task_when_lease_lost(
 
         # On the next renewal tick, DAGWorkflow detects lease loss and fails the task.
         with pytest.raises(WorkflowFailureError) as exc_info:
-            await asyncio.wait_for(handle.result(), timeout=10.0)
+            await asyncio.wait_for(handle.result(), timeout=20.0)
         summary = extract_summary_from_error(exc_info.value)
         assert summary is not None
         outcome = summary.outcomes[TaskSpec.from_task(long_task).task_id()]
@@ -608,7 +608,7 @@ async def test_dag_workflow_cancellation_propagates_and_releases_lease(
         )
 
         # Wait until the lease is acquired in ResourceManagerWorkflow
-        for _ in range(50):
+        for _ in range(200):
             st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
             if st.leases:
                 break
@@ -623,7 +623,7 @@ async def test_dag_workflow_cancellation_propagates_and_releases_lease(
         assert desc.status == WorkflowExecutionStatus.CANCELED
 
         # Lease must be released immediately via shielded finally block
-        for _ in range(40):
+        for _ in range(200):
             final_state: ResourceState = await rm.query(
                 ResourceManagerWorkflow.get_state
             )
@@ -633,19 +633,24 @@ async def test_dag_workflow_cancellation_propagates_and_releases_lease(
         assert final_state.leases == {}
 
 
+_WAIT_CANCEL_GATES: dict[str, threading.Event] = {}
+
+
 @dataclass(frozen=True)
 class ShortResourceTask(Task):
     out_path: str
-    hold_seconds: float
+    hold_seconds: float = 0.05
+    gate_key: str | None = None
     config = TaskConfig(resources={"db": 1})
 
     def output(self) -> LocalTarget:
         return LocalTarget(self.out_path)
 
     def run(self) -> None:
-        import time
-
-        time.sleep(self.hold_seconds)
+        if self.gate_key is not None:
+            _WAIT_CANCEL_GATES[self.gate_key].wait(timeout=15.0)
+        else:
+            time.sleep(self.hold_seconds)
         self.output().write_text("ok")
 
 
@@ -655,62 +660,72 @@ async def test_cancel_while_waiting_for_lease_does_not_leak_lease(
     run_key = uuid.uuid4().hex[:8]
     queue = f"wait-cancel-q-{run_key}"
     rm_id = f"rm-wait-cancel-{run_key}"
+    gate_key = f"wait-cancel-gate-{run_key}"
+    release = threading.Event()
+    _WAIT_CANCEL_GATES[gate_key] = release
 
     async with create_worker(temporal_env.client, task_queue=queue):
-        rm = await ensure_resource_manager(
-            temporal_env.client,
-            capacity={"db": 1},
-            workflow_id=rm_id,
-            task_queue=queue,
-        )
-        holder_task = ShortResourceTask(
-            out_path=str(tmp_path / "holder.txt"), hold_seconds=2.5
-        )
-        waiter_task = ShortResourceTask(
-            out_path=str(tmp_path / "waiter.txt"), hold_seconds=0.1
-        )
-        holder = asyncio.create_task(
-            run_task(
+        try:
+            rm = await ensure_resource_manager(
                 temporal_env.client,
-                holder_task,
-                workflow_id=f"holder-{run_key}",
-                options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
+                capacity={"db": 1},
+                workflow_id=rm_id,
+                task_queue=queue,
             )
-        )
-        for _ in range(50):
-            st = await rm.query(ResourceManagerWorkflow.get_state)
-            if st.leases:
-                break
-            await asyncio.sleep(0.05)
-        assert len(st.leases) == 1
+            holder_task = ShortResourceTask(
+                out_path=str(tmp_path / "holder.txt"), gate_key=gate_key
+            )
+            waiter_task = ShortResourceTask(
+                out_path=str(tmp_path / "waiter.txt"), hold_seconds=0.1
+            )
+            holder = asyncio.create_task(
+                run_task(
+                    temporal_env.client,
+                    holder_task,
+                    workflow_id=f"holder-{run_key}",
+                    options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
+                )
+            )
+            for _ in range(200):
+                st = await rm.query(ResourceManagerWorkflow.get_state)
+                if st.leases:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(st.leases) == 1
 
-        waiter = await temporal_env.client.start_workflow(
-            DAGWorkflow.run,
-            DAGRunInput(
-                root=TaskSpec.from_task(waiter_task),
-                resource_manager_id=rm_id,
-            ),
-            id=f"waiter-{run_key}",
-            task_queue=queue,
-        )
-        for _ in range(50):
-            st = await rm.query(ResourceManagerWorkflow.get_state)
-            if st.waiters:
-                break
-            await asyncio.sleep(0.05)
-        assert len(st.waiters) == 1
+            waiter = await temporal_env.client.start_workflow(
+                DAGWorkflow.run,
+                DAGRunInput(
+                    root=TaskSpec.from_task(waiter_task),
+                    resource_manager_id=rm_id,
+                ),
+                id=f"waiter-{run_key}",
+                task_queue=queue,
+            )
+            for _ in range(200):
+                st = await rm.query(ResourceManagerWorkflow.get_state)
+                if st.waiters:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(st.waiters) == 1
 
-        await waiter.cancel()
-        with pytest.raises(WorkflowFailureError):
-            await waiter.result()
+            await waiter.cancel()
+            with pytest.raises(WorkflowFailureError):
+                await waiter.result()
 
-        await holder
-        # Give ResourceManagerWorkflow a moment to process any trailing updates/signals
-        await asyncio.sleep(0.3)
-        final_state = await rm.query(ResourceManagerWorkflow.get_state)
-        assert final_state.leases == {}
-        assert final_state.waiters == {}
-        assert not (tmp_path / "waiter.txt").exists()
+            release.set()
+            await holder
+            # Give ResourceManagerWorkflow a moment to process any trailing updates/signals
+            for _ in range(100):
+                final_state = await rm.query(ResourceManagerWorkflow.get_state)
+                if not final_state.leases and not final_state.waiters:
+                    break
+                await asyncio.sleep(0.05)
+            assert final_state.leases == {}
+            assert final_state.waiters == {}
+            assert not (tmp_path / "waiter.txt").exists()
+        finally:
+            release.set()
 
 
 async def test_reused_workflow_id_uses_distinct_run_scoped_lease_id(
@@ -794,7 +809,7 @@ async def test_resource_manager_preserves_fifo_waiter_order_across_continue_as_n
             await rm.signal("release", f"aux-{i}")
 
         rotated = False
-        for _ in range(60):
+        for _ in range(200):
             desc = await rm.describe()
             if desc.run_id != initial_run_id:
                 rotated = True
@@ -846,9 +861,9 @@ async def test_lease_renewal_auto_clamps_to_shorter_resource_manager_ttl(
             capacity={"db": 1},
             workflow_id=rm_id,
             task_queue=queue,
-            lease_ttl_seconds=2.4,
+            lease_ttl_seconds=3.0,
         )
-        task = ShortTtlResourceTask(work_dir=str(tmp_path), sleep_seconds=3.0)
+        task = ShortTtlResourceTask(work_dir=str(tmp_path), sleep_seconds=4.0)
         summary = await run_task(
             temporal_env.client,
             task,

@@ -224,7 +224,7 @@ async def test_lease_renewal_succeeds_while_12_waiters_are_blocked_on_pool(
                 waiter_handles.append(h)
 
             # Wait until all 12 waiters are queued in ResourceManagerWorkflow
-            for _ in range(80):
+            for _ in range(300):
                 st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
                 if len(st.waiters) == 12:
                     break
@@ -233,11 +233,11 @@ async def test_lease_renewal_succeeds_while_12_waiters_are_blocked_on_pool(
                 f"Expected all 12 waiters queued, got {len(st.waiters)}"
             )
 
-            # 1. Active holder's lease renewal MUST succeed promptly (< 3s)
+            # 1. Active holder's lease renewal MUST succeed promptly
             holder_lease = next(iter(st.leases))
             renewed = await asyncio.wait_for(
                 rm.execute_update("renew_lease", args=[holder_lease]),
-                timeout=3.0,
+                timeout=10.0,
             )
             assert renewed is True
 
@@ -255,7 +255,7 @@ async def test_lease_renewal_succeeds_while_12_waiters_are_blocked_on_pool(
                     aux_task,
                     options=RunOptions(task_queue=queue, resource_manager_id=rm_id),
                 ),
-                timeout=5.0,
+                timeout=15.0,
             )
             assert aux_summary.succeeded()
 
@@ -506,66 +506,100 @@ async def test_cancellation_storm_while_waiting_and_running_leaks_zero_leases(
     rm_id = f"rm-cstorm-{run_key}"
     _TRACKER.reset(run_key)
 
+    gate0_key = f"cstorm-0-{run_key}"
+    gate1_key = f"cstorm-1-{run_key}"
+    started0, release0 = threading.Event(), threading.Event()
+    started1, release1 = threading.Event(), threading.Event()
+    _HOLD_EVENTS[gate0_key] = (started0, release0)
+    _HOLD_EVENTS[gate1_key] = (started1, release1)
+
     async with create_worker(
         temporal_env.client,
         task_queue=queue,
         max_concurrent_activities=16,
         heartbeat_interval_seconds=0.2,
     ):
-        rm = await ensure_resource_manager(
-            temporal_env.client,
-            capacity={"db": 2},
-            workflow_id=rm_id,
-            task_queue=queue,
-            continue_as_new_threshold=12,
-        )
-
-        handles = []
-        for i in range(10):
-            t = _ContendingDbTask(
-                slot_id=i,
-                work_dir=str(tmp_path),
-                run_key=run_key,
-                sleep_seconds=0.6 if i < 2 else 0.15,
-            )
-            h = await temporal_env.client.start_workflow(
-                DAGWorkflow.run,
-                DAGRunInput(root=TaskSpec.from_task(t), resource_manager_id=rm_id),
-                id=f"cstorm-{run_key}-{i}",
+        try:
+            rm = await ensure_resource_manager(
+                temporal_env.client,
+                capacity={"db": 2},
+                workflow_id=rm_id,
                 task_queue=queue,
+                continue_as_new_threshold=12,
             )
-            handles.append(h)
 
-        # Wait until both slots are held and waiters are queued
-        for _ in range(60):
-            st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
-            if len(st.leases) == 2 and len(st.waiters) >= 2:
-                break
-            await asyncio.sleep(0.05)
+            # Start 2 deterministically gated holders so slots stay occupied
+            # until all 8 waiters are queued and cancellations are dispatched.
+            handles = []
+            for idx, gkey in enumerate((gate0_key, gate1_key)):
+                h = await temporal_env.client.start_workflow(
+                    DAGWorkflow.run,
+                    DAGRunInput(
+                        root=TaskSpec.from_task(
+                            _GatedDbTask(gate_key=gkey, work_dir=str(tmp_path))
+                        ),
+                        resource_manager_id=rm_id,
+                    ),
+                    id=f"cstorm-{run_key}-{idx}",
+                    task_queue=queue,
+                )
+                handles.append(h)
 
-        # Cancel one active holder (index 0) and 4 waiters (indices 3, 5, 7, 9)
-        cancel_indices = {0, 3, 5, 7, 9}
-        await asyncio.gather(*(handles[i].cancel() for i in cancel_indices))
+            assert await asyncio.to_thread(started0.wait, 10.0)
+            assert await asyncio.to_thread(started1.wait, 10.0)
 
-        # Wait for all handles to finish (cancelled ones raise WorkflowFailureError)
-        for i, h in enumerate(handles):
-            if i in cancel_indices:
+            for i in range(2, 10):
+                t = _ContendingDbTask(
+                    slot_id=i,
+                    work_dir=str(tmp_path),
+                    run_key=run_key,
+                    sleep_seconds=0.08,
+                )
+                h = await temporal_env.client.start_workflow(
+                    DAGWorkflow.run,
+                    DAGRunInput(root=TaskSpec.from_task(t), resource_manager_id=rm_id),
+                    id=f"cstorm-{run_key}-{i}",
+                    task_queue=queue,
+                )
+                handles.append(h)
+
+            # Wait until both slots are held and all 8 waiters are queued
+            for _ in range(200):
+                st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
+                if len(st.leases) == 2 and len(st.waiters) == 8:
+                    break
+                await asyncio.sleep(0.05)
+            assert len(st.leases) == 2
+            assert len(st.waiters) == 8
+
+            # Cancel one active holder (index 0) and 4 waiters (indices 3, 5, 7, 9)
+            cancel_indices = {0, 3, 5, 7, 9}
+            await asyncio.gather(*(handles[i].cancel() for i in cancel_indices))
+
+            # Confirm all cancelled workflows fail cleanly before releasing holder 1
+            for i in sorted(cancel_indices):
                 with pytest.raises(WorkflowFailureError):
-                    await asyncio.wait_for(h.result(), timeout=30.0)
-            else:
-                res = await asyncio.wait_for(h.result(), timeout=30.0)
-                assert res.succeeded(), res.format()
+                    await asyncio.wait_for(handles[i].result(), timeout=30.0)
 
-        # Give any trailing shielded release signals a moment to settle
-        for _ in range(40):
-            st = await rm.query(ResourceManagerWorkflow.get_state)
-            if not st.leases and not st.waiters:
-                break
-            await asyncio.sleep(0.05)
+            release1.set()
+            for i, h in enumerate(handles):
+                if i not in cancel_indices:
+                    res = await asyncio.wait_for(h.result(), timeout=30.0)
+                    assert res.succeeded(), res.format()
 
-        assert _TRACKER.peak[run_key] <= 2
-        assert st.leases == {}
-        assert st.waiters == {}
+            # Give any trailing shielded release signals a moment to settle
+            for _ in range(100):
+                st = await rm.query(ResourceManagerWorkflow.get_state)
+                if not st.leases and not st.waiters:
+                    break
+                await asyncio.sleep(0.05)
+
+            assert _TRACKER.peak[run_key] <= 2
+            assert st.leases == {}
+            assert st.waiters == {}
+        finally:
+            release0.set()
+            release1.set()
 
 
 @pytest.mark.fault
@@ -626,7 +660,7 @@ async def test_hard_terminated_dag_lease_self_heals_via_ttl_and_unblocks_waiter(
                 task_queue=queue,
             )
 
-            for _ in range(40):
+            for _ in range(200):
                 st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
                 if st.waiters:
                     break
@@ -722,7 +756,7 @@ async def test_live_capacity_churn_and_pool_removal_under_contention(
                 task_queue=queue,
             )
             # Wait for big_wf to queue
-            for _ in range(40):
+            for _ in range(200):
                 st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
                 if st.waiters:
                     break

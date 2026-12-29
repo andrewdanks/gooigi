@@ -248,6 +248,28 @@ async def test_worker_crash_mid_activity_recovers_from_checkpoint(
             task_queue=queue,
         )
         assert await asyncio.to_thread(checkpointed.wait, 10.0)
+        # Wait until Temporal server has actually persisted the checkpoint heartbeat
+        # before tearing down worker1 (avoids Temporal SDK heartbeat throttle races).
+        persisted = False
+        for _ in range(100):
+            desc = await handle.describe()
+            for pa in desc.raw_description.pending_activities:
+                if pa.HasField("heartbeat_details") and pa.heartbeat_details.payloads:
+                    decoded = await temporal_env.client.data_converter.decode(
+                        list(pa.heartbeat_details.payloads)
+                    )
+                    if (
+                        decoded
+                        and isinstance(decoded[0], dict)
+                        and decoded[0].get("checkpoint")
+                        == {"phase": 1, "token": "abc-123"}
+                    ):
+                        persisted = True
+                        break
+            if persisted:
+                break
+            await asyncio.sleep(0.1)
+        assert persisted, "Checkpoint heartbeat was not persisted before worker crash"
         # Exit worker1 context -> forces rapid shutdown mid-activity
 
     # Spin up replacement Worker 2 on the same queue

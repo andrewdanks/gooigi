@@ -294,7 +294,7 @@ async def test_ui_health_index_and_completed_dag_snapshot(
 
         # Poll visibility until the workflow appears in list_runs
         found = None
-        for _ in range(30):
+        for _ in range(150):
             resp = await http.get("/api/runs", params={"status": "COMPLETED"})
             assert resp.status_code == 200
             runs = resp.json()["runs"]
@@ -372,7 +372,7 @@ async def test_ui_live_progress_heartbeats_and_cancel(
             assert await asyncio.to_thread(_reached(gate_key).wait, 10.0)
 
             live_node = None
-            for _ in range(40):
+            for _ in range(150):
                 resp = await http.get("/api/runs/detail", params={"workflow_id": wf_id})
                 assert resp.status_code == 200
                 node = resp.json()["nodes"].get(task_id)
@@ -469,7 +469,7 @@ async def test_ui_resources_leases_waiters_and_live_capacity_update(
 
             # Wait until 1 task holds the gpu lease and the sibling is queued as a waiter
             rm_entry = None
-            for _ in range(50):
+            for _ in range(150):
                 resp = await http.get("/api/resources")
                 assert resp.status_code == 200
                 candidate = next(
@@ -513,7 +513,7 @@ async def test_ui_resources_leases_waiters_and_live_capacity_update(
 
             # Wait until both slots are running concurrently (0 waiters, 2 active leases)
             both_running = False
-            for _ in range(40):
+            for _ in range(200):
                 r0 = _reached(f"{gate_key}:0").is_set()
                 r1 = _reached(f"{gate_key}:1").is_set()
                 if r0 and r1:

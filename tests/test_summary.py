@@ -309,14 +309,15 @@ class ResumableCheckpointTask(Task):
 
         for idx in range(resumed_from, self.total_items):
             done.append(idx)
+            # Call set_checkpoint first so the initial unthrottled heartbeat carries it
+            self.set_checkpoint(list(done))
             self.set_status_message(f"Processed {len(done)}/{self.total_items}")
             self.set_progress_percentage((len(done) / self.total_items) * 100.0)
-            self.set_checkpoint(list(done))
             if resumed_from == 0 and len(done) == 2:
                 # Allow heartbeat to flush to Temporal before simulating crash
                 import time
 
-                time.sleep(0.15)
+                time.sleep(0.4)
                 raise RuntimeError("Simulated mid-batch crash after item 2")
 
         self.output().write_json({"processed": done, "resumed_from": resumed_from})

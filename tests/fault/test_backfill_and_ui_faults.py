@@ -144,12 +144,20 @@ async def test_overlapping_deduplicate_backfill_does_not_mark_running_failing_pa
                 workflow_id=f"bf2-{run_key}",
             )
 
-            # Let bf2 collide while p1 is still running, then release p1 so it fails
-            await asyncio.sleep(0.5)
+            # Wait until bf2 has actually collided and scheduled await_existing_dag_workflow
+            # while p1 is still running, then release p1 so it fails.
+            for _ in range(200):
+                bf2_desc = await bf2.describe()
+                if any(
+                    pa.activity_type.name == "await_existing_dag_workflow"
+                    for pa in bf2_desc.raw_description.pending_activities
+                ):
+                    break
+                await asyncio.sleep(0.05)
             release.set()
 
-            res1 = await asyncio.wait_for(bf1.result(), timeout=15.0)
-            res2 = await asyncio.wait_for(bf2.result(), timeout=15.0)
+            res1 = await asyncio.wait_for(bf1.result(), timeout=20.0)
+            res2 = await asyncio.wait_for(bf2.result(), timeout=20.0)
 
             assert res1.failed == 1
             assert res1.results[p1_id].has_failures()
@@ -208,7 +216,7 @@ async def test_backfill_cancellation_propagates_to_children_and_releases_resourc
             assert await asyncio.to_thread(started.wait, 10.0)
 
             # Wait until both resource leases are held by the 2 active child DAGs
-            for _ in range(50):
+            for _ in range(200):
                 st: ResourceState = await rm.query(ResourceManagerWorkflow.get_state)
                 if len(st.leases) == 2:
                     break
@@ -217,13 +225,13 @@ async def test_backfill_cancellation_propagates_to_children_and_releases_resourc
 
             await bf.cancel()
             with pytest.raises(WorkflowFailureError):
-                await asyncio.wait_for(bf.result(), timeout=15.0)
+                await asyncio.wait_for(bf.result(), timeout=20.0)
 
             bf_desc = await bf.describe()
             assert bf_desc.status == WorkflowExecutionStatus.CANCELED
 
             # All leases held by child DAGs must be released promptly
-            for _ in range(60):
+            for _ in range(200):
                 st = await rm.query(ResourceManagerWorkflow.get_state)
                 if not st.leases and not st.waiters:
                     break
